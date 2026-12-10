@@ -1,0 +1,1577 @@
+"""
+AOBE Stats — data provider layer.
+
+Everything the web app shows comes through this module, so swapping the
+mock feed for the real API-Sports feed is a one-file change.
+
+How it works:
+- Every sport family has its own provider entry point (FootballProvider,
+  BasketballProvider, HockeyProvider, SoccerProvider, BaseballProvider),
+  because API-Sports sells each family as its own API with its own plan.
+  get_provider() returns AllSportsProvider, a facade that aggregates the
+  per-sport providers; get_sport_provider(sport) returns just one.
+- If the environment variable API_SPORTS_KEY is NOT set, the providers
+  serve realistic sample games shaped the way API-Sports responses look.
+- If API_SPORTS_KEY IS set, the two launch families (football via
+  API-American-Football, basketball via API-NBA v2 + API-Basketball)
+  fetch real data through apisports.py — HTTP client, TTL cache, daily
+  budget guard, odds snapshots, and the response mappers — and fall
+  back to the mock slate per league whenever a call fails, so the
+  prototype never breaks. Hockey, soccer, and baseball stay on mock
+  until their own API-Sports plans are added (one plan per family).
+
+Normalized game dict (what app.py consumes):
+    id, league, sport ("football" | "basketball" | "hockey" |
+    "soccer" | "baseball"),
+    (baseball only, optional) pitchers: {away, home} probable pitchers,
+    home, away, home_abbr, away_abbr,
+    status ("live" | "upcoming" | "final"),
+    detail (clock/quarter text, or start time for upcoming games),
+    home_score, away_score (None before tip/kick),
+    spread_open, spread_now   (home-team perspective: -3.5 = home favored by 3.5)
+    total_open, total_now,
+    stats: {away: {...}, home: {...}}  sport-specific keys, pre-formatted labels
+    injuries: [{team, player, status, note}]
+
+Normalized player dict (what app.py consumes for the props layer):
+    slug, name, team, team_abbr, sport, league, position, game_id,
+    matchup ("BUF @ KC"),
+    season: {stat label: pre-formatted season average},
+    log_columns: [stat labels shown in the game log],
+    log: [{date, opp, stats: {label: value}}]  — last 10, most recent first
+    props: [{market, stat, line, l10_avg, hits, of, featured}]
+    Hit rates are computed from the log (hits = games over the line).
+    They are past results — facts, never predictions or picks.
+"""
+
+import os
+import time
+from datetime import datetime, timedelta
+
+import apisports
+from apisports import (
+    TTL_GAME_STATS,
+    TTL_INJURIES,
+    TTL_LIVE,
+    TTL_ODDS,
+    TTL_PLAYERS,
+    TTL_SLATE,
+)
+
+# ---------------------------------------------------------------------------
+# Mock data — shaped like API-Sports responses, normalized for the templates.
+# ---------------------------------------------------------------------------
+
+MOCK_GAMES = [
+    {
+        "id": 1,
+        "league": "NFL",
+        "sport": "football",
+        "away": "Buffalo Bills", "away_abbr": "BUF",
+        "home": "Kansas City Chiefs", "home_abbr": "KC",
+        "status": "live",
+        "detail": "Q3 · 5:32",
+        "away_score": 17, "home_score": 21,
+        "spread_open": -2.5, "spread_now": -3.5,
+        "total_open": 46.5, "total_now": 47.5,
+        "stats": {
+            "away": {"Yds / Play": "6.1", "Red Zone": "2/4 · 50%", "3rd Down": "4/10 · 40%",
+                     "Turnovers": "1", "Pace": "1.05 plays/min", "Total Yds": "289"},
+            "home": {"Yds / Play": "6.8", "Red Zone": "3/3 · 100%", "3rd Down": "5/8 · 63%",
+                     "Turnovers": "0", "Pace": "1.12 plays/min", "Total Yds": "312"},
+        },
+        "injuries": [
+            {"team": "BUF", "player": "WR K. Coleman", "status": "Out", "note": "Hamstring — did not travel."},
+            {"team": "KC", "player": "RB I. Pacheco", "status": "Questionable", "note": "Knee — limited in practice all week."},
+        ],
+    },
+    {
+        "id": 2,
+        "league": "NFL",
+        "sport": "football",
+        "away": "Las Vegas Raiders", "away_abbr": "LV",
+        "home": "Denver Broncos", "home_abbr": "DEN",
+        "status": "upcoming",
+        "detail": "Sun 2:25 PM MT",
+        "away_score": None, "home_score": None,
+        "spread_open": -6.5, "spread_now": -7.0,
+        "total_open": 43.5, "total_now": 43.5,
+        "stats": {
+            "away": {"Yds / Play": "5.2", "Red Zone": "54%", "3rd Down": "36%",
+                     "Turnovers": "1.4 / game", "Pace": "1.02 plays/min", "Total Yds": "318 / game"},
+            "home": {"Yds / Play": "5.7", "Red Zone": "61%", "3rd Down": "42%",
+                     "Turnovers": "0.9 / game", "Pace": "1.08 plays/min", "Total Yds": "352 / game"},
+        },
+        "injuries": [
+            {"team": "LV", "player": "TE B. Bowers", "status": "Questionable", "note": "Ankle — game-time decision."},
+            {"team": "DEN", "player": "CB P. Surtain II", "status": "Probable", "note": "Shoulder — full practice Friday."},
+        ],
+    },
+    {
+        "id": 3,
+        "league": "NCAAF",
+        "sport": "football",
+        "away": "Navy Midshipmen", "away_abbr": "NAVY",
+        "home": "Army Black Knights", "home_abbr": "ARMY",
+        "status": "upcoming",
+        "detail": "Sat 1:00 PM MT",
+        "away_score": None, "home_score": None,
+        "spread_open": 2.5, "spread_now": 1.5,
+        "total_open": 38.5, "total_now": 37.5,
+        "stats": {
+            "away": {"Yds / Play": "5.4", "Red Zone": "58%", "3rd Down": "44%",
+                     "Turnovers": "0.8 / game", "Pace": "1.15 plays/min", "Total Yds": "385 / game"},
+            "home": {"Yds / Play": "5.6", "Red Zone": "63%", "3rd Down": "47%",
+                     "Turnovers": "0.7 / game", "Pace": "1.18 plays/min", "Total Yds": "402 / game"},
+        },
+        "injuries": [
+            {"team": "NAVY", "player": "QB B. Horvath", "status": "Probable", "note": "Thumb — expected to start."},
+        ],
+    },
+    {
+        "id": 4,
+        "league": "NBA",
+        "sport": "basketball",
+        "away": "Phoenix Suns", "away_abbr": "PHX",
+        "home": "Denver Nuggets", "home_abbr": "DEN",
+        "status": "live",
+        "detail": "Q4 · 3:41",
+        "away_score": 104, "home_score": 109,
+        "spread_open": -4.5, "spread_now": -5.5,
+        "total_open": 228.5, "total_now": 231.5,
+        "stats": {
+            "away": {"Pace": "99.8", "Off Rating": "114.2", "Def Rating": "116.9",
+                     "eFG%": "54.1%", "Turnover %": "13.8%", "Off Reb %": "24.6%"},
+            "home": {"Pace": "100.6", "Off Rating": "119.4", "Def Rating": "112.8",
+                     "eFG%": "57.3%", "Turnover %": "11.9%", "Off Reb %": "29.8%"},
+        },
+        "injuries": [
+            {"team": "PHX", "player": "G D. Booker", "status": "Out", "note": "Calf strain — second straight game missed."},
+            {"team": "DEN", "player": "F A. Gordon", "status": "Questionable", "note": "Hamstring — warmed up, decision at tip."},
+        ],
+    },
+    {
+        "id": 5,
+        "league": "NBA",
+        "sport": "basketball",
+        "away": "Boston Celtics", "away_abbr": "BOS",
+        "home": "New York Knicks", "home_abbr": "NYK",
+        "status": "upcoming",
+        "detail": "Tonight 8:30 PM MT",
+        "away_score": None, "home_score": None,
+        "spread_open": 1.5, "spread_now": 2.5,
+        "total_open": 224.5, "total_now": 223.5,
+        "stats": {
+            "away": {"Pace": "98.4", "Off Rating": "118.1", "Def Rating": "110.6",
+                     "eFG%": "56.8%", "Turnover %": "11.2%", "Off Reb %": "26.1%"},
+            "home": {"Pace": "97.9", "Off Rating": "116.7", "Def Rating": "111.9",
+                     "eFG%": "55.4%", "Turnover %": "12.6%", "Off Reb %": "28.4%"},
+        },
+        "injuries": [
+            {"team": "BOS", "player": "F J. Tatum", "status": "Probable", "note": "Ankle — expected to play."},
+            {"team": "NYK", "player": "C M. Robinson", "status": "Out", "note": "Ankle management — resting on the back-to-back."},
+        ],
+    },
+    {
+        "id": 6,
+        "league": "NCAAB",
+        "sport": "basketball",
+        "away": "Michigan State Spartans", "away_abbr": "MSU",
+        "home": "Duke Blue Devils", "home_abbr": "DUKE",
+        "status": "live",
+        "detail": "2nd Half · 8:17",
+        "away_score": 58, "home_score": 63,
+        "spread_open": -6.5, "spread_now": -7.5,
+        "total_open": 142.5, "total_now": 144.5,
+        "stats": {
+            "away": {"Pace": "68.2", "Off Rating": "108.6", "Def Rating": "97.4",
+                     "eFG%": "51.2%", "Turnover %": "17.9%", "Off Reb %": "31.5%"},
+            "home": {"Pace": "69.5", "Off Rating": "115.8", "Def Rating": "94.1",
+                     "eFG%": "54.9%", "Turnover %": "15.6%", "Off Reb %": "35.2%"},
+        },
+        "injuries": [
+            {"team": "MSU", "player": "G J. Richardson", "status": "Probable", "note": "Illness — dressed and available."},
+        ],
+    },
+    {
+        "id": 7,
+        "league": "NCAAB",
+        "sport": "basketball",
+        "away": "UConn Huskies", "away_abbr": "UCONN",
+        "home": "Kansas Jayhawks", "home_abbr": "KU",
+        "status": "upcoming",
+        "detail": "Tonight 7:00 PM MT",
+        "away_score": None, "home_score": None,
+        "spread_open": -3.5, "spread_now": -4.5,
+        "total_open": 139.5, "total_now": 140.5,
+        "stats": {
+            "away": {"Pace": "66.8", "Off Rating": "112.4", "Def Rating": "96.8",
+                     "eFG%": "53.6%", "Turnover %": "16.4%", "Off Reb %": "33.1%"},
+            "home": {"Pace": "70.1", "Off Rating": "114.9", "Def Rating": "95.3",
+                     "eFG%": "55.1%", "Turnover %": "15.1%", "Off Reb %": "34.7%"},
+        },
+        "injuries": [
+            {"team": "UCONN", "player": "C T. Reed Jr.", "status": "Questionable", "note": "Groin — limited minutes if he goes."},
+            {"team": "KU", "player": "G D. Peterson", "status": "Out", "note": "Hamstring — third game missed."},
+        ],
+    },
+]
+
+MOCK_HOCKEY = [
+    {
+        "id": 8,
+        "league": "NHL",
+        "sport": "hockey",
+        "away": "Edmonton Oilers", "away_abbr": "EDM",
+        "home": "Colorado Avalanche", "home_abbr": "COL",
+        "status": "live",
+        "detail": "2nd Period · 8:44",
+        "away_score": 2, "home_score": 3,
+        "spread_open": -1.5, "spread_now": -1.5,
+        "total_open": 6.5, "total_now": 7.5,
+        "stats": {
+            "away": {"Shots on Goal": "24", "Save %": ".889", "Power Play %": "1/4 · 25%",
+                     "Faceoff %": "47.2%", "Hits": "18"},
+            "home": {"Shots on Goal": "27", "Save %": ".917", "Power Play %": "2/5 · 40%",
+                     "Faceoff %": "52.8%", "Hits": "21"},
+        },
+        "injuries": [
+            {"team": "EDM", "player": "D D. Nurse", "status": "Questionable", "note": "Upper body — left the morning skate early."},
+            {"team": "COL", "player": "LW G. Landeskog", "status": "Out", "note": "Knee — on injured reserve."},
+        ],
+    },
+    {
+        "id": 9,
+        "league": "NHL",
+        "sport": "hockey",
+        "away": "Vegas Golden Knights", "away_abbr": "VGK",
+        "home": "Dallas Stars", "home_abbr": "DAL",
+        "status": "upcoming",
+        "detail": "Tonight 6:30 PM MT",
+        "away_score": None, "home_score": None,
+        "spread_open": -1.5, "spread_now": -1.5,
+        "total_open": 6.5, "total_now": 6.5,
+        "stats": {
+            "away": {"Shots on Goal": "29.8 / game", "Save %": ".904", "Power Play %": "24.1%",
+                     "Faceoff %": "50.6%", "Hits": "20.4 / game"},
+            "home": {"Shots on Goal": "30.6 / game", "Save %": ".908", "Power Play %": "26.3%",
+                     "Faceoff %": "51.9%", "Hits": "18.9 / game"},
+        },
+        "injuries": [
+            {"team": "VGK", "player": "C J. Eichel", "status": "Probable", "note": "Maintenance day — expected to play."},
+        ],
+    },
+]
+
+MOCK_SOCCER = [
+    {
+        "id": 10,
+        "league": "EPL",
+        "sport": "soccer",
+        "away": "Arsenal", "away_abbr": "ARS",
+        "home": "Manchester City", "home_abbr": "MCI",
+        "status": "live",
+        "detail": "67'",
+        "away_score": 1, "home_score": 2,
+        "spread_open": -0.5, "spread_now": -0.5,
+        "total_open": 2.5, "total_now": 3.5,
+        "stats": {
+            "away": {"Possession %": "46%", "Shots": "9", "Shots on Target": "4",
+                     "xG": "1.12", "Corners": "5", "Fouls": "8"},
+            "home": {"Possession %": "54%", "Shots": "12", "Shots on Target": "6",
+                     "xG": "1.86", "Corners": "7", "Fouls": "6"},
+        },
+        "injuries": [
+            {"team": "ARS", "player": "M B. Saka", "status": "Out", "note": "Hamstring — targeting a return next month."},
+            {"team": "MCI", "player": "M Rodri", "status": "Questionable", "note": "Knock — on the bench, available if needed."},
+        ],
+    },
+    {
+        "id": 11,
+        "league": "MLS",
+        "sport": "soccer",
+        "away": "LA Galaxy", "away_abbr": "LA",
+        "home": "Colorado Rapids", "home_abbr": "COL",
+        "status": "upcoming",
+        "detail": "Sat 7:30 PM MT",
+        "away_score": None, "home_score": None,
+        "spread_open": 0.5, "spread_now": 0.5,
+        "total_open": 2.5, "total_now": 3.0,
+        "stats": {
+            "away": {"Possession %": "52%", "Shots": "13.8 / game", "Shots on Target": "4.9 / game",
+                     "xG": "1.55 / game", "Corners": "5.4 / game", "Fouls": "10.8 / game"},
+            "home": {"Possession %": "49%", "Shots": "12.6 / game", "Shots on Target": "4.3 / game",
+                     "xG": "1.38 / game", "Corners": "4.8 / game", "Fouls": "11.6 / game"},
+        },
+        "injuries": [
+            {"team": "LA", "player": "M R. Puig", "status": "Out", "note": "Knee — long-term absence."},
+            {"team": "COL", "player": "F R. Navarro", "status": "Probable", "note": "Ankle — full training this week."},
+        ],
+    },
+]
+
+MOCK_BASEBALL = [
+    {
+        "id": 12,
+        "league": "MLB",
+        "sport": "baseball",
+        "away": "San Francisco Giants", "away_abbr": "SF",
+        "home": "Colorado Rockies", "home_abbr": "COL",
+        "status": "upcoming",
+        "detail": "Opening Day · Thu Mar 26, 2:10 PM MT",
+        "away_score": None, "home_score": None,
+        "spread_open": 1.5, "spread_now": 1.5,
+        "total_open": 10.5, "total_now": 10.5,
+        "pitchers": {"away": "RHP Logan Webb", "home": "LHP Kyle Freeland"},
+        "stats": {
+            "away": {"SP ERA": "3.47", "SP WHIP": "1.12", "Team AVG": ".248",
+                     "Home Runs": "176", "Runs / Game": "4.4", "Bullpen ERA": "3.89"},
+            "home": {"SP ERA": "5.12", "SP WHIP": "1.44", "Team AVG": ".244",
+                     "Home Runs": "161", "Runs / Game": "4.6", "Bullpen ERA": "4.92"},
+        },
+        "injuries": [
+            {"team": "COL", "player": "SS E. Tovar", "status": "Probable", "note": "Ankle — expected ready for Opening Day."},
+        ],
+    },
+]
+
+# ---------------------------------------------------------------------------
+# Mock players — the props layer. Shaped like API-Sports player-statistics
+# responses (per-game logs + season averages), normalized for the app.
+# Prop lines stand in for odds snapshots. Hit rates are COMPUTED from the
+# last-10 series below (hits = games that went over the line) — the same
+# math the real feed will use, so nothing on the page is a made-up rate.
+# ---------------------------------------------------------------------------
+
+_GAME_INDEX = {g["id"]: g for g in
+               MOCK_GAMES + MOCK_HOCKEY + MOCK_SOCCER + MOCK_BASEBALL}
+
+# Last-10 schedules per team, most recent first: (date, opponent).
+TEAM_SCHEDULES = {
+    "NFL:BUF": [("Dec 6", "vs MIA"), ("Nov 29", "@ NE"), ("Nov 22", "vs NYJ"),
+                ("Nov 15", "@ PIT"), ("Nov 8", "vs TB"), ("Nov 1", "@ HOU"),
+                ("Oct 25", "vs KC"), ("Oct 18", "@ MIA"), ("Oct 11", "vs BAL"),
+                ("Oct 4", "@ NYJ")],
+    "NFL:KC": [("Dec 6", "@ DEN"), ("Nov 29", "vs HOU"), ("Nov 22", "@ LAC"),
+               ("Nov 15", "vs PHI"), ("Nov 8", "@ LV"), ("Nov 1", "vs IND"),
+               ("Oct 25", "@ BUF"), ("Oct 18", "vs WAS"), ("Oct 11", "@ JAX"),
+               ("Oct 4", "vs DET")],
+    "NFL:LV": [("Dec 6", "vs DEN"), ("Nov 29", "@ PHI"), ("Nov 22", "vs LAC"),
+               ("Nov 15", "@ KC"), ("Nov 8", "vs CHI"), ("Nov 1", "@ IND"),
+               ("Oct 25", "vs TEN"), ("Oct 18", "@ NE"), ("Oct 11", "vs JAX"),
+               ("Oct 4", "@ DAL")],
+    "NFL:DEN": [("Dec 6", "@ LV"), ("Nov 29", "vs KC"), ("Nov 22", "@ WAS"),
+                ("Nov 15", "vs GB"), ("Nov 8", "@ CIN"), ("Nov 1", "vs NYJ"),
+                ("Oct 25", "@ HOU"), ("Oct 18", "vs DAL"), ("Oct 11", "@ PHI"),
+                ("Oct 4", "vs LAC")],
+    "NCAAF:NAVY": [("Nov 28", "vs USF"), ("Nov 21", "@ Tulsa"), ("Nov 14", "vs FAU"),
+                   ("Nov 7", "@ Memphis"), ("Oct 31", "vs UAB"), ("Oct 24", "@ Temple"),
+                   ("Oct 17", "vs ECU"), ("Oct 10", "@ Notre Dame"),
+                   ("Oct 3", "vs Air Force"), ("Sep 26", "@ Charlotte")],
+    "NCAAF:ARMY": [("Nov 28", "vs UTSA"), ("Nov 21", "@ Tulane"), ("Nov 14", "vs Tulsa"),
+                   ("Nov 7", "@ UAB"), ("Oct 31", "vs Memphis"), ("Oct 24", "@ FAU"),
+                   ("Oct 17", "vs Temple"), ("Oct 10", "@ ECU"),
+                   ("Oct 3", "vs Air Force"), ("Sep 26", "@ North Texas")],
+    "NBA:PHX": [("Dec 8", "vs LAL"), ("Dec 5", "@ GSW"), ("Dec 3", "vs MIN"),
+                ("Nov 30", "@ SAC"), ("Nov 28", "vs OKC"), ("Nov 25", "@ LAC"),
+                ("Nov 22", "vs MEM"), ("Nov 19", "@ DAL"), ("Nov 17", "vs UTA"),
+                ("Nov 14", "@ POR")],
+    "NBA:DEN": [("Dec 8", "@ MIN"), ("Dec 5", "vs GSW"), ("Dec 3", "@ OKC"),
+                ("Nov 30", "vs LAC"), ("Nov 28", "@ UTA"), ("Nov 25", "vs SAC"),
+                ("Nov 22", "@ MEM"), ("Nov 19", "vs DAL"), ("Nov 17", "@ HOU"),
+                ("Nov 14", "vs POR")],
+    "NBA:BOS": [("Dec 8", "vs CLE"), ("Dec 5", "@ MIA"), ("Dec 3", "vs TOR"),
+                ("Nov 30", "@ CHI"), ("Nov 28", "vs IND"), ("Nov 25", "@ ATL"),
+                ("Nov 22", "vs ORL"), ("Nov 19", "@ PHI"), ("Nov 17", "vs MIL"),
+                ("Nov 14", "@ DET")],
+    "NBA:NYK": [("Dec 8", "@ TOR"), ("Dec 5", "vs MIA"), ("Dec 3", "@ ORL"),
+                ("Nov 30", "vs CHI"), ("Nov 28", "@ CLE"), ("Nov 25", "vs ATL"),
+                ("Nov 22", "@ IND"), ("Nov 19", "vs PHI"), ("Nov 17", "@ BKN"),
+                ("Nov 14", "vs MIL")],
+    "NCAAB:MSU": [("Dec 5", "vs UNC"), ("Dec 2", "@ Iowa"), ("Nov 29", "vs UK"),
+                  ("Nov 25", "@ WIS"), ("Nov 22", "vs ILL"), ("Nov 19", "@ OSU"),
+                  ("Nov 15", "vs OAK"), ("Nov 12", "@ CMU"), ("Nov 8", "vs BGSU"),
+                  ("Nov 5", "@ DET")],
+    "NCAAB:DUKE": [("Dec 5", "@ KU"), ("Dec 2", "vs TEX"), ("Nov 29", "@ FLA"),
+                   ("Nov 25", "vs ARK"), ("Nov 22", "@ UGA"), ("Nov 19", "vs HOW"),
+                   ("Nov 15", "@ Army"), ("Nov 12", "vs NIU"), ("Nov 8", "@ WCU"),
+                   ("Nov 5", "vs SCST")],
+    "NCAAB:UCONN": [("Dec 5", "vs BYU"), ("Dec 2", "@ ILL"), ("Nov 29", "vs DAY"),
+                    ("Nov 25", "@ St. John's"), ("Nov 22", "vs KU"),
+                    ("Nov 19", "@ PC"), ("Nov 15", "vs UML"), ("Nov 12", "@ COL"),
+                    ("Nov 8", "vs UNH"), ("Nov 5", "@ CCSU")],
+    "NCAAB:KU": [("Dec 5", "vs DUKE"), ("Dec 2", "@ UNC"), ("Nov 29", "vs ND"),
+                 ("Nov 25", "@ TENN"), ("Nov 22", "@ UCONN"), ("Nov 19", "vs MIZZ"),
+                 ("Nov 15", "@ NCST"), ("Nov 12", "vs GB"), ("Nov 8", "@ FUR"),
+                 ("Nov 5", "vs TAMC")],
+}
+
+# Raw player rows:
+#   (slug, name, team, team_abbr, position, game_id, season, series, props)
+#   series: {stat label: [last-10 values, most recent first]}
+#   props:  (market, stat label, line, featured?)
+_RAW_PLAYERS = [
+    # --- Game 1: Buffalo @ Kansas City (NFL) ---
+    ("josh-allen", "Josh Allen", "Buffalo Bills", "BUF", "QB", 1,
+     {"Pass Yds": "274.6", "Rush Yds": "43.8", "Pass TD": "2.1", "INT": "0.8"},
+     {"Pass Yds": [312, 285, 244, 301, 268, 329, 255, 290, 273, 261],
+      "Rush Yds": [48, 35, 61, 22, 44, 57, 31, 39, 52, 28]},
+     [("Passing Yards", "Pass Yds", 267.5, True),
+      ("Rushing Yards", "Rush Yds", 38.5, False)]),
+    ("james-cook", "James Cook", "Buffalo Bills", "BUF", "RB", 1,
+     {"Rush Yds": "79.3", "Rec": "2.8", "Rush TD": "0.8", "Total Yds": "104.6"},
+     {"Rush Yds": [88, 64, 102, 71, 55, 93, 78, 60, 84, 69],
+      "Rec": [3, 2, 4, 3, 1, 4, 2, 3, 5, 2]},
+     [("Rushing Yards", "Rush Yds", 67.5, False),
+      ("Receptions", "Rec", 2.5, False)]),
+    ("khalil-shakir", "Khalil Shakir", "Buffalo Bills", "BUF", "WR", 1,
+     {"Rec Yds": "55.9", "Rec": "5.2", "Targets": "6.8", "Rec TD": "0.3"},
+     {"Rec Yds": [62, 45, 71, 38, 55, 80, 29, 64, 51, 47],
+      "Rec": [6, 4, 7, 3, 5, 8, 3, 6, 5, 4]},
+     [("Receiving Yards", "Rec Yds", 48.5, False),
+      ("Receptions", "Rec", 4.5, False)]),
+    ("patrick-mahomes", "Patrick Mahomes", "Kansas City Chiefs", "KC", "QB", 1,
+     {"Pass Yds": "281.2", "Rush Yds": "25.4", "Pass TD": "2.2", "INT": "0.6"},
+     {"Pass Yds": [298, 261, 335, 247, 289, 312, 258, 276, 301, 269],
+      "Rush Yds": [28, 15, 34, 19, 26, 41, 12, 23, 31, 18]},
+     [("Passing Yards", "Pass Yds", 274.5, True),
+      ("Rushing Yards", "Rush Yds", 22.5, False)]),
+    ("travis-kelce", "Travis Kelce", "Kansas City Chiefs", "KC", "TE", 1,
+     {"Rec Yds": "63.4", "Rec": "6.1", "Targets": "7.9", "Rec TD": "0.5"},
+     {"Rec Yds": [71, 48, 86, 55, 63, 42, 78, 59, 67, 51],
+      "Rec": [7, 5, 9, 6, 6, 4, 8, 6, 7, 5]},
+     [("Receiving Yards", "Rec Yds", 57.5, False),
+      ("Receptions", "Rec", 5.5, False)]),
+    ("xavier-worthy", "Xavier Worthy", "Kansas City Chiefs", "KC", "WR", 1,
+     {"Rec Yds": "53.1", "Rec": "3.9", "Targets": "5.6", "Rush Yds": "12.3"},
+     {"Rec Yds": [58, 41, 73, 36, 65, 49, 82, 44, 57, 39]},
+     [("Receiving Yards", "Rec Yds", 52.5, False)]),
+    # --- Game 2: Las Vegas @ Denver (NFL) ---
+    ("geno-smith", "Geno Smith", "Las Vegas Raiders", "LV", "QB", 2,
+     {"Pass Yds": "228.9", "Pass TD": "1.2", "INT": "1.1", "Rush Yds": "14.6"},
+     {"Pass Yds": [238, 196, 264, 215, 243, 178, 229, 251, 204, 237]},
+     [("Passing Yards", "Pass Yds", 221.5, False)]),
+    ("ashton-jeanty", "Ashton Jeanty", "Las Vegas Raiders", "LV", "RB", 2,
+     {"Rush Yds": "64.8", "Rec": "3.4", "Rush TD": "0.5", "Total Yds": "88.2"},
+     {"Rush Yds": [72, 48, 86, 55, 63, 41, 78, 52, 69, 58],
+      "Rec": [4, 3, 5, 2, 4, 3, 6, 2, 4, 3]},
+     [("Rushing Yards", "Rush Yds", 59.5, False),
+      ("Receptions", "Rec", 3.5, False)]),
+    ("bo-nix", "Bo Nix", "Denver Broncos", "DEN", "QB", 2,
+     {"Pass Yds": "238.7", "Rush Yds": "28.9", "Pass TD": "1.7", "INT": "0.7"},
+     {"Pass Yds": [251, 218, 276, 231, 247, 198, 263, 242, 229, 255],
+      "Rush Yds": [31, 22, 38, 18, 29, 44, 25, 33, 21, 36]},
+     [("Passing Yards", "Pass Yds", 234.5, False),
+      ("Rushing Yards", "Rush Yds", 26.5, False)]),
+    ("courtland-sutton", "Courtland Sutton", "Denver Broncos", "DEN", "WR", 2,
+     {"Rec Yds": "64.2", "Rec": "5.4", "Targets": "8.1", "Rec TD": "0.5"},
+     {"Rec Yds": [74, 52, 88, 61, 45, 79, 57, 66, 93, 49],
+      "Rec": [6, 4, 8, 5, 4, 7, 5, 6, 8, 4]},
+     [("Receiving Yards", "Rec Yds", 58.5, False),
+      ("Receptions", "Rec", 4.5, False)]),
+    # --- Game 3: Navy @ Army (NCAAF) ---
+    ("blake-horvath", "Blake Horvath", "Navy Midshipmen", "NAVY", "QB", 3,
+     {"Rush Yds": "89.4", "Pass Yds": "101.2", "Total TD": "1.9", "INT": "0.4"},
+     {"Rush Yds": [96, 78, 112, 64, 89, 121, 73, 95, 84, 58],
+      "Pass Yds": [88, 124, 67, 142, 95, 58, 131, 76, 108, 84]},
+     [("Rushing Yards", "Rush Yds", 82.5, False),
+      ("Passing Yards", "Pass Yds", 94.5, False)]),
+    ("eli-heidenreich", "Eli Heidenreich", "Navy Midshipmen", "NAVY", "RB", 3,
+     {"Rush Yds": "49.6", "Rec Yds": "30.8", "Total TD": "0.8"},
+     {"Rush Yds": [52, 38, 64, 29, 47, 71, 33, 55, 41, 49],
+      "Rec Yds": [34, 18, 42, 25, 31, 12, 38, 27, 44, 21]},
+     [("Rushing Yards", "Rush Yds", 47.5, False),
+      ("Receiving Yards", "Rec Yds", 28.5, False)]),
+    ("cale-hellums", "Cale Hellums", "Army Black Knights", "ARMY", "QB", 3,
+     {"Rush Yds": "96.1", "Pass Yds": "76.8", "Total TD": "2.0"},
+     {"Rush Yds": [104, 86, 129, 77, 93, 115, 68, 99, 91, 82],
+      "Pass Yds": [64, 92, 45, 118, 73, 52, 96, 61, 84, 57]},
+     [("Rushing Yards", "Rush Yds", 88.5, False),
+      ("Passing Yards", "Pass Yds", 78.5, False)]),
+    ("noah-short", "Noah Short", "Army Black Knights", "ARMY", "RB", 3,
+     {"Rush Yds": "67.3", "Rec Yds": "18.4", "Rush TD": "0.7"},
+     {"Rush Yds": [68, 52, 84, 47, 71, 59, 92, 44, 66, 73]},
+     [("Rushing Yards", "Rush Yds", 61.5, False)]),
+    # --- Game 4: Phoenix @ Denver (NBA) ---
+    ("kevin-durant", "Kevin Durant", "Phoenix Suns", "PHX", "SF", 4,
+     {"Pts": "27.6", "Reb": "6.4", "Ast": "4.8", "3PT": "2.6"},
+     {"Pts": [31, 24, 29, 35, 22, 28, 33, 26, 30, 25],
+      "Reb": [7, 5, 8, 6, 9, 4, 7, 6, 8, 5],
+      "3PT": [3, 2, 4, 3, 1, 3, 4, 2, 3, 2]},
+     [("Points", "Pts", 26.5, True),
+      ("Rebounds", "Reb", 6.5, False),
+      ("Threes", "3PT", 2.5, False)]),
+    ("jalen-green", "Jalen Green", "Phoenix Suns", "PHX", "SG", 4,
+     {"Pts": "20.4", "Reb": "3.8", "Ast": "3.1", "3PT": "2.4"},
+     {"Pts": [22, 17, 26, 14, 21, 24, 18, 23, 16, 20]},
+     [("Points", "Pts", 19.5, False)]),
+    ("nikola-jokic", "Nikola Jokic", "Denver Nuggets", "DEN", "C", 4,
+     {"Pts": "29.4", "Reb": "12.8", "Ast": "10.1", "FG%": "56.2%"},
+     {"Pts": [32, 27, 35, 24, 30, 38, 26, 29, 33, 25],
+      "Reb": [14, 11, 16, 12, 13, 15, 10, 14, 12, 13],
+      "Ast": [11, 9, 12, 8, 10, 13, 9, 11, 10, 7]},
+     [("Points", "Pts", 28.5, True),
+      ("Rebounds", "Reb", 12.5, False),
+      ("Assists", "Ast", 9.5, False)]),
+    ("jamal-murray", "Jamal Murray", "Denver Nuggets", "DEN", "PG", 4,
+     {"Pts": "22.1", "Ast": "6.6", "Reb": "4.2", "3PT": "2.5"},
+     {"Pts": [24, 19, 27, 18, 23, 29, 20, 25, 17, 22],
+      "Ast": [7, 5, 9, 6, 8, 7, 4, 8, 6, 7]},
+     [("Points", "Pts", 21.5, False),
+      ("Assists", "Ast", 6.5, False)]),
+    # --- Game 5: Boston @ New York (NBA) ---
+    ("jayson-tatum", "Jayson Tatum", "Boston Celtics", "BOS", "SF", 5,
+     {"Pts": "27.9", "Reb": "8.6", "Ast": "5.4", "3PT": "2.9"},
+     {"Pts": [30, 25, 34, 22, 28, 31, 26, 29, 24, 33],
+      "Reb": [9, 7, 11, 8, 10, 6, 9, 8, 12, 7]},
+     [("Points", "Pts", 27.5, False),
+      ("Rebounds", "Reb", 8.5, False)]),
+    ("jaylen-brown", "Jaylen Brown", "Boston Celtics", "BOS", "SG", 5,
+     {"Pts": "23.8", "Reb": "6.1", "Ast": "4.4", "3PT": "2.6"},
+     {"Pts": [26, 21, 29, 19, 24, 27, 22, 25, 20, 28],
+      "3PT": [3, 2, 4, 1, 3, 2, 3, 4, 2, 3]},
+     [("Points", "Pts", 23.5, False),
+      ("Threes", "3PT", 2.5, False)]),
+    ("jalen-brunson", "Jalen Brunson", "New York Knicks", "NYK", "PG", 5,
+     {"Pts": "26.8", "Ast": "7.6", "Reb": "3.4", "3PT": "2.4"},
+     {"Pts": [29, 24, 33, 21, 27, 31, 25, 28, 23, 30],
+      "Ast": [8, 6, 10, 7, 9, 8, 5, 9, 7, 8]},
+     [("Points", "Pts", 26.5, True),
+      ("Assists", "Ast", 7.5, False)]),
+    ("karl-anthony-towns", "Karl-Anthony Towns", "New York Knicks", "NYK", "C", 5,
+     {"Pts": "23.2", "Reb": "10.9", "Ast": "3.1", "FG%": "52.4%"},
+     {"Pts": [25, 19, 28, 21, 24, 17, 26, 23, 20, 27],
+      "Reb": [12, 9, 14, 10, 11, 8, 13, 10, 9, 12]},
+     [("Points", "Pts", 22.5, False),
+      ("Rebounds", "Reb", 10.5, False)]),
+    # --- Game 6: Michigan State @ Duke (NCAAB) ---
+    ("jase-richardson", "Jase Richardson", "Michigan State Spartans", "MSU", "G", 6,
+     {"Pts": "13.8", "Reb": "3.1", "Ast": "2.4", "3PT": "1.9"},
+     {"Pts": [16, 11, 19, 9, 14, 17, 12, 15, 10, 18],
+      "3PT": [2, 1, 3, 1, 2, 3, 1, 2, 0, 3]},
+     [("Points", "Pts", 13.5, False),
+      ("Threes", "3PT", 1.5, False)]),
+    ("jeremy-fears-jr", "Jeremy Fears Jr.", "Michigan State Spartans", "MSU", "PG", 6,
+     {"Pts": "11.2", "Ast": "6.9", "Reb": "2.8", "Stl": "1.6"},
+     {"Pts": [13, 9, 15, 8, 12, 16, 10, 14, 7, 11],
+      "Ast": [8, 6, 9, 5, 7, 10, 6, 8, 4, 7]},
+     [("Points", "Pts", 11.5, False),
+      ("Assists", "Ast", 6.5, False)]),
+    ("cameron-boozer", "Cameron Boozer", "Duke Blue Devils", "DUKE", "PF", 6,
+     {"Pts": "18.7", "Reb": "9.2", "Ast": "3.4", "FG%": "57.8%"},
+     {"Pts": [21, 16, 24, 14, 19, 22, 15, 20, 17, 23],
+      "Reb": [10, 8, 12, 7, 9, 11, 6, 10, 8, 9]},
+     [("Points", "Pts", 17.5, True),
+      ("Rebounds", "Reb", 8.5, False)]),
+    ("isaiah-evans", "Isaiah Evans", "Duke Blue Devils", "DUKE", "SG", 6,
+     {"Pts": "12.9", "Reb": "2.6", "Ast": "1.8", "3PT": "2.8"},
+     {"Pts": [15, 10, 18, 8, 13, 16, 11, 14, 9, 17],
+      "3PT": [3, 2, 4, 1, 3, 4, 2, 3, 1, 4]},
+     [("Points", "Pts", 12.5, False),
+      ("Threes", "3PT", 2.5, False)]),
+    # --- Game 7: UConn @ Kansas (NCAAB) ---
+    ("solo-ball", "Solo Ball", "UConn Huskies", "UCONN", "SG", 7,
+     {"Pts": "14.8", "Reb": "3.4", "Ast": "1.9", "3PT": "2.6"},
+     {"Pts": [17, 12, 19, 11, 15, 18, 13, 16, 10, 20],
+      "3PT": [3, 2, 4, 1, 3, 3, 2, 4, 1, 4]},
+     [("Points", "Pts", 14.5, False),
+      ("Threes", "3PT", 2.5, False)]),
+    ("alex-karaban", "Alex Karaban", "UConn Huskies", "UCONN", "PF", 7,
+     {"Pts": "13.9", "Reb": "5.6", "Ast": "2.2", "Blk": "1.1"},
+     {"Pts": [15, 11, 17, 12, 14, 18, 10, 16, 13, 15],
+      "Reb": [6, 4, 8, 5, 7, 6, 3, 7, 5, 6]},
+     [("Points", "Pts", 13.5, False),
+      ("Rebounds", "Reb", 5.5, False)]),
+    ("flory-bidunga", "Flory Bidunga", "Kansas Jayhawks", "KU", "C", 7,
+     {"Pts": "10.8", "Reb": "7.9", "Blk": "1.8", "FG%": "66.1%"},
+     {"Pts": [12, 8, 14, 9, 11, 15, 7, 13, 10, 12],
+      "Reb": [9, 6, 11, 7, 8, 10, 5, 9, 7, 8]},
+     [("Points", "Pts", 10.5, False),
+      ("Rebounds", "Reb", 7.5, False)]),
+    ("melvin-council-jr", "Melvin Council Jr.", "Kansas Jayhawks", "KU", "PG", 7,
+     {"Pts": "11.9", "Ast": "4.8", "Reb": "3.6", "Stl": "1.4"},
+     {"Pts": [13, 9, 15, 10, 12, 16, 8, 14, 11, 13],
+      "Ast": [5, 4, 7, 3, 6, 5, 4, 6, 5, 4]},
+     [("Points", "Pts", 11.5, False),
+      ("Assists", "Ast", 4.5, False)]),
+]
+
+
+def _fmt_avg(values):
+    avg = sum(values) / len(values)
+    s = f"{avg:.1f}"
+    return s[:-2] if s.endswith(".0") else s
+
+
+def _build_player(raw):
+    slug, name, team, abbr, position, game_id, season, series, props = raw
+    game = _GAME_INDEX[game_id]
+    schedule = TEAM_SCHEDULES[f"{game['league']}:{abbr}"]
+    log = [
+        {"date": date, "opp": opp,
+         "stats": {stat: vals[i] for stat, vals in series.items()}}
+        for i, (date, opp) in enumerate(schedule)
+    ]
+    prop_views = []
+    for market, stat, line, featured in props:
+        vals = series[stat]
+        prop_views.append({
+            "market": market, "stat": stat, "line": line,
+            "l10_avg": _fmt_avg(vals),
+            "hits": sum(1 for v in vals if v > line),
+            "of": len(vals), "featured": featured,
+        })
+    return {
+        "slug": slug, "name": name, "team": team, "team_abbr": abbr,
+        "sport": game["sport"], "league": game["league"],
+        "position": position, "game_id": game_id,
+        "matchup": f"{game['away_abbr']} @ {game['home_abbr']}",
+        "season": season, "log_columns": list(series.keys()), "log": log,
+        "props": prop_views,
+    }
+
+
+PLAYERS = [_build_player(raw) for raw in _RAW_PLAYERS]
+
+# Per-sport views of the original football/basketball slate.
+MOCK_FOOTBALL = [g for g in MOCK_GAMES if g["sport"] == "football"]
+MOCK_BASKETBALL = [g for g in MOCK_GAMES if g["sport"] == "basketball"]
+
+
+# ---------------------------------------------------------------------------
+# Per-sport providers. API-Sports sells each sport family as its own API
+# with its own plan, so each sport gets its own provider entry point and
+# can light up independently as plans are added (see README).
+# ---------------------------------------------------------------------------
+
+class SportProvider:
+    """Base class for one sport family's provider: the mock slate.
+
+    The launch subclasses (football, basketball) mix in
+    RealProviderMixin to serve the real API-Sports feed when a key is
+    present, and fall back to these mock implementations whenever the
+    key is absent or a fetch fails, so the site never breaks.
+    """
+
+    sport = ""
+    api_base = ""
+
+    def __init__(self, mock_games, api_key=None, mock_players=None):
+        self._mock_games = mock_games
+        self._mock_players = mock_players or []
+        self.api_key = api_key
+
+    def _headers(self):
+        return {"x-apisports-key": self.api_key} if self.api_key else {}
+
+    # Mock implementations. FootballProvider and BasketballProvider
+    # override these with the real API-Sports feed (see RealProviderMixin
+    # below) and call back into these via super() whenever the key is
+    # absent or a fetch fails.
+    def todays_games(self):
+        return list(self._mock_games)
+
+    def game(self, game_id):
+        for g in self._mock_games:
+            if g["id"] == game_id:
+                return g
+        return None
+
+    # Mock player layer. The launch providers override this with real
+    # player-statistics mapping; hit rates stay computed from the
+    # last-10 log against the current line, exactly as the mock does.
+    def players_for_game(self, game_id):
+        return [p for p in self._mock_players if p["game_id"] == game_id]
+
+    def player(self, slug):
+        for p in self._mock_players:
+            if p["slug"] == slug:
+                return p
+        return None
+
+    def featured_props(self):
+        out = []
+        for p in self._mock_players:
+            for prop in p["props"]:
+                if prop.get("featured"):
+                    out.append({"slug": p["slug"], "name": p["name"],
+                                "team_abbr": p["team_abbr"],
+                                "game_id": p["game_id"],
+                                "matchup": p["matchup"], **prop})
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Real-data providers for the two launch families. apisports.py owns the
+# HTTP client, cache, budget guard, snapshots, and response mapping;
+# these classes own the per-league fetch strategy and the fallback
+# policy: any failed call leaves that league on its mock slate, and no
+# exception ever escapes into the app.
+# ---------------------------------------------------------------------------
+
+def _af_rank(statline):
+    """Key-player ranking for a football box-score line."""
+    return (statline.get("Pass Yds", 0) + statline.get("Rush Yds", 0)
+            + statline.get("Rec Yds", 0) + statline.get("Rec", 0) * 8)
+
+
+def _af_entry_date(raw):
+    """'Dec 6'-style date from an AF game object or player entry."""
+    game = raw.get("game") or raw
+    date = game.get("date") or {}
+    ts = date.get("timestamp") if isinstance(date, dict) else None
+    if ts:
+        return datetime.fromtimestamp(ts, tz=apisports.DENVER).strftime("%b %-d")
+    text = date.get("date") if isinstance(date, dict) else None
+    if text:
+        try:
+            return datetime.fromisoformat(str(text)).strftime("%b %-d")
+        except ValueError:
+            return ""
+    return ""
+
+
+def _af_opp(raw_game, team_id):
+    """"vs XXX" / "@ XXX" for a team in an AF game payload."""
+    teams = raw_game.get("teams") or {}
+    home_t, away_t = teams.get("home") or {}, teams.get("away") or {}
+    if team_id == home_t.get("id"):
+        return f"vs {apisports.team_abbr(away_t, apisports.NFL_CODES)}"
+    if team_id == away_t.get("id"):
+        return f"@ {apisports.team_abbr(home_t, apisports.NFL_CODES)}"
+    return ""
+
+
+def _norm_name(name):
+    return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+def _player_dict(slug, name, team, abbr, sport, league, position, game,
+                 season, log, props, column_order):
+    return {
+        "slug": slug, "name": name, "team": team, "team_abbr": abbr,
+        "sport": sport, "league": league, "position": position,
+        "game_id": game["id"],
+        "matchup": f"{game['away_abbr']} @ {game['home_abbr']}",
+        "season": season,
+        "log_columns": [c for c in column_order
+                        if any(c in row["stats"] for row in log)],
+        "log": log, "props": props,
+    }
+
+
+class RealProviderMixin:
+    """Real-feed behavior shared by the launch providers.
+
+    The slate is the source of truth: todays_games() builds it from the
+    API (per-league mock fallback on failure), game() resolves from it
+    and enriches the entry in place (team stats, odds -> line
+    snapshots, injuries), and the player layer builds lazily per game
+    and registers players by slug for their pages. Enrichment parts
+    refresh on their own TTLs (see apisports.py); the client underneath
+    enforces the daily request budget.
+    """
+
+    def _init_real(self):
+        self._clients = {}
+        self._slate = None
+        self._slate_at = 0.0
+        self._meta = {}
+        self._enrich_at = {}
+        self._player_cache = {}
+        self._player_registry = {}
+
+    def _client(self, name, base):
+        if name not in self._clients:
+            self._clients[name] = apisports.ApiSportsClient(
+                name, base, self.api_key)
+        return self._clients[name]
+
+    # -- hooks, implemented per family --------------------------------
+    def _fetch_slate(self):
+        raise NotImplementedError
+
+    def _fetch_stats(self, game, meta):
+        return None
+
+    def _fetch_lines(self, game, meta):
+        return None, None
+
+    def _fetch_injuries(self, game, meta):
+        return []
+
+    def _fetch_players(self, game, meta):
+        return []
+
+    # -- slate ---------------------------------------------------------
+    def _slate_ttl(self):
+        if self._slate and any(g["status"] == "live" for g in self._slate):
+            return TTL_LIVE
+        return TTL_SLATE
+
+    def _ensure_slate(self):
+        now = time.time()
+        if self._slate is not None and now - self._slate_at < self._slate_ttl():
+            return
+        built = None
+        try:
+            built = self._fetch_slate()
+        except Exception as exc:  # never break the site on a fetch bug
+            print(f"[aobe-stats] {self.sport} slate fetch failed: {exc}",
+                  flush=True)
+            built = None
+        if built is None:
+            self._slate, self._meta = list(self._mock_games), {}
+        else:
+            self._slate, self._meta = built
+            for g in self._slate:
+                self._apply_snapshots(g)
+        self._slate_at = now
+
+    def _apply_snapshots(self, g):
+        opened = apisports.line_open_now(g["id"])
+        if opened:
+            (g["spread_open"], g["total_open"], g["spread_now"],
+             g["total_now"], g["line_history"]) = opened
+
+    def todays_games(self):
+        if not self.api_key:
+            return super().todays_games()
+        self._ensure_slate()
+        return list(self._slate)
+
+    # -- game page -----------------------------------------------------
+    def game(self, game_id):
+        if not self.api_key:
+            return super().game(game_id)
+        self._ensure_slate()
+        g = next((x for x in self._slate if x["id"] == game_id), None)
+        if g is None:
+            return None
+        self._enrich(g)
+        return g
+
+    def _enrich(self, g):
+        meta = self._meta.get(g["id"])
+        if meta is None:
+            return  # mock-fallback game: already complete
+        now = time.time()
+        marks = self._enrich_at.setdefault(g["id"], {})
+        live = g["status"] == "live"
+        if now - marks.get("stats", 0) > (TTL_GAME_STATS if live else 900):
+            try:
+                stats = self._fetch_stats(g, meta)
+            except Exception:
+                stats = None
+            if stats:
+                g["stats"] = stats
+            marks["stats"] = now
+        if now - marks.get("odds", 0) > TTL_ODDS:
+            try:
+                spread, total = self._fetch_lines(g, meta)
+            except Exception:
+                spread, total = None, None
+            if spread is not None and total is not None:
+                apisports.record_line_snapshot(
+                    g["id"], g["league"], spread, total)
+            self._apply_snapshots(g)
+            if spread is not None:
+                g["spread_now"] = spread
+            if total is not None:
+                g["total_now"] = total
+            marks["odds"] = now
+        if now - marks.get("inj", 0) > TTL_INJURIES:
+            try:
+                g["injuries"] = self._fetch_injuries(g, meta) or []
+            except Exception:
+                pass
+            marks["inj"] = now
+
+    # -- players -------------------------------------------------------
+    def players_for_game(self, game_id):
+        if not self.api_key:
+            return super().players_for_game(game_id)
+        self._ensure_slate()
+        meta = self._meta.get(game_id)
+        if meta is None:
+            return super().players_for_game(game_id)
+        now = time.time()
+        cached = self._player_cache.get(game_id)
+        if cached and now - cached[0] < TTL_PLAYERS:
+            return cached[1]
+        g = next((x for x in self._slate if x["id"] == game_id), None)
+        try:
+            players = self._fetch_players(g, meta) or []
+        except Exception:
+            players = []
+        for p in players:
+            existing = self._player_registry.get(p["slug"])
+            if existing is not None and existing["name"] != p["name"]:
+                p["slug"] = f"{p['slug']}-{p['team_abbr'].lower()}"
+            self._player_registry[p["slug"]] = p
+        self._player_cache[game_id] = (now, players)
+        return players
+
+    def player(self, slug):
+        if self.api_key and slug in self._player_registry:
+            return self._player_registry[slug]
+        return super().player(slug)
+
+    def featured_props(self):
+        if not self.api_key:
+            return super().featured_props()
+        # Real mode: feature only players already built for a game page
+        # (building them here would burn the request budget on spec).
+        out = []
+        for _ts, players in self._player_cache.values():
+            for p in players:
+                for prop in p["props"]:
+                    if prop.get("featured"):
+                        out.append({"slug": p["slug"], "name": p["name"],
+                                    "team_abbr": p["team_abbr"],
+                                    "game_id": p["game_id"],
+                                    "matchup": p["matchup"], **prop})
+        return out
+
+
+class FootballProvider(RealProviderMixin, SportProvider):
+    sport = "football"
+    api_base = "https://v1.american-football.api-sports.io"  # API-American-Football
+
+    # League ids per the API-NFL documentation: NFL = 1, NCAA = 2.
+    AF_LEAGUES = (("NFL", 1), ("NCAAF", 2))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_real()
+
+    def _af(self):
+        return self._client("american-football", self.api_base)
+
+    def _fetch_slate(self):
+        client = self._af()
+        games, meta = [], {}
+        any_success = False
+        today = apisports.denver_today().isoformat()
+        for league_name, league_id in self.AF_LEAGUES:
+            raw = None
+            for season in (apisports.current_season_year(),
+                           apisports.current_season_year() - 1):
+                raw = client.get("/games", {
+                    "league": league_id, "season": season,
+                    "date": today, "timezone": "America/Denver",
+                }, ttl=TTL_LIVE)
+                if raw:
+                    break
+            if raw is None:
+                games.extend(g for g in self._mock_games
+                             if g["league"] == league_name)
+                continue
+            any_success = True
+            pairs = [p for p in (apisports.map_af_game(r, league_name)
+                                 for r in raw) if p]
+            if not pairs and league_name == "NCAAF":
+                # An empty success for college is likelier a wrong
+                # league id than a gameless day in season; fall back
+                # for this league only.
+                games.extend(g for g in self._mock_games
+                             if g["league"] == "NCAAF")
+                continue
+            for g, m in pairs:
+                games.append(g)
+                meta[g["id"]] = m
+        if not any_success:
+            return None
+        return games, meta
+
+    def _fetch_stats(self, game, meta):
+        raw = self._af().get("/games/statistics/teams",
+                             {"game": game["id"]}, ttl=TTL_GAME_STATS)
+        if not raw:
+            return None
+        if game["status"] == "live":
+            minutes = apisports.af_minutes_elapsed(meta)
+        elif game["status"] == "final":
+            minutes = 60.0
+        else:
+            minutes = None
+        return apisports.map_af_team_stats(
+            raw, meta["home_id"], meta["away_id"], minutes)
+
+    def _fetch_lines(self, game, meta):
+        raw = self._af().get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
+        if raw is None:
+            return None, None
+        return apisports.parse_soccer_style_lines(raw)
+
+    def _fetch_injuries(self, game, meta):
+        out = []
+        for side, key in (("away", "away_id"), ("home", "home_id")):
+            raw = self._af().get(
+                "/injuries", {"team": meta[key], "season": meta["season"]},
+                ttl=TTL_INJURIES)
+            if raw:
+                out.extend(apisports.map_af_injuries(
+                    raw, game[f"{side}_abbr"]))
+        return out
+
+    def _fetch_players(self, game, meta):
+        client = self._af()
+        raw = client.get("/games/statistics/players",
+                         {"game": game["id"]}, ttl=TTL_PLAYERS)
+        if not raw:
+            return []  # no box score yet (upcoming) -> no props yet
+        odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
+        prop_lines = apisports.parse_player_prop_lines(odds_raw) \
+            if odds_raw else {}
+        by_team = {}
+        for entry in raw:
+            line = apisports.af_player_statline(entry)
+            if not line:
+                continue
+            tid = (entry.get("team") or {}).get("id")
+            by_team.setdefault(tid, []).append((entry, line))
+        players = []
+        for side, tid in (("away", meta["away_id"]),
+                          ("home", meta["home_id"])):
+            ranked = sorted(by_team.get(tid, []),
+                            key=lambda el: _af_rank(el[1]),
+                            reverse=True)[:3]
+            for rank, (entry, line) in enumerate(ranked):
+                p = self._build_af_player(entry, line, game, meta, side,
+                                          tid, prop_lines,
+                                          featured=(rank == 0))
+                if p:
+                    players.append(p)
+        return players
+
+    def _build_af_player(self, entry, line, game, meta, side, team_id,
+                         prop_lines, featured):
+        player = entry.get("player") or {}
+        pid, name = player.get("id"), player.get("name")
+        if not pid or not name:
+            return None
+        log_entries, season_series = self._af_player_history(
+            pid, team_id, meta)
+        if len(log_entries) < 3:
+            return None  # not enough history for an honest hit rate
+        series = {}
+        for e in log_entries:
+            for label, v in e["stats"].items():
+                series.setdefault(label, []).append(v)
+        season = {label: apisports.fmt_avg(vals)
+                  for label, vals in season_series.items() if vals}
+        props = []
+        for market, stat, line_ in prop_lines.get(
+                apisports.slugify(name), []):
+            vals = series.get(stat) or []
+            if len(vals) >= 3:
+                props.append(apisports.build_prop_view(
+                    market, stat, line_, vals[:10],
+                    featured=featured and not props))
+        return _player_dict(
+            apisports.slugify(name), name, game[side],
+            game[f"{side}_abbr"], "football", game["league"],
+            apisports.af_player_position(line, entry), game, season,
+            log_entries[:10], props, apisports.AF_STAT_LABELS)
+
+    def _af_player_history(self, pid, team_id, meta):
+        """(last-10 log entries, season series) for one AF player.
+
+        Primary source: /players/statistics?player=&season=. Whether
+        that endpoint returns per-game entries or season aggregates is
+        UNVERIFIED (see apisports.py): per-game entries (they carry a
+        "game" ref) become the log directly, newest first by game id.
+        Otherwise, crawl the team's last 10 finished games' box scores
+        (one call each, cached; expensive on the free tier, and the
+        client's budget guard caps the damage).
+        """
+        client = self._af()
+        raw = client.get("/players/statistics",
+                         {"player": pid, "season": meta["season"]},
+                         ttl=TTL_PLAYERS)
+        season_series = {}
+        per_game = []
+        for e in raw or []:
+            st = apisports.af_player_statline(e)
+            if not st:
+                continue
+            for label, v in st.items():
+                season_series.setdefault(label, []).append(v)
+            gid = (e.get("game") or {}).get("id")
+            if gid:
+                per_game.append((gid, e, st))
+        if len(per_game) >= 3:
+            per_game.sort(key=lambda t: t[0], reverse=True)
+            entries = [{"date": _af_entry_date(e), "opp": "",
+                        "stats": st} for _gid, e, st in per_game[:10]]
+            return entries, season_series
+        entries = []
+        if team_id is not None:
+            games_raw = client.get(
+                "/games", {"team": team_id, "season": meta["season"]},
+                ttl=TTL_PLAYERS)
+            cands = []
+            for r in games_raw or []:
+                short = str(((r.get("game") or {}).get("status") or {})
+                            .get("short") or "").upper()
+                if short in apisports.AF_FINAL:
+                    cands.append(r)
+            cands.sort(key=lambda r: (r.get("game") or {}).get("id") or 0,
+                       reverse=True)
+            for r in cands[:10]:
+                gid = (r.get("game") or {}).get("id")
+                box = client.get("/games/statistics/players",
+                                 {"game": gid}, ttl=TTL_PLAYERS)
+                for e in box or []:
+                    if (e.get("player") or {}).get("id") == pid:
+                        st = apisports.af_player_statline(e)
+                        if st:
+                            entries.append({
+                                "date": _af_entry_date(r),
+                                "opp": _af_opp(r, team_id),
+                                "stats": st})
+                        break
+            if entries and not season_series:
+                for e in entries:
+                    for label, v in e["stats"].items():
+                        season_series.setdefault(label, []).append(v)
+        return entries, season_series
+
+
+class BasketballProvider(RealProviderMixin, SportProvider):
+    sport = "basketball"
+    api_base = "https://v1.basketball.api-sports.io"  # API-Basketball (NCAAB)
+    nba_base = "https://v2.nba.api-sports.io"         # API-NBA (NBA)
+
+    BB_NBA_LEAGUE_ID = 12    # API-Basketball league id for the NBA
+    BB_NCAA_LEAGUE_ID = 116  # UNVERIFIED — see apisports.py docstring
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_real()
+
+    def _nba(self):
+        return self._client("nba", self.nba_base)
+
+    def _bb(self):
+        return self._client("basketball", self.api_base)
+
+    def _fetch_slate(self):
+        games, meta = [], {}
+        any_success = False
+        # NBA via API-NBA v2. US evening games straddle two UTC dates,
+        # so fetch Denver today + tomorrow and keep Denver-today games.
+        nba_raw, nba_failed = [], False
+        for day in (apisports.denver_today(),
+                    apisports.denver_today() + timedelta(days=1)):
+            raw = self._nba().get("/games", {
+                "date": day.isoformat(), "league": "standard",
+                "season": apisports.current_season_year(),
+            }, ttl=TTL_LIVE)
+            if raw is None:
+                nba_failed = True
+                break
+            nba_raw.extend(raw)
+        if nba_failed:
+            games.extend(g for g in self._mock_games if g["league"] == "NBA")
+        else:
+            any_success = True
+            today_iso = apisports.denver_today().isoformat()
+            seen = set()
+            for r in nba_raw:
+                pair = apisports.map_nba_game(r)
+                if not pair:
+                    continue
+                g, m = pair
+                if m.get("denver_date") != today_iso or g["id"] in seen:
+                    continue
+                seen.add(g["id"])
+                games.append(g)
+                meta[g["id"]] = m
+        # NCAAB via API-Basketball v1.
+        raw = None
+        for season in (apisports.bb_season_span(),
+                       apisports.bb_season_span(
+                           apisports.current_season_year() - 1)):
+            raw = self._bb().get("/games", {
+                "league": self.BB_NCAA_LEAGUE_ID, "season": season,
+                "date": apisports.denver_today().isoformat(),
+                "timezone": "America/Denver",
+            }, ttl=TTL_LIVE)
+            if raw:
+                break
+        if raw is None:
+            games.extend(g for g in self._mock_games
+                         if g["league"] == "NCAAB")
+        else:
+            any_success = True
+            pairs = [p for p in (apisports.map_bb_game(r, "NCAAB")
+                                 for r in raw) if p]
+            if not pairs:
+                # NCAA league id is UNVERIFIED; an empty success is
+                # likelier a wrong id than a gameless day in season.
+                games.extend(g for g in self._mock_games
+                             if g["league"] == "NCAAB")
+            for g, m in pairs:
+                games.append(g)
+                meta[g["id"]] = m
+        if not any_success:
+            return None
+        return games, meta
+
+    def _fetch_stats(self, game, meta):
+        if meta["api"] == "nba":
+            raw = self._nba().get("/games/statistics",
+                                  {"id": game["id"]}, ttl=TTL_GAME_STATS)
+            if not raw:
+                return None
+            return apisports.map_nba_team_stats(
+                raw, meta["home_code"], meta["away_code"],
+                game["home_score"], game["away_score"],
+                apisports.nba_minutes_elapsed(meta))
+        raw = self._bb().get("/games/statistics/teams",
+                             {"game": game["id"]}, ttl=TTL_GAME_STATS)
+        if not raw:
+            return None
+        return apisports.map_bb_team_stats(
+            raw, meta["home_id"], meta["away_id"])
+
+    def _fetch_lines(self, game, meta):
+        if meta["api"] == "bb":
+            raw = self._bb().get("/odds", {"game": game["id"]},
+                                 ttl=TTL_ODDS)
+            return apisports.parse_soccer_style_lines(raw) \
+                if raw else (None, None)
+        # NBA: try API-NBA v2 odds first (UNVERIFIED that v2 exposes an
+        # odds endpoint); otherwise match the game on API-Basketball v1
+        # (NBA = league 12 there) and take its lines.
+        raw = self._nba().get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
+        if raw:
+            lines = apisports.parse_soccer_style_lines(raw)
+            if lines != (None, None):
+                return lines
+        v1_id = self._bb_nba_game_id(game, meta)
+        if v1_id is not None:
+            raw = self._bb().get("/odds", {"game": v1_id}, ttl=TTL_ODDS)
+            if raw:
+                return apisports.parse_soccer_style_lines(raw)
+        return None, None
+
+    def _bb_nba_game_id(self, game, meta):
+        """The API-Basketball v1 id for an API-NBA v2 game, matched by
+        team names on the same Denver date (the two products number
+        their games independently)."""
+        raw = self._bb().get("/games", {
+            "league": self.BB_NBA_LEAGUE_ID,
+            "season": apisports.bb_season_span(meta["season"]),
+            "date": meta.get("denver_date")
+                    or apisports.denver_today().isoformat(),
+            "timezone": "America/Denver",
+        }, ttl=TTL_ODDS)
+        if not raw:
+            return None
+        want = {_norm_name(game["home"]), _norm_name(game["away"])}
+        for r in raw:
+            teams = r.get("teams") or {}
+            names = {_norm_name((teams.get("home") or {}).get("name", "")),
+                     _norm_name((teams.get("away") or {}).get("name", ""))}
+            if names == want:
+                return r.get("id")
+        return None
+
+    def _fetch_injuries(self, game, meta):
+        # Neither API-NBA v2 nor API-Basketball v1 documents an
+        # injuries endpoint; the game page shows "No injuries
+        # reported" for real basketball games until a source exists.
+        return []
+
+    def _fetch_players(self, game, meta):
+        if meta["api"] == "nba":
+            return self._fetch_nba_players(game, meta)
+        return self._fetch_bb_players(game, meta)
+
+    # -- NBA players (API-NBA v2) --------------------------------------
+    def _fetch_nba_players(self, game, meta):
+        client = self._nba()
+        raw = client.get("/players/statistics", {"game": game["id"]},
+                         ttl=TTL_PLAYERS)
+        if not raw:
+            return []
+        odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
+        prop_lines = apisports.parse_player_prop_lines(odds_raw) \
+            if odds_raw else {}
+        by_team = {}
+        for entry in raw:
+            line = apisports.nba_player_statline(entry)
+            if not line:
+                continue
+            tid = (entry.get("team") or {}).get("id")
+            by_team.setdefault(tid, []).append(entry)
+        players = []
+        for side, tid in (("away", meta["away_id"]),
+                          ("home", meta["home_id"])):
+            ranked = sorted(
+                by_team.get(tid, []),
+                key=lambda e: apisports.nba_player_statline(e).get("Pts", 0),
+                reverse=True)[:3]
+            for rank, entry in enumerate(ranked):
+                p = self._build_nba_player(entry, game, meta, side, tid,
+                                           prop_lines,
+                                           featured=(rank == 0))
+                if p:
+                    players.append(p)
+        return players
+
+    def _build_nba_player(self, entry, game, meta, side, team_id,
+                          prop_lines, featured):
+        player = entry.get("player") or {}
+        pid = player.get("id")
+        name = " ".join(x for x in (player.get("firstname"),
+                                    player.get("lastname")) if x) \
+            or player.get("name")
+        if not pid or not name:
+            return None
+        client = self._nba()
+        raw = client.get("/players/statistics",
+                         {"id": pid, "season": meta["season"]},
+                         ttl=TTL_PLAYERS)
+        entries = [e for e in raw or [] if apisports.nba_player_statline(e)]
+        if len(entries) < 3:
+            return None  # not enough history for an honest hit rate
+        season_series = {}
+        for e in entries:
+            for label, v in apisports.nba_player_statline(e).items():
+                season_series.setdefault(label, []).append(v)
+        season = {label: apisports.fmt_avg(vals)
+                  for label, vals in season_series.items() if vals}
+        # Dates/opponents for the log come from the team's season
+        # schedule (one call, cached across the team's players).
+        info = {}
+        team_games = client.get(
+            "/games", {"team": team_id, "season": meta["season"]},
+            ttl=TTL_PLAYERS)
+        for r in team_games or []:
+            pair = apisports.map_nba_game(r)
+            if pair:
+                g2, m2 = pair
+                info[g2["id"]] = (g2, m2)
+        entries.sort(key=lambda e: (e.get("game") or {}).get("id") or 0,
+                     reverse=True)  # game ids grow over the season
+        log = []
+        for e in entries[:10]:
+            gid = (e.get("game") or {}).get("id")
+            date, opp = "", ""
+            if gid in info:
+                g2, m2 = info[gid]
+                if m2.get("denver_date"):
+                    date = datetime.fromisoformat(
+                        m2["denver_date"]).strftime("%b %-d")
+                if team_id == m2.get("home_id"):
+                    opp = f"vs {g2['away_abbr']}"
+                elif team_id == m2.get("away_id"):
+                    opp = f"@ {g2['home_abbr']}"
+            log.append({"date": date, "opp": opp,
+                        "stats": apisports.nba_player_statline(e)})
+        series = {}
+        for row in log:
+            for label, v in row["stats"].items():
+                series.setdefault(label, []).append(v)
+        props = []
+        for market, stat, line_ in prop_lines.get(
+                apisports.slugify(name), []):
+            vals = series.get(stat) or []
+            if len(vals) >= 3:
+                props.append(apisports.build_prop_view(
+                    market, stat, line_, vals,
+                    featured=featured and not props))
+        return _player_dict(
+            apisports.slugify(name), name, game[side],
+            game[f"{side}_abbr"], "basketball", game["league"],
+            entry.get("pos") or "", game, season, log, props,
+            ("Pts", "Reb", "Ast", "3PT"))
+
+    # -- NCAAB players (API-Basketball v1) ------------------------------
+    def _fetch_bb_players(self, game, meta):
+        client = self._bb()
+        raw = client.get("/games/statistics/players",
+                         {"game": game["id"]}, ttl=TTL_PLAYERS)
+        if not raw:
+            return []
+        odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
+        prop_lines = apisports.parse_player_prop_lines(odds_raw) \
+            if odds_raw else {}
+        by_team = {}
+        for entry in raw:
+            line = apisports.bb_player_statline(entry)
+            if line:
+                tid = (entry.get("team") or {}).get("id")
+                by_team.setdefault(tid, []).append((entry, line))
+        players = []
+        for side, tid in (("away", meta["away_id"]),
+                          ("home", meta["home_id"])):
+            ranked = sorted(by_team.get(tid, []),
+                            key=lambda el: el[1].get("Pts", 0),
+                            reverse=True)[:3]
+            for rank, (entry, _line) in enumerate(ranked):
+                p = self._build_bb_player(entry, game, meta, side,
+                                          prop_lines,
+                                          featured=(rank == 0))
+                if p:
+                    players.append(p)
+        return players
+
+    def _build_bb_player(self, entry, game, meta, side, prop_lines,
+                         featured):
+        player = entry.get("player") or {}
+        pid, name = player.get("id"), player.get("name")
+        if not pid or not name:
+            return None
+        # UNVERIFIED: API-Basketball v1 may not expose a per-player
+        # statistics endpoint at all. If it answers, entries are
+        # expected in the confirmed /games/statistics/players shape,
+        # one per game; if it does not, the player is skipped — no
+        # history means no honest hit rate.
+        raw = self._bb().get("/players/statistics",
+                             {"id": pid, "season": meta["season"]},
+                             ttl=TTL_PLAYERS)
+        by_game = {}
+        season_series = {}
+        for e in raw or []:
+            st = apisports.bb_player_statline(e)
+            if not st:
+                continue
+            for label, v in st.items():
+                season_series.setdefault(label, []).append(v)
+            gid = (e.get("game") or {}).get("id")
+            if gid:
+                by_game[gid] = st
+        if len(by_game) < 3:
+            return None
+        gids = sorted(by_game, reverse=True)[:10]
+        log = [{"date": "", "opp": "", "stats": by_game[g]} for g in gids]
+        season = {label: apisports.fmt_avg(vals)
+                  for label, vals in season_series.items() if vals}
+        series = {}
+        for row in log:
+            for label, v in row["stats"].items():
+                series.setdefault(label, []).append(v)
+        props = []
+        for market, stat, line_ in prop_lines.get(
+                apisports.slugify(name), []):
+            vals = series.get(stat) or []
+            if len(vals) >= 3:
+                props.append(apisports.build_prop_view(
+                    market, stat, line_, vals,
+                    featured=featured and not props))
+        return _player_dict(
+            apisports.slugify(name), name, game[side],
+            game[f"{side}_abbr"], "basketball", game["league"],
+            "", game, season, log, props, ("Pts", "Reb", "Ast", "3PT"))
+
+
+class HockeyProvider(SportProvider):
+    sport = "hockey"
+    api_base = "https://v1.hockey.api-sports.io"  # API-Hockey
+
+
+class SoccerProvider(SportProvider):
+    sport = "soccer"
+    api_base = "https://v3.football.api-sports.io"  # API-Football (soccer)
+
+
+class BaseballProvider(SportProvider):
+    sport = "baseball"
+    api_base = "https://v1.baseball.api-sports.io"  # API-Baseball
+
+
+SPORT_PROVIDER_CLASSES = {
+    "football": FootballProvider,
+    "basketball": BasketballProvider,
+    "hockey": HockeyProvider,
+    "soccer": SoccerProvider,
+    "baseball": BaseballProvider,
+}
+
+SPORT_MOCK_GAMES = {
+    "football": MOCK_FOOTBALL,
+    "basketball": MOCK_BASKETBALL,
+    "hockey": MOCK_HOCKEY,
+    "soccer": MOCK_SOCCER,
+    "baseball": MOCK_BASEBALL,
+}
+
+# The props layer exists for football and basketball today; other sports
+# return no players until their player feeds light up.
+SPORT_MOCK_PLAYERS = {
+    "football": [p for p in PLAYERS if p["sport"] == "football"],
+    "basketball": [p for p in PLAYERS if p["sport"] == "basketball"],
+}
+
+# Aggregation order for the mixed "All Games" slate.
+PROVIDER_SPORT_ORDER = ["football", "basketball", "hockey", "soccer", "baseball"]
+
+
+class AllSportsProvider:
+    """Facade the app talks to: aggregates every sport's provider."""
+
+    name = "all-sports"
+
+    def __init__(self, api_key=None):
+        self.providers = {
+            sport: SPORT_PROVIDER_CLASSES[sport](
+                SPORT_MOCK_GAMES[sport], api_key,
+                SPORT_MOCK_PLAYERS.get(sport, []))
+            for sport in PROVIDER_SPORT_ORDER
+        }
+
+    def sport_provider(self, sport):
+        return self.providers.get(sport)
+
+    def todays_games(self):
+        games = []
+        for sport in PROVIDER_SPORT_ORDER:
+            games.extend(self.providers[sport].todays_games())
+        return games
+
+    def game(self, game_id):
+        for sport in PROVIDER_SPORT_ORDER:
+            g = self.providers[sport].game(game_id)
+            if g is not None:
+                return g
+        return None
+
+    def players_for_game(self, game_id):
+        g = self.game(game_id)
+        if g is None:
+            return []
+        return self.providers[g["sport"]].players_for_game(game_id)
+
+    def player(self, slug):
+        for sport in PROVIDER_SPORT_ORDER:
+            p = self.providers[sport].player(slug)
+            if p is not None:
+                return p
+        return None
+
+    def featured_props(self, limit=6):
+        out = []
+        for sport in ("football", "basketball"):
+            out.extend(self.providers[sport].featured_props())
+        return out[:limit]
+
+
+def get_provider():
+    """The aggregated provider for every sport family.
+
+    The key arrives via the API_SPORTS_KEY environment variable — the
+    same key works across the API-Sports sport APIs at api-sports.io,
+    though each family is its own plan (see README's what's-left note).
+    """
+    key = os.environ.get("API_SPORTS_KEY", "").strip()
+    return AllSportsProvider(key or None)
+
+
+def get_sport_provider(sport):
+    """Entry point for a single sport family's provider."""
+    return get_provider().sport_provider(sport)

@@ -1,0 +1,1091 @@
+"""
+AOBE Stats — API-Sports real-data layer.
+
+HTTP client, TTL cache, daily-budget guard, line snapshots, and the
+response-mapping functions that turn API-Sports payloads into the
+normalized game/player dicts documented at the top of provider.py.
+provider.py owns the providers and the mock fallback; this module owns
+everything that knows what an API-Sports response looks like.
+
+CONFIRMED against the vendor's own documentation (read Dec 10, 2026,
+api-sports.io/documentation/...):
+- Every API answers with the same envelope:
+  {"get": ..., "parameters": ..., "errors": [...], "results": n,
+   "response": [...]} — and many failures arrive INSIDE an HTTP 200,
+  so a non-empty "errors" must be treated as a failed call.
+- Auth is the "x-apisports-key" header; one key works on every host.
+- API-American-Football (branded "API-NFL", host
+  v1.american-football.api-sports.io): identity is wrapped under
+  "game", season is an integer year, scores carry quarters, game
+  status shorts are NS / Q1-Q4 / OT / HT / FT, and /games accepts a
+  "timezone" parameter. League ids: NFL = 1, NCAA = 2. Team box scores
+  carry first downs, 3rd/4th downs, plays & yards, passing/rushing,
+  red-zone trips, penalties, turnovers, time of possession; player box
+  scores are grouped passing / rushing / receiving / fumbles /
+  interceptions / defense / returns / kicking / punting. Injuries are
+  listed per team with a status (e.g. Questionable, Out) and a report.
+  Odds bet types include Home/Away, Asian Handicap, Over/Under.
+- API-Basketball v1 (host v1.basketball.api-sports.io): season is a
+  span string ("2025-2026"). /games/statistics/players entries are
+  {game:{id}, team:{id}, player:{id,name}, type, minutes,
+   field_goals{total,attempts,percentage},
+   threepoint_goals{...}, freethrows_goals{...}, rebounds{total},
+   assists, points} — read verbatim from the docs example.
+
+UNVERIFIED ASSUMPTIONS (could not be confirmed from the docs without a
+live key; each is also flagged at its call site):
+- Exact field names inside API-American-Football statistics groups
+  (e.g. passing "yards") and whether /players/statistics returns
+  per-game entries or season aggregates. The parsers below accept
+  several spellings/shapes and degrade to "no data" rather than guess.
+- Whether the "status" object on AF/BB games carries a "timer".
+- API-NBA v2 (host v2.nba.api-sports.io) field-level shapes are from
+  the widely mirrored v2 schema (teams carry "code"; scores carry
+  "points" + "linescore"; team statistics is a list holding one dict
+  of counting stats) — the v2 docs page itself is JS-rendered and did
+  not yield its examples to a text fetch.
+- API-Basketball league ids NBA = 12 and NCAA = 116, and whether v1
+  basketball has a per-player /players/statistics endpoint at all.
+- Odds value label formats ("Home -3.5", "Over 47.5", player markets
+  like "Patrick Mahomes Over 274.5"). The odds parsers are regex-based
+  and return None/{} when the labels do not match.
+"""
+
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+DENVER = ZoneInfo("America/Denver")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+SNAPSHOT_PATH = os.path.join(DATA_DIR, "line_snapshots.json")
+
+# Cache TTLs (seconds). Live slates refresh fast; everything else is
+# minutes-scale so the free tier's 100 requests/day per API survives.
+TTL_LIVE = 30          # games list / a slate containing live games
+TTL_SLATE = 300        # a slate with nothing live (5 min)
+TTL_GAME_STATS = 60    # team statistics for one game
+TTL_ODDS = 300         # odds for one game (5 min) — the snapshot cadence
+TTL_INJURIES = 900     # injuries (15 min)
+TTL_PLAYERS = 900      # player logs / season stats (15 min)
+
+DAILY_BUDGET = 95      # free tier allows 100/day per API; keep a margin
+HTTP_TIMEOUT = 6       # seconds
+
+_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Small shared helpers
+# ---------------------------------------------------------------------------
+
+def _num(value):
+    """Best-effort float from an API value ("47.6", -3.5, 21, None)."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip().rstrip("%"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(value):
+    n = _num(value)
+    return int(n) if n is not None else None
+
+
+def fmt_avg(values):
+    """One-decimal average string, trailing .0 stripped (mock format)."""
+    avg = sum(values) / len(values)
+    s = f"{avg:.1f}"
+    return s[:-2] if s.endswith(".0") else s
+
+
+def slugify(name):
+    return re.sub(r"[^a-z0-9]+", "-", str(name).lower()).strip("-")
+
+
+def denver_today():
+    return datetime.now(DENVER).date()
+
+
+def current_season_year(today=None):
+    """Season-start year for the US fall leagues (NFL/NCAAF/NBA/NCAAB):
+    Aug-Dec -> this year, Jan-Jul -> last year."""
+    today = today or denver_today()
+    return today.year if today.month >= 8 else today.year - 1
+
+
+def bb_season_span(year=None):
+    """API-Basketball v1 season format: "2025-2026"."""
+    year = year if year is not None else current_season_year()
+    return f"{year}-{year + 1}"
+
+
+def fmt_start_detail(dt, today=None):
+    """Upcoming-game detail text in the mock style: "Sun 2:25 PM MT",
+    "Today 8:30 PM MT", "Tomorrow 1:00 PM MT"."""
+    today = today or denver_today()
+    t = dt.strftime("%-I:%M %p")
+    if dt.date() == today:
+        return f"Today {t} MT"
+    if dt.date() == today + timedelta(days=1):
+        return f"Tomorrow {t} MT"
+    return f"{dt.strftime('%a')} {t} MT"
+
+
+def build_prop_view(market, stat, line, values, featured=False):
+    """One prop dict, computed exactly the way the mock layer computes
+    it: hits = last-10 games that went over the line."""
+    return {
+        "market": market, "stat": stat, "line": line,
+        "l10_avg": fmt_avg(values),
+        "hits": sum(1 for v in values if v > line),
+        "of": len(values), "featured": featured,
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTTP client: TTL cache + daily budget + request log
+# ---------------------------------------------------------------------------
+
+class ApiSportsClient:
+    """Thin GET client for one API-Sports host.
+
+    get() returns the envelope's "response" list, or None on ANY
+    failure: no key, budget exhausted (with no stale cache to serve),
+    HTTP error, timeout, malformed JSON, or a non-empty "errors" in
+    the envelope. Callers treat None as "fall back / leave unchanged".
+    """
+
+    def __init__(self, name, base, api_key, daily_budget=DAILY_BUDGET):
+        self.name = name
+        self.base = base.rstrip("/")
+        self.api_key = api_key
+        self.daily_budget = daily_budget
+        self._cache = {}   # (path, params-key) -> (expires_epoch, response)
+        self._counts = {}  # "YYYY-MM-DD" (Denver) -> requests made
+
+    def requests_today(self):
+        return self._counts.get(denver_today().isoformat(), 0)
+
+    def get(self, path, params=None, ttl=TTL_SLATE):
+        if not self.api_key:
+            return None
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        key = (path, tuple(sorted(params.items())))
+        now = time.time()
+        with _LOCK:
+            hit = self._cache.get(key)
+            if hit and hit[0] > now:
+                return hit[1]
+            today = denver_today().isoformat()
+            count = self._counts.get(today, 0)
+            if count >= self.daily_budget:
+                print(f"[aobe-stats] api-sports {self.name}: daily budget "
+                      f"reached ({count}/{self.daily_budget}); serving "
+                      f"stale cache or fallback for {path}", flush=True)
+                return hit[1] if hit else None
+            self._counts[today] = count + 1
+            count += 1
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(
+            url, headers={"x-apisports-key": self.api_key,
+                          "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:  # HTTP error, timeout, bad JSON, no net
+            print(f"[aobe-stats] api-sports {self.name}: GET {path} "
+                  f"failed ({exc.__class__.__name__}) — request "
+                  f"#{count} today", flush=True)
+            return None
+        errors = payload.get("errors") if isinstance(payload, dict) else None
+        if errors:
+            print(f"[aobe-stats] api-sports {self.name}: GET {path} "
+                  f"returned errors {errors!r} — request #{count} today",
+                  flush=True)
+            return None
+        response = payload.get("response") if isinstance(payload, dict) else None
+        if not isinstance(response, list):
+            print(f"[aobe-stats] api-sports {self.name}: GET {path} "
+                  f"malformed envelope — request #{count} today", flush=True)
+            return None
+        print(f"[aobe-stats] api-sports {self.name}: GET {path} "
+              f"{params or ''} — request #{count} today", flush=True)
+        with _LOCK:
+            self._cache[key] = (now + ttl, response)
+        return response
+
+
+# ---------------------------------------------------------------------------
+# Line snapshots: our own opening-vs-current history, one JSON file.
+# Every odds fetch that yields a spread/total appends a point (when the
+# line changed); the series is the file's list, open = first point,
+# now = last point. Falls back cleanly when the file does not exist.
+# ---------------------------------------------------------------------------
+
+def _load_snapshots():
+    try:
+        with open(SNAPSHOT_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def record_line_snapshot(game_id, league, spread, total):
+    """Append {ts, spread, total} for a game when it is new or changed.
+    Returns the game's full snapshot list."""
+    with _LOCK:
+        store = _load_snapshots()
+        entry = store.setdefault(str(game_id), {"league": league, "snapshots": []})
+        snaps = entry["snapshots"]
+        if not snaps or snaps[-1]["spread"] != spread or snaps[-1]["total"] != total:
+            snaps.append({
+                "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "spread": spread, "total": total,
+            })
+            entry["snapshots"] = snaps[-200:]
+        # Prune games whose last snapshot is over a week old.
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        store = {gid: e for gid, e in store.items()
+                 if e["snapshots"] and e["snapshots"][-1]["ts"] >= cutoff}
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = SNAPSHOT_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(store, fh)
+            os.replace(tmp, SNAPSHOT_PATH)
+        except Exception as exc:
+            print(f"[aobe-stats] snapshot write failed: {exc}", flush=True)
+        return store.get(str(game_id), entry)["snapshots"]
+
+
+def line_open_now(game_id):
+    """(spread_open, total_open, spread_now, total_now, history) built
+    from snapshots, or None when no snapshot exists for the game."""
+    snaps = _load_snapshots().get(str(game_id), {}).get("snapshots") or []
+    if not snaps:
+        return None
+    first, last = snaps[0], snaps[-1]
+    return (first["spread"], first["total"], last["spread"], last["total"],
+            list(snaps))
+
+
+# ---------------------------------------------------------------------------
+# Team abbreviations. The payloads are checked for a "code" first; these
+# tables cover the common case where a games payload omits it.
+# ---------------------------------------------------------------------------
+
+NFL_CODES = {
+    "Arizona Cardinals": "ARI", "Atlanta Falcons": "ATL",
+    "Baltimore Ravens": "BAL", "Buffalo Bills": "BUF",
+    "Carolina Panthers": "CAR", "Chicago Bears": "CHI",
+    "Cincinnati Bengals": "CIN", "Cleveland Browns": "CLE",
+    "Dallas Cowboys": "DAL", "Denver Broncos": "DEN",
+    "Detroit Lions": "DET", "Green Bay Packers": "GB",
+    "Houston Texans": "HOU", "Indianapolis Colts": "IND",
+    "Jacksonville Jaguars": "JAX", "Kansas City Chiefs": "KC",
+    "Las Vegas Raiders": "LV", "Los Angeles Chargers": "LAC",
+    "Los Angeles Rams": "LAR", "Miami Dolphins": "MIA",
+    "Minnesota Vikings": "MIN", "New England Patriots": "NE",
+    "New Orleans Saints": "NO", "New York Giants": "NYG",
+    "New York Jets": "NYJ", "Philadelphia Eagles": "PHI",
+    "Pittsburgh Steelers": "PIT", "San Francisco 49ers": "SF",
+    "Seattle Seahawks": "SEA", "Tampa Bay Buccaneers": "TB",
+    "Tennessee Titans": "TEN", "Washington Commanders": "WAS",
+}
+
+NBA_CODES = {
+    "Atlanta Hawks": "ATL", "Boston Celtics": "BOS",
+    "Brooklyn Nets": "BKN", "Charlotte Hornets": "CHA",
+    "Chicago Bulls": "CHI", "Cleveland Cavaliers": "CLE",
+    "Dallas Mavericks": "DAL", "Denver Nuggets": "DEN",
+    "Detroit Pistons": "DET", "Golden State Warriors": "GSW",
+    "Houston Rockets": "HOU", "Indiana Pacers": "IND",
+    "Los Angeles Clippers": "LAC", "Los Angeles Lakers": "LAL",
+    "Memphis Grizzlies": "MEM", "Miami Heat": "MIA",
+    "Milwaukee Bucks": "MIL", "Minnesota Timberwolves": "MIN",
+    "New Orleans Pelicans": "NOP", "New York Knicks": "NYK",
+    "Oklahoma City Thunder": "OKC", "Orlando Magic": "ORL",
+    "Philadelphia 76ers": "PHI", "Phoenix Suns": "PHX",
+    "Portland Trail Blazers": "POR", "Sacramento Kings": "SAC",
+    "San Antonio Spurs": "SAS", "Toronto Raptors": "TOR",
+    "Utah Jazz": "UTA", "Washington Wizards": "WAS",
+}
+
+
+def team_abbr(team, table=None):
+    """Abbreviation for an API team object: its own "code" when the
+    payload carries one, else the lookup table, else initials."""
+    code = (team or {}).get("code")
+    if code:
+        return str(code).upper()
+    name = (team or {}).get("name", "")
+    if table and name in table:
+        return table[name]
+    words = [w for w in re.split(r"[^A-Za-z]+", name) if w]
+    return "".join(w[0] for w in words)[:4].upper() or "?"
+
+
+# ---------------------------------------------------------------------------
+# Odds parsing (soccer-framework shape, shared by the AF and basketball
+# v1 hosts; attempted on NBA v2 as well). A response is a list of
+# per-game entries, each with "bookmakers": [{name, bets: [{name,
+# values: [{value, odd}]}]}]. UNVERIFIED: exact value label formats.
+# ---------------------------------------------------------------------------
+
+_SPREAD_BETS = ("asian handicap", "handicap", "point spread", "spread")
+_TOTAL_BETS = ("over/under", "goals over/under", "points over/under",
+               "total points", "total")
+_SPREAD_RE = re.compile(r"(home|away)?\s*([+-]?\d+(?:\.\d+)?)", re.I)
+_TOTAL_RE = re.compile(r"over\s+(\d+(?:\.\d+)?)", re.I)
+_PROP_VALUE_RE = re.compile(r"^(.+?)\s+(?:over|under)\s+(\d+(?:\.\d+)?)", re.I)
+
+# Bet-name keyword -> (market label, normalized stat label). The market
+# labels and stat labels match the mock props layer exactly.
+_PROP_MARKETS = (
+    ("passing", "Passing Yards", "Pass Yds"),
+    ("rushing", "Rushing Yards", "Rush Yds"),
+    ("receiving", "Receiving Yards", "Rec Yds"),
+    ("receptions", "Receptions", "Rec"),
+    ("points", "Points", "Pts"),
+    ("rebounds", "Rebounds", "Reb"),
+    ("assists", "Assists", "Ast"),
+    ("three", "Threes", "3PT"),
+    ("3pt", "Threes", "3PT"),
+    ("threes", "Threes", "3PT"),
+)
+
+
+def _iter_bets(response):
+    for entry in response or []:
+        if not isinstance(entry, dict):
+            continue
+        for book in entry.get("bookmakers") or []:
+            for bet in (book or {}).get("bets") or []:
+                yield bet
+
+
+def parse_soccer_style_lines(response):
+    """(spread, total) from the first bookmaker that offers them.
+    Spread is home-perspective (-3.5 = home favored), matching the
+    normalized dict. Either element may be None; (None, None) when the
+    payload carries nothing usable."""
+    spread = total = None
+    for bet in _iter_bets(response):
+        name = str(bet.get("name", "")).lower()
+        values = bet.get("values") or []
+        if spread is None and any(k in name for k in _SPREAD_BETS):
+            for v in values:
+                m = _SPREAD_RE.match(str(v.get("value", "")).strip())
+                if not m:
+                    continue
+                side, num = (m.group(1) or "home").lower(), float(m.group(2))
+                spread = num if side == "home" else -num
+                break
+        if total is None and any(k in name for k in _TOTAL_BETS):
+            for v in values:
+                m = _TOTAL_RE.search(str(v.get("value", "")))
+                if m:
+                    total = float(m.group(1))
+                    break
+        if spread is not None and total is not None:
+            break
+    return spread, total
+
+
+def parse_player_prop_lines(response):
+    """Player prop lines from odds player markets, where a book offers
+    them: {player-slug: [(market, stat, line)]}. UNVERIFIED label
+    format ("Patrick Mahomes Over 274.5" inside a "Player Passing
+    Yards"-style bet); returns {} when nothing parses."""
+    out = {}
+    for bet in _iter_bets(response):
+        name = str(bet.get("name", "")).lower()
+        match = next((mk for mk in _PROP_MARKETS if mk[0] in name), None)
+        if match is None:
+            continue
+        _, market, stat = match
+        for v in bet.get("values") or []:
+            m = _PROP_VALUE_RE.match(str(v.get("value", "")).strip())
+            if not m:
+                continue
+            slug = slugify(m.group(1))
+            line = float(m.group(2))
+            props = out.setdefault(slug, [])
+            if (market, stat, line) not in props:
+                props.append((market, stat, line))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Generic statistics flattening. The statistics payloads differ per host
+# and some field names are UNVERIFIED, so the mappers flatten whatever
+# arrives into {normalized-key: scalar} and pick stats out by keyword.
+# ---------------------------------------------------------------------------
+
+def _flatten_stats(node, prefix="", out=None):
+    if out is None:
+        out = {}
+    if isinstance(node, dict):
+        # {"label"/"type": name, "value": x} pair: store the value at the
+        # pair's key, and also flatten inside it when it is a group dict
+        # (e.g. value {"total": 30, "attempts": 65} -> key_total, ...).
+        label = node.get("label") or node.get("type")
+        if label is not None and "value" in node:
+            key = re.sub(r"[^a-z0-9]+", "_", str(label).lower()).strip("_")
+            full = (prefix + key).strip("_")
+            out[full] = node["value"]
+            if isinstance(node["value"], dict):
+                _flatten_stats(node["value"], full + "_", out)
+            return out
+        for k, v in node.items():
+            key = re.sub(r"[^a-z0-9]+", "_", str(k).lower()).strip("_")
+            _flatten_stats(v, prefix + key + "_", out)
+    elif isinstance(node, list):
+        for item in node:
+            _flatten_stats(item, prefix, out)
+    else:
+        if prefix:
+            out[prefix.rstrip("_")] = node
+    return out
+
+
+def _situational_rate(flat, needle):
+    """A made/attempts rate ("3rd Down", "Red Zone") from flattened
+    stats in whatever shape it arrived: a combined "5/8" string, a
+    group dict, separate made + attempts keys, or a bare percentage."""
+    for key, value in flat.items():
+        if needle in key and isinstance(value, str) and "/" in value:
+            return _rate_label(value)
+    for key, value in flat.items():
+        if needle in key and isinstance(value, dict):
+            label = _rate_label(value)
+            if label:
+                return label
+    made = att = None
+    for key, value in flat.items():
+        if needle not in key:
+            continue
+        if "attempt" in key:
+            att = _num(value)
+        elif any(w in key for w in ("conversion", "made", "success", "score")):
+            made = _num(value)
+    if made is not None and att:
+        return f"{made:g}/{att:g} · {round(100.0 * made / att)}%"
+    for key, value in flat.items():
+        if needle in key and "percent" in key:
+            pct = _num(value)
+            if pct is not None:
+                return f"{pct:g}%"
+    return None
+
+
+def _pick(flat, *needles):
+    """First flattened value whose key contains all the needles."""
+    for key, value in flat.items():
+        if all(n in key for n in needles):
+            return value
+    return None
+
+
+def _made_attempts(value):
+    """(made, attempts) from "5/8", {"made"/"conversions", "attempts"},
+    a percentage-only value, or a bare number (attempts unknown)."""
+    if value is None:
+        return None, None
+    if isinstance(value, dict):
+        flat = _flatten_stats(value)
+        made = _num(_pick(flat, "made")) or _num(_pick(flat, "conversion")) \
+            or _num(_pick(flat, "success")) or _num(flat.get("value"))
+        att = _num(_pick(flat, "attempt"))
+        return made, att
+    if isinstance(value, str) and "/" in value:
+        parts = value.split("/")
+        if len(parts) == 2:
+            return _num(parts[0]), _num(parts[1])
+    return _num(value), None
+
+
+def _rate_label(value):
+    """Format a situational rate the mock way: "3/3 · 100%", "54%",
+    or None when there is nothing to show."""
+    made, att = _made_attempts(value)
+    if made is None:
+        return None
+    if att:
+        pct = round(100.0 * made / att)
+        return f"{made:g}/{att:g} · {pct}%"
+    if 0 <= made <= 100:
+        return f"{made:g}%"
+    return f"{made:g}"
+
+
+# ---------------------------------------------------------------------------
+# API-American-Football (host v1.american-football.api-sports.io)
+# Games: identity wrapped under "game"; scores carry quarters.
+# ---------------------------------------------------------------------------
+
+AF_LIVE = {"Q1", "Q2", "Q3", "Q4", "OT", "HT"}
+AF_FINAL = {"FT", "AOT"}
+
+
+def _af_status(game_obj):
+    """(status, detail) from an AF game object. The "timer" field is an
+    UNVERIFIED assumption; without it the long status name is used."""
+    status = game_obj.get("status") or {}
+    short = str(status.get("short") or "").upper()
+    long = str(status.get("long") or "")
+    timer = status.get("timer")
+    if short in AF_LIVE:
+        return "live", (f"{short} · {timer}" if timer else long or short)
+    if short in AF_FINAL:
+        return "final", "Final"
+    if short == "NS" or not short:
+        ts = (game_obj.get("date") or {}).get("timestamp")
+        if ts:
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(DENVER)
+            return "upcoming", fmt_start_detail(dt)
+        return "upcoming", long or "Upcoming"
+    return "upcoming", long or short
+
+
+def map_af_game(raw, league_name):
+    """One /games entry -> (normalized game dict, meta) or None."""
+    if not isinstance(raw, dict) or "game" not in raw:
+        return None
+    gobj = raw.get("game") or {}
+    teams = raw.get("teams") or {}
+    scores = raw.get("scores") or {}
+    home_t, away_t = teams.get("home") or {}, teams.get("away") or {}
+    if not gobj.get("id") or not home_t.get("name") or not away_t.get("name"):
+        return None
+    status, detail = _af_status(gobj)
+    league = raw.get("league") or {}
+    game = {
+        "id": int(gobj["id"]),
+        "league": league_name,
+        "sport": "football",
+        "away": away_t["name"], "away_abbr": team_abbr(away_t, NFL_CODES),
+        "home": home_t["name"], "home_abbr": team_abbr(home_t, NFL_CODES),
+        "status": status, "detail": detail,
+        "away_score": _int((scores.get("away") or {}).get("total")),
+        "home_score": _int((scores.get("home") or {}).get("total")),
+        "spread_open": 0.0, "spread_now": 0.0,
+        "total_open": 0.0, "total_now": 0.0,
+        "stats": {"away": {}, "home": {}},
+        "injuries": [],
+    }
+    if status == "upcoming":
+        game["away_score"] = game["home_score"] = None
+    meta = {
+        "api": "af",
+        "league_id": league.get("id"),
+        "season": league.get("season") or current_season_year(),
+        "home_id": home_t.get("id"), "away_id": away_t.get("id"),
+        "status_short": str((gobj.get("status") or {}).get("short") or "").upper(),
+        "timer": (gobj.get("status") or {}).get("timer"),
+        "timestamp": (gobj.get("date") or {}).get("timestamp"),
+    }
+    return game, meta
+
+
+def map_af_team_stats(response, home_id, away_id, minutes_elapsed=None):
+    """ /games/statistics/teams -> {"away": {...}, "home": {...}} with
+    the mock's football labels, or None. Only labels derivable for BOTH
+    teams are kept (the template indexes both sides by the same keys).
+    Field names inside the statistics payload are UNVERIFIED; the
+    keyword extraction below accepts the documented stat categories
+    (plays & yards, 3rd downs, red zone, turnovers) in several shapes."""
+    sides = {}
+    for entry in response or []:
+        if not isinstance(entry, dict):
+            continue
+        tid = (entry.get("team") or {}).get("id")
+        flat = _flatten_stats(entry.get("statistics"))
+        if tid == home_id:
+            sides["home"] = flat
+        elif tid == away_id:
+            sides["away"] = flat
+    if len(sides) != 2:
+        return None
+
+    def build(flat):
+        out = {}
+        total_yds = _num(_pick(flat, "total", "yard"))
+        if total_yds is None:
+            for k, v in flat.items():
+                if k == "yards" or (k.endswith("yards") and not any(
+                        w in k for w in ("passing", "rushing", "receiving"))):
+                    total_yds = _num(v)
+                    break
+        plays = _num(_pick(flat, "total", "play")) or _num(_pick(flat, "plays"))
+        if total_yds is not None:
+            out["Total Yds"] = f"{total_yds:g}"
+        ypp = _num(_pick(flat, "yards", "per", "play"))
+        if ypp is None and total_yds is not None and plays:
+            ypp = total_yds / plays
+        if ypp is not None:
+            out["Yds / Play"] = f"{ypp:.1f}"
+        third = _situational_rate(flat, "third")
+        if third:
+            out["3rd Down"] = third
+        rz = _situational_rate(flat, "red_zone") or _situational_rate(flat, "redzone")
+        if rz:
+            out["Red Zone"] = rz
+        to = _num(_pick(flat, "turnover"))
+        if to is None:
+            fum = _num(_pick(flat, "fumble", "lost")) or 0.0
+            intc = _num(_pick(flat, "interception", "thrown"))
+            if intc is None:
+                intc = _num(_pick(flat, "passing", "interception"))
+            if fum or intc:
+                to = fum + (intc or 0.0)
+        if to is not None:
+            out["Turnovers"] = f"{to:g}"
+        if plays and minutes_elapsed:
+            out["Pace"] = f"{plays / minutes_elapsed:.2f} plays/min"
+        return out
+
+    away, home = build(sides["away"]), build(sides["home"])
+    common = [k for k in away if k in home]
+    if not common:
+        return None
+    return {"away": {k: away[k] for k in common},
+            "home": {k: home[k] for k in common}}
+
+
+def af_minutes_elapsed(meta):
+    """Approximate game-clock minutes from quarter + timer, for Pace.
+    Timer counts down within the quarter (UNVERIFIED direction); on
+    anything unexpected, returns None and Pace is simply omitted."""
+    short = (meta or {}).get("status_short", "")
+    timer = (meta or {}).get("timer")
+    if short == "HT":
+        return 30.0
+    m = re.match(r"Q([1-4])", short or "")
+    if not m or not timer:
+        return None
+    parts = str(timer).split(":")
+    try:
+        remaining = int(parts[0]) + (int(parts[1]) / 60.0 if len(parts) > 1 else 0)
+    except ValueError:
+        return None
+    return (int(m.group(1)) - 1) * 15 + max(0.0, 15.0 - remaining)
+
+
+# AF player stat labels, in display order (same labels as the mock).
+AF_STAT_LABELS = ("Pass Yds", "Rush Yds", "Rec Yds", "Rec")
+
+
+def af_player_statline(entry):
+    """One AF player-statistics entry -> {label: number} for the labels
+    the props layer uses. Group field names ("yards" etc.) are
+    UNVERIFIED; several spellings are accepted per group."""
+    if not isinstance(entry, dict):
+        return {}
+    out = {}
+
+    def group(name):
+        g = entry.get(name)
+        return g if isinstance(g, dict) else {}
+
+    def val(g, *keys):
+        for k in keys:
+            if g.get(k) is not None:
+                return _num(g[k])
+        return None
+
+    passing, rushing, receiving = group("passing"), group("rushing"), group("receiving")
+    yds = val(passing, "yards", "passing_yards", "yds")
+    if yds is not None:
+        out["Pass Yds"] = yds
+    yds = val(rushing, "yards", "rushing_yards", "yds")
+    if yds is not None:
+        out["Rush Yds"] = yds
+    yds = val(receiving, "yards", "receiving_yards", "yds")
+    if yds is not None:
+        out["Rec Yds"] = yds
+    rec = val(receiving, "receptions", "rec", "catches")
+    if rec is not None:
+        out["Rec"] = rec
+    return out
+
+
+def af_player_position(statline, entry):
+    """Cosmetic position guess for display (the box score carries no
+    position): a passer is the QB, a pure receiver a WR, else RB."""
+    if "Pass Yds" in statline:
+        return "QB"
+    if "Rec" in statline or "Rec Yds" in statline:
+        return "WR"
+    if "Rush Yds" in statline:
+        return "RB"
+    return ""
+
+
+def map_af_injuries(response, team_abbr):
+    """/injuries entries -> normalized injury dicts. Field names are
+    UNVERIFIED; the documented content (player, status such as
+    Questionable/Out, and a description/report) is picked defensively."""
+    out = []
+    for entry in response or []:
+        if not isinstance(entry, dict):
+            continue
+        player = entry.get("player") or {}
+        name = player.get("name") or entry.get("name")
+        if not name:
+            continue
+        status = entry.get("status") or player.get("status") or "Questionable"
+        note = entry.get("description") or entry.get("injury") \
+            or entry.get("type") or entry.get("comment") or ""
+        date = entry.get("date")
+        if date and note:
+            note = f"{note} (reported {date})"
+        elif date:
+            note = f"Reported {date}"
+        out.append({"team": team_abbr, "player": name,
+                    "status": str(status).title(), "note": str(note)})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# API-NBA v2 (host v2.nba.api-sports.io) — NBA only.
+# Games are flat objects: teams.visitors / teams.home with "code",
+# scores.*.points, status.short 1/2/3, status.clock, periods.current.
+# (Schema from the widely mirrored v2 shape; see module docstring.)
+# ---------------------------------------------------------------------------
+
+def _nba_status(raw):
+    status = raw.get("status") or {}
+    short = status.get("short")
+    clock = status.get("clock")
+    periods = raw.get("periods") or {}
+    current = periods.get("current")
+    if short == 2:
+        if status.get("halftime"):
+            return "live", "Halftime"
+        detail = f"Q{current} · {clock}" if current and clock else "Live"
+        return "live", detail
+    if short == 3:
+        return "final", "Final"
+    start = (raw.get("date") or {}).get("start")
+    if start:
+        try:
+            dt = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
+            return "upcoming", fmt_start_detail(dt.astimezone(DENVER))
+        except ValueError:
+            pass
+    return "upcoming", "Upcoming"
+
+
+def map_nba_game(raw):
+    """One /games entry -> (normalized game dict, meta) or None."""
+    if not isinstance(raw, dict) or not raw.get("id"):
+        return None
+    teams = raw.get("teams") or {}
+    scores = raw.get("scores") or {}
+    vis, home_t = teams.get("visitors") or {}, teams.get("home") or {}
+    if not vis.get("name") or not home_t.get("name"):
+        return None
+    status, detail = _nba_status(raw)
+    game = {
+        "id": int(raw["id"]),
+        "league": "NBA",
+        "sport": "basketball",
+        "away": vis["name"], "away_abbr": team_abbr(vis, NBA_CODES),
+        "home": home_t["name"], "home_abbr": team_abbr(home_t, NBA_CODES),
+        "status": status, "detail": detail,
+        "away_score": _int((scores.get("visitors") or {}).get("points")),
+        "home_score": _int((scores.get("home") or {}).get("points")),
+        "spread_open": 0.0, "spread_now": 0.0,
+        "total_open": 0.0, "total_now": 0.0,
+        "stats": {"away": {}, "home": {}},
+        "injuries": [],
+    }
+    if status == "upcoming":
+        game["away_score"] = game["home_score"] = None
+    start = (raw.get("date") or {}).get("start")
+    denver_date = None
+    if start:
+        try:
+            denver_date = datetime.fromisoformat(
+                str(start).replace("Z", "+00:00")).astimezone(DENVER).date().isoformat()
+        except ValueError:
+            pass
+    meta = {
+        "api": "nba",
+        "season": raw.get("season") or current_season_year(),
+        "home_id": home_t.get("id"), "away_id": vis.get("id"),
+        "home_code": game["home_abbr"], "away_code": game["away_abbr"],
+        "denver_date": denver_date,
+        "periods": raw.get("periods") or {},
+        "clock": (raw.get("status") or {}).get("clock"),
+        "status_short": (raw.get("status") or {}).get("short"),
+    }
+    return game, meta
+
+
+def nba_minutes_elapsed(meta):
+    """Minutes played from period + clock (clock counts down)."""
+    periods = (meta or {}).get("periods") or {}
+    current = periods.get("current")
+    clock = (meta or {}).get("clock")
+    if not current:
+        return None
+    if (meta or {}).get("status_short") == 3:
+        total = periods.get("total") or 4
+        return float(total * 12 + max(0, current - total) * 5)
+    if not clock:
+        return None
+    parts = str(clock).split(":")
+    try:
+        remaining = int(parts[0]) + (int(parts[1]) / 60.0 if len(parts) > 1 else 0)
+    except ValueError:
+        return None
+    return (current - 1) * 12 + max(0.0, 12.0 - remaining)
+
+
+def map_nba_team_stats(response, home_code, away_code,
+                       home_points, away_points, minutes_elapsed=None):
+    """/games/statistics -> the mock's basketball labels, derived the
+    standard way (possessions ≈ FGA − OREB + TOV + 0.44·FTA; ratings
+    are points per 100 possessions; eFG% = (FGM + 0.5·3PM)/FGA).
+    Returns None when the counting stats needed are not present."""
+    sides = {}
+    for entry in response or []:
+        if not isinstance(entry, dict):
+            continue
+        code = (entry.get("team") or {}).get("code")
+        stats = entry.get("statistics")
+        if isinstance(stats, list):
+            stats = stats[0] if stats else {}
+        if not isinstance(stats, dict):
+            continue
+        if code == home_code:
+            sides["home"] = stats
+        elif code == away_code:
+            sides["away"] = stats
+    if len(sides) != 2:
+        return None
+
+    def poss(s):
+        fga, oreb = _num(s.get("fga")), _num(s.get("offReb"))
+        tov, fta = _num(s.get("turnovers")), _num(s.get("fta"))
+        if None in (fga, oreb, tov, fta):
+            return None
+        return fga - oreb + tov + 0.44 * fta
+
+    ph, pa = poss(sides["home"]), poss(sides["away"])
+    if not ph or not pa:
+        return None
+    minutes = minutes_elapsed or 48.0
+
+    def build(s, pts, own_poss, opp, opp_poss):
+        out = {"Pace": f"{own_poss * 48.0 / minutes:.1f}"}
+        if pts is not None:
+            out["Off Rating"] = f"{100.0 * pts / own_poss:.1f}"
+        fgm, fga, tpm = _num(s.get("fgm")), _num(s.get("fga")), _num(s.get("tpm"))
+        if fgm is not None and fga:
+            out["eFG%"] = f"{100.0 * (fgm + 0.5 * (tpm or 0)) / fga:.1f}%"
+        tov = _num(s.get("turnovers"))
+        if tov is not None:
+            out["Turnover %"] = f"{100.0 * tov / own_poss:.1f}%"
+        oreb, opp_dreb = _num(s.get("offReb")), _num(opp.get("defReb"))
+        if oreb is not None and opp_dreb is not None and (oreb + opp_dreb) > 0:
+            out["Off Reb %"] = f"{100.0 * oreb / (oreb + opp_dreb):.1f}%"
+        return out
+
+    home = build(sides["home"], home_points, ph, sides["away"], pa)
+    away = build(sides["away"], away_points, pa, sides["home"], ph)
+    if home_points is not None:
+        away["Def Rating"] = f"{100.0 * home_points / ph:.1f}"
+    if away_points is not None:
+        home["Def Rating"] = f"{100.0 * away_points / pa:.1f}"
+    common = [k for k in ("Pace", "Off Rating", "Def Rating", "eFG%",
+                          "Turnover %", "Off Reb %") if k in home and k in away]
+    if not common:
+        return None
+    return {"away": {k: away[k] for k in common},
+            "home": {k: home[k] for k in common}}
+
+
+def nba_player_statline(entry):
+    """One API-NBA v2 player-statistics entry -> {label: number}."""
+    if not isinstance(entry, dict):
+        return {}
+    out = {}
+    for label, key in (("Pts", "points"), ("Reb", "totReb"),
+                       ("Ast", "assists"), ("3PT", "tpm")):
+        v = _num(entry.get(key))
+        if v is not None:
+            out[label] = v
+    return out
+
+
+# ---------------------------------------------------------------------------
+# API-Basketball v1 (host v1.basketball.api-sports.io) — NCAAB.
+# Soccer-framework shapes: identity flat on the object, scores carry
+# quarters, season is a span string. Player game statistics shape is
+# CONFIRMED (see module docstring); team statistics and any per-player
+# season endpoint are UNVERIFIED and parsed defensively.
+# ---------------------------------------------------------------------------
+
+BB_LIVE = {"Q1", "Q2", "Q3", "Q4", "OT", "HT", "BT"}
+BB_FINAL = {"FT", "AOT"}
+
+
+def _bb_status(raw):
+    status = raw.get("status") or {}
+    short = str(status.get("short") or "").upper()
+    long = str(status.get("long") or "")
+    timer = status.get("timer")  # UNVERIFIED that v1 carries a timer
+    if short in BB_LIVE:
+        return "live", (f"{short} · {timer}" if timer else long or short)
+    if short in BB_FINAL:
+        return "final", "Final"
+    ts = raw.get("timestamp")
+    if ts:
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(DENVER)
+        return "upcoming", fmt_start_detail(dt)
+    return "upcoming", long or "Upcoming"
+
+
+def map_bb_game(raw, league_name):
+    """One /games entry -> (normalized game dict, meta) or None."""
+    if not isinstance(raw, dict) or not raw.get("id"):
+        return None
+    teams = raw.get("teams") or {}
+    scores = raw.get("scores") or {}
+    home_t, away_t = teams.get("home") or {}, teams.get("away") or {}
+    if not home_t.get("name") or not away_t.get("name"):
+        return None
+    status, detail = _bb_status(raw)
+    game = {
+        "id": int(raw["id"]),
+        "league": league_name,
+        "sport": "basketball",
+        "away": away_t["name"], "away_abbr": team_abbr(away_t),
+        "home": home_t["name"], "home_abbr": team_abbr(home_t),
+        "status": status, "detail": detail,
+        "away_score": _int((scores.get("away") or {}).get("total")),
+        "home_score": _int((scores.get("home") or {}).get("total")),
+        "spread_open": 0.0, "spread_now": 0.0,
+        "total_open": 0.0, "total_now": 0.0,
+        "stats": {"away": {}, "home": {}},
+        "injuries": [],
+    }
+    if status == "upcoming":
+        game["away_score"] = game["home_score"] = None
+    meta = {
+        "api": "bb",
+        "league_id": (raw.get("league") or {}).get("id"),
+        "season": (raw.get("league") or {}).get("season") or bb_season_span(),
+        "home_id": home_t.get("id"), "away_id": away_t.get("id"),
+    }
+    return game, meta
+
+
+def map_bb_team_stats(response, home_id, away_id):
+    """/games/statistics/teams -> basketball labels when the counting
+    stats can be found in the (UNVERIFIED) payload shape, else None.
+    Possessions/ratings are derived exactly as for the NBA."""
+    sides = {}
+    for entry in response or []:
+        if not isinstance(entry, dict):
+            continue
+        tid = (entry.get("team") or {}).get("id")
+        flat = _flatten_stats(entry.get("statistics"))
+        if tid == home_id:
+            sides["home"] = flat
+        elif tid == away_id:
+            sides["away"] = flat
+    if len(sides) != 2:
+        return None
+
+    def inputs(flat):
+        fgm = _num(_pick(flat, "field_goals", "total")) or _num(_pick(flat, "field", "goals", "made"))
+        fga = _num(_pick(flat, "field_goals", "attempts")) or _num(_pick(flat, "field", "attempt"))
+        fta = _num(_pick(flat, "freethrows", "attempts")) or _num(_pick(flat, "free", "attempt"))
+        tov = _num(_pick(flat, "turnover"))
+        oreb = _num(_pick(flat, "rebounds", "offensive")) or _num(_pick(flat, "offensive", "rebound"))
+        dreb = _num(_pick(flat, "rebounds", "defensive")) or _num(_pick(flat, "defensive", "rebound"))
+        tpm = _num(_pick(flat, "threepoint", "total")) or _num(_pick(flat, "three", "made"))
+        pts = _num(_pick(flat, "points"))
+        if None in (fgm, fga, fta, tov, oreb, dreb):
+            return None
+        return {"fgm": fgm, "fga": fga, "fta": fta, "tov": tov,
+                "oreb": oreb, "dreb": dreb, "tpm": tpm or 0.0, "pts": pts}
+
+    home_in, away_in = inputs(sides["home"]), inputs(sides["away"])
+    if home_in is None or away_in is None:
+        return None
+    ph = home_in["fga"] - home_in["oreb"] + home_in["tov"] + 0.44 * home_in["fta"]
+    pa = away_in["fga"] - away_in["oreb"] + away_in["tov"] + 0.44 * away_in["fta"]
+    if not ph or not pa:
+        return None
+
+    def build(s, opp, own_poss):
+        out = {"Pace": f"{own_poss:.1f}"}  # college game is 40 min; poss ≈ pace
+        if s["pts"] is not None:
+            out["Off Rating"] = f"{100.0 * s['pts'] / own_poss:.1f}"
+        out["eFG%"] = f"{100.0 * (s['fgm'] + 0.5 * s['tpm']) / s['fga']:.1f}%"
+        out["Turnover %"] = f"{100.0 * s['tov'] / own_poss:.1f}%"
+        denom = s["oreb"] + opp["dreb"]
+        if denom:
+            out["Off Reb %"] = f"{100.0 * s['oreb'] / denom:.1f}%"
+        return out
+
+    home, away = build(home_in, away_in, ph), build(away_in, home_in, pa)
+    if away_in["pts"] is not None:
+        home["Def Rating"] = f"{100.0 * away_in['pts'] / pa:.1f}"
+    if home_in["pts"] is not None:
+        away["Def Rating"] = f"{100.0 * home_in['pts'] / ph:.1f}"
+    common = [k for k in ("Pace", "Off Rating", "Def Rating", "eFG%",
+                          "Turnover %", "Off Reb %") if k in home and k in away]
+    if not common:
+        return None
+    return {"away": {k: away[k] for k in common},
+            "home": {k: home[k] for k in common}}
+
+
+def bb_player_statline(entry):
+    """One /games/statistics/players entry (CONFIRMED shape) ->
+    {label: number}."""
+    if not isinstance(entry, dict):
+        return {}
+    out = {}
+    pts = _num(entry.get("points"))
+    if pts is not None:
+        out["Pts"] = pts
+    reb = entry.get("rebounds")
+    if isinstance(reb, dict):
+        reb = _num(reb.get("total"))
+    else:
+        reb = _num(reb)
+    if reb is not None:
+        out["Reb"] = reb
+    ast = _num(entry.get("assists"))
+    if ast is not None:
+        out["Ast"] = ast
+    tp = entry.get("threepoint_goals")
+    if isinstance(tp, dict):
+        tp = _num(tp.get("total"))
+    else:
+        tp = _num(tp)
+    if tp is not None:
+        out["3PT"] = tp
+    return out
