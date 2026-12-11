@@ -14,16 +14,21 @@ Data comes from provider.py — mock games until API_SPORTS_KEY is set.
 
 import hashlib
 import json
+import math
 import os
+import re
 import secrets
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from flask import (Flask, abort, jsonify, make_response, redirect,
                    render_template_string, request, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import apisports
 from provider import get_provider
 
 app = Flask(__name__)
@@ -84,8 +89,34 @@ def _db():
         "created_at TEXT NOT NULL, label TEXT NOT NULL, "
         "detail TEXT NOT NULL DEFAULT '', "
         "game_label TEXT NOT NULL DEFAULT '', "
-        "source_url TEXT NOT NULL DEFAULT '')")
+        "source_url TEXT NOT NULL DEFAULT '', "
+        "market TEXT NOT NULL DEFAULT '', "
+        "stat_key TEXT NOT NULL DEFAULT '', "
+        "line REAL, "
+        "side TEXT NOT NULL DEFAULT '', "
+        "game_id INTEGER, "
+        "player_key TEXT NOT NULL DEFAULT '')")
+    # My Ticket upgrade: a leg is a real bet (market + line + side,
+    # tied to a game and a player), not just a label/detail pair.
+    # Guarded migration so existing databases gain the columns in
+    # place; old rows keep empty bet fields and still render.
+    existing = {r["name"] for r in
+                conn.execute("PRAGMA table_info(slip_items)")}
+    for name, decl in _SLIP_ADDED_COLUMNS:
+        if name not in existing:
+            conn.execute(
+                f"ALTER TABLE slip_items ADD COLUMN {name} {decl}")
     return conn
+
+
+_SLIP_ADDED_COLUMNS = (
+    ("market", "TEXT NOT NULL DEFAULT ''"),
+    ("stat_key", "TEXT NOT NULL DEFAULT ''"),
+    ("line", "REAL"),
+    ("side", "TEXT NOT NULL DEFAULT ''"),
+    ("game_id", "INTEGER"),
+    ("player_key", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 def _now_iso():
@@ -166,11 +197,15 @@ def admin_restore():
     for r in data.get("slip_items", []):
         conn.execute(
             "INSERT OR IGNORE INTO slip_items "
-            "(id, user_id, created_at, label, detail, game_label, source_url) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "(id, user_id, created_at, label, detail, game_label, "
+            "source_url, market, stat_key, line, side, game_id, "
+            "player_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (r["id"], r["user_id"], r["created_at"], r["label"],
              r.get("detail", ""), r.get("game_label", ""),
-             r.get("source_url", "")))
+             r.get("source_url", ""), r.get("market", ""),
+             r.get("stat_key", ""), r.get("line"), r.get("side", ""),
+             r.get("game_id"), r.get("player_key", "")))
     conn.commit()
     count = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
     conn.close()
@@ -271,20 +306,277 @@ def history_rows(g):
     return rows
 
 
-def _slip_line_detail(sport, status, r):
-    """One-line summary of a Live Player Stats row, for a My Slip entry:
-    the player's headline numbers from this game, nothing more."""
-    if sport == "basketball":
-        parts = [("Pts", r.get("pts")), ("Reb", r.get("reb")),
-                 ("Ast", r.get("ast"))]
-    else:
-        parts = [("Pass Yds", r.get("pass")), ("Rush Yds", r.get("rush")),
-                 ("Rec Yds", r.get("rec"))]
-    bits = [f"{v} {k}" for k, v in parts if v is not None]
-    if not bits:
+def _fmt_line(x):
+    """A prop line the way the site prints it: 267.5, 9.5, 10."""
+    if x is None:
         return ""
-    head = "Tonight" if status == "live" else "Final line"
-    return head + ": " + " · ".join(bits)
+    try:
+        return f"{float(x):g}"
+    except (TypeError, ValueError):
+        return str(x)
+
+
+# Prop stat label -> the Live Player Stats row field that carries the
+# same number on a game page. Stats with no row field (receptions,
+# threes — they live in the rows' sub-lines) simply get no tracking.
+_STAT_ROW_KEY = {
+    "Pts": "pts", "Reb": "reb", "Ast": "ast",
+    "Pass Yds": "pass", "Rush Yds": "rush", "Rec Yds": "rec",
+}
+
+
+def _leg_bet_text(leg):
+    """'Over 267.5 Passing Yards' for a bet leg; '' for a legacy
+    label/detail item saved before legs carried a market and a line."""
+    if leg.get("side") in ("Over", "Under") and leg.get("line") is not None:
+        return (f"{leg['side']} {_fmt_line(leg['line'])} "
+                f"{leg.get('market') or ''}").strip()
+    return ""
+
+
+def _leg_tracking(status, value, line, side, market):
+    """The live/final verdict line for one leg, against the picked
+    line only — a fact about the number, never a prediction.
+    '' when there is nothing honest to say."""
+    if value is None or line is None or side not in ("Over", "Under"):
+        return ""
+    v = _fmt_line(value)
+    if status == "live":
+        if side == "Over":
+            if value > line:
+                return f"Now: {v} {market} — over the line ✓ so far"
+            target = math.floor(line) + 1
+            return (f"Now: {v} {market} — needs {_fmt_line(target)} "
+                    f"for the Over")
+        if value > line:
+            return f"Now: {v} {market} — over the line ✗ right now"
+        if value == line:
+            return f"Now: {v} {market} — right on the line"
+        return f"Now: {v} {market} — under the line ✓ so far"
+    if status == "final":
+        if value == line:
+            return f"Finished: {v} {market} — right on the line (push)"
+        went_over = value > line
+        if side == "Over":
+            return (f"Finished: {v} {market} — over the line ✓" if went_over
+                    else f"Finished: {v} {market} — under the line ✗")
+        return (f"Finished: {v} {market} — under the line ✓" if not went_over
+                else f"Finished: {v} {market} — over the line ✗")
+    return ""
+
+
+def _leg_live_value(game, leg):
+    """The leg player's current number for the leg's stat, read from
+    the game's Live Player Stats rows — the same rows, matched the
+    same way (feed name -> slug), as the game page shows. None when
+    the game, the player, or the stat can't be matched."""
+    if not game or game.get("status") not in ("live", "final"):
+        return None
+    row_key = _STAT_ROW_KEY.get(leg.get("stat_key") or "")
+    if not row_key:
+        return None
+    target = leg.get("player_key") or ""
+    label = (leg.get("label") or "").strip().lower()
+    for side_name in ("away", "home"):
+        block = (game.get("live_players") or {}).get(side_name) or {}
+        for r in block.get("rows", []):
+            rslug = apisports.slugify(r.get("name") or "")
+            matched = bool(target) and (
+                rslug == target or target.startswith(rslug + "-"))
+            if not matched and label:
+                matched = (r.get("name") or "").strip().lower() == label
+            if not matched:
+                continue
+            raw = r.get(row_key)
+            if raw is None:
+                return None
+            try:
+                return float(str(raw).replace(",", ""))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+_START_TIME_RE = re.compile(r"(\d{1,2}):(\d{2})\s*(AM|PM)", re.I)
+_MONTH_DAY_RE = re.compile(
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})", re.I)
+_WEEKDAYS = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4,
+             "Sat": 5, "Sun": 6}
+_MONTHS = {name: i + 1 for i, name in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"))}
+
+
+def _parse_start_detail(detail, today=None):
+    """Best-effort start datetime (Denver) from an upcoming game's
+    detail string — 'Sun 2:25 PM MT', 'Today 8:30 PM MT',
+    'Tomorrow 1:00 PM MT', 'Thu Mar 26, 2:10 PM MT'. None when the
+    string carries no usable day or time. Used only to order a
+    ticket's legs across games; never shown to anyone."""
+    m = _START_TIME_RE.search(detail or "")
+    if not m:
+        return None
+    hour = int(m.group(1)) % 12 + (12 if m.group(3).upper() == "PM" else 0)
+    minute = int(m.group(2))
+    today = today or datetime.now(DENVER).date()
+    day = None
+    md = _MONTH_DAY_RE.search(detail or "")
+    if md:
+        month = _MONTHS[md.group(1).title()]
+        year = today.year
+        day = datetime(year, month, int(md.group(2))).date()
+        if day < today - timedelta(days=30):
+            day = datetime(year + 1, month, int(md.group(2))).date()
+    elif "Tomorrow" in detail:
+        day = today + timedelta(days=1)
+    elif "Today" in detail or "Tonight" in detail:
+        day = today
+    else:
+        for name, num in _WEEKDAYS.items():
+            if re.search(rf"\b{name}\b", detail or ""):
+                ahead = (num - today.weekday()) % 7
+                day = today + timedelta(days=ahead)
+                break
+    if day is None:
+        return None
+    return datetime(day.year, day.month, day.day, hour, minute,
+                    tzinfo=DENVER)
+
+
+_DT_MIN = datetime(1, 1, 1, tzinfo=timezone.utc)
+_DT_MAX = datetime(9999, 12, 31, tzinfo=timezone.utc)
+
+
+def _ticket_groups(legs, games_by_id, slate_index):
+    """Group a ticket's legs by game, with the games ordered the way
+    a cross-game parlay reads: games already started first (slate
+    order), then upcoming games by start time, then anything whose
+    game can't be resolved (legacy items) in add order. Legs inside
+    a group stay in add order; numbering is assigned by the caller,
+    straight through the groups, so the whole ticket reads as one."""
+    by_game = {}
+    for idx, leg in enumerate(legs):
+        by_game.setdefault(leg["game_label"], []).append((idx, leg))
+
+    def group_key(item):
+        _gl, entries = item
+        first_idx, first_leg = entries[0]
+        g = games_by_id.get(first_leg.get("game_id") or 0)
+        if g is None:
+            return (1, _DT_MAX, 0, first_idx)
+        idx = slate_index.get(g["id"], 9999)
+        if g.get("status") in ("live", "final"):
+            return (0, _DT_MIN, idx, first_idx)
+        start = _parse_start_detail(g.get("detail") or "")
+        return (0, start or _DT_MAX, idx, first_idx)
+
+    groups = []
+    for gl, entries in sorted(by_game.items(), key=group_key):
+        groups.append({"game_label": gl,
+                       "entries": [leg for _i, leg in entries]})
+    return groups
+
+
+# ---------------------------------------------------------------------------
+# Prop-line movement — the spread/total pattern, applied to props.
+#
+# The site already snapshots a game's spread/total the first time it
+# sees them and shows "Opened vs Now". Props get the same treatment:
+# the first line this site ever sees for a (game, player, stat) prop
+# is recorded in data/prop_lines.json, and every later render compares
+# the freshest line the provider returns against it. The "was" line
+# is always a line the feed actually published — never interpolated,
+# never projected. Where the feed only publishes a line pre-game,
+# the last known line is simply what renders, unmoved.
+# ---------------------------------------------------------------------------
+
+_PROP_SNAP_LOCK = threading.Lock()
+
+
+def _prop_snap_path():
+    return os.path.join(DATA_DIR, "prop_lines.json")
+
+
+def _prop_first_seen():
+    try:
+        with open(_prop_snap_path()) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _prop_move_text(game_id, player_key, stat_key, current_line):
+    """'was 271.5 ▼' when the freshest line differs from the first
+    line seen for this prop; records the first-seen line on first
+    sight. '' when the line is unchanged or unusable."""
+    if game_id is None or current_line is None:
+        return ""
+    try:
+        current = float(current_line)
+    except (TypeError, ValueError):
+        return ""
+    key = f"{game_id}|{player_key}|{stat_key}"
+    with _PROP_SNAP_LOCK:
+        snaps = _prop_first_seen()
+        first = snaps.get(key)
+        if first is None:
+            snaps[key] = current
+            try:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                tmp = _prop_snap_path() + ".tmp"
+                with open(tmp, "w") as fh:
+                    json.dump(snaps, fh)
+                os.replace(tmp, _prop_snap_path())
+            except Exception:
+                pass
+            return ""
+    try:
+        first = float(first)
+    except (TypeError, ValueError):
+        return ""
+    if first == current:
+        return ""
+    arrow = "▲" if current > first else "▼"
+    return f"was {_fmt_line(first)} {arrow}"
+
+
+def _annotate_prop_moves(players, game_id):
+    """Stamp each prop dict with its movement text for the templates.
+    The line itself always comes fresh from the provider on this
+    render (the pages auto-refresh); only the 'was' is remembered."""
+    for p in players:
+        for prop in p.get("props") or []:
+            prop["move_text"] = _prop_move_text(
+                game_id, p.get("slug") or "", prop.get("stat") or "",
+                prop.get("line"))
+
+
+def _leg_current_line(game_id, leg, players_cache):
+    """The freshest line for a ticket leg's player + market, from the
+    provider's props for that game at render time. None when the
+    feed offers no such line right now — the ticket then shows only
+    the line the member picked, and invents nothing."""
+    if not game_id or not leg.get("player_key") or not leg.get("stat_key"):
+        return None
+    if game_id not in players_cache:
+        try:
+            players_cache[game_id] = provider.players_for_game(game_id) or []
+        except Exception:
+            players_cache[game_id] = []
+    target = leg["player_key"]
+    for p in players_cache[game_id]:
+        slug = p.get("slug") or ""
+        if not (slug == target or slug.startswith(target + "-")
+                or target.startswith(slug + "-")):
+            continue
+        for prop in p.get("props") or []:
+            if prop.get("stat") == leg["stat_key"]:
+                try:
+                    return float(prop["line"])
+                except (KeyError, TypeError, ValueError):
+                    return None
+    return None
 
 # ---------------------------------------------------------------------------
 # Sport / league taxonomy for the two-level switcher.
@@ -692,9 +984,24 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
 .formerr { background:#fdecec; border:1px solid #e5a3a3; color:#7c1d1d;
   border-radius: 10px; padding: 10px 12px; font-weight: 700; }
 
-/* My Slip — the Pro planning sheet. Add buttons are big tap targets;
-   the slip page reuses .move/.propteam so it reads like the rest. */
+/* My Ticket — the Pro parlay planning ticket. The OVER / UNDER
+   buttons are the big tap targets; the ticket page reuses
+   .move/.propteam so it reads like the rest. */
 .slipadd { margin-top: 10px; }
+.betrow { display: flex; gap: 10px; margin-top: 10px; }
+.betrow form { flex: 1; margin: 0; }
+.betbtn { width: 100%; min-height: 52px; padding: 10px 8px;
+  border-radius: 12px; cursor: pointer; font-size: 17px;
+  font-weight: 900; letter-spacing: .03em; }
+.betbtn.over { background: #0a7cff; border: 2px solid #0a7cff;
+  color: #ffffff; }
+.betbtn.under { background: #ffffff; border: 2px solid #16283f;
+  color: #16283f; }
+.betbtn:active { filter: brightness(.93); }
+.legnum { color: #b97e00; font-weight: 900; }
+.slipitem .track { color: #14532d; }
+.wasline { color: #b97e00; font-weight: 800; font-size: 14px;
+  margin-left: 8px; white-space: nowrap; }
 .slipbtn { display:inline-flex; align-items:center; min-height: 44px;
   padding: 8px 16px; border-radius: 999px; cursor: pointer;
   background:#ffffff; border: 2px solid #0a7cff; color:#0a7cff;
@@ -732,7 +1039,7 @@ HEADER = """
 <div class="acctbar">
   {% if user %}
     <span>{{ user.email }}{% if user.pro %} · <b style="color:#b97e00">PRO</b>{% endif %}</span>
-    {% if user.pro %}<a href="{{ url_for('slip_page') }}">My Slip</a>{% else %}<a href="{{ url_for('pro_page') }}">My Slip 🔒</a>{% endif %}
+    {% if user.pro %}<a href="{{ url_for('slip_page') }}">My Ticket</a>{% else %}<a href="{{ url_for('pro_page') }}">My Ticket 🔒</a>{% endif %}
     {% if not user.pro %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% endif %}
     <a href="{{ url_for('logout') }}">Sign out</a>
   {% else %}
@@ -849,7 +1156,7 @@ GAME = """<!doctype html>
 """ + HEADER + """
 <div class="wrap">
 {% if request.args.get('slip_added') %}
-<div class="slipok">Added ✓ — <a href="{{ url_for('slip_page') }}">view My Slip</a></div>
+<div class="slipok">Leg added ✓{% if request.args.get('added_player') %} — {{ request.args.get('added_player') }} {{ request.args.get('added_side') }} {{ request.args.get('added_line') }} {{ request.args.get('added_stat') }}{% endif %}. <a href="{{ url_for('home') }}">Head to the board</a> to add the next leg from another game, or <a href="{{ url_for('slip_page') }}">tap My Ticket</a> to see your ticket.</div>
 {% endif %}
 <div class="gamenav">
   <a class="back" href="{{ url_for('home') }}">← All games</a>
@@ -873,14 +1180,6 @@ GAME = """<!doctype html>
     </div>
   </div>
 </div>
-
-<form class="slipadd" method="post" action="{{ url_for('slip_add') }}" style="text-align:center">
-  <input type="hidden" name="label" value="{{ g.away }} @ {{ g.home }}">
-  <input type="hidden" name="detail" value="Line now: {{ mv.spread.now_label }} · {{ mv.total.now_label }}">
-  <input type="hidden" name="game_label" value="{{ g.away }} @ {{ g.home }}">
-  <input type="hidden" name="source_url" value="{{ url_for('game_page', game_id=g.id) }}">
-  <button class="slipbtn" type="submit">+ My Slip — this game</button>
-</form>
 
 {% if g.pitchers %}
 <h3 class="block">Probable pitchers</h3>
@@ -929,13 +1228,7 @@ GAME = """<!doctype html>
     <td>{% if r.rush is not none %}<span class="lpnum">{{ r.rush }}</span>{% if r.rush_sub %}<span class="lpsub">{{ r.rush_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
     <td>{% if r.rec is not none %}<span class="lpnum">{{ r.rec }}</span>{% if r.rec_sub %}<span class="lpsub">{{ r.rec_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
     {% endif %}
-    <td><form method="post" action="{{ url_for('slip_add') }}">
-      <input type="hidden" name="label" value="{{ r.name }}">
-      <input type="hidden" name="detail" value="{{ r.slip_detail }}">
-      <input type="hidden" name="game_label" value="{{ g.away }} @ {{ g.home }}">
-      <input type="hidden" name="source_url" value="{{ url_for('game_page', game_id=g.id) }}">
-      <button class="slipbtn" type="submit">+ My Slip</button>
-    </form></td>
+    <td>{% if r.player_slug %}<a class="slipbtn" href="{{ url_for('player_page', slug=r.player_slug) }}#props">Bet this player ▸</a>{% endif %}</td>
   </tr>
   {% endfor %}
 </table>
@@ -956,16 +1249,35 @@ GAME = """<!doctype html>
   {% for prop in p.props %}
   <div class="propblock">
     <div class="propmain"><span class="pline">O/U {{ prop.line }} {{ prop.stat }}</span>
-      <span class="pl10">L10 avg {{ prop.l10_avg }}</span></div>
+      <span class="pl10">L10 avg {{ prop.l10_avg }}</span>{% if prop.move_text %}<span class="wasline">{{ prop.move_text }}</span>{% endif %}</div>
     <div class="hitbar">{% for i in range(prop.of) %}<span class="seg {{ 'on' if i < prop.hits }}"></span>{% endfor %}</div>
     <div class="hittext">Hit the over in {{ prop.hits }} of last {{ prop.of }}</div>
-    <form class="slipadd" method="post" action="{{ url_for('slip_add') }}">
-      <input type="hidden" name="label" value="{{ p.name }}">
-      <input type="hidden" name="detail" value="O/U {{ prop.line }} {{ prop.stat }} · L10 avg {{ prop.l10_avg }}">
-      <input type="hidden" name="game_label" value="{{ g.away }} @ {{ g.home }}">
-      <input type="hidden" name="source_url" value="{{ url_for('game_page', game_id=g.id) }}">
-      <button class="slipbtn" type="submit">+ My Slip</button>
-    </form>
+    <div class="betrow">
+      <form method="post" action="{{ url_for('slip_add') }}">
+        <input type="hidden" name="label" value="{{ p.name }}">
+        <input type="hidden" name="market" value="{{ prop.market }}">
+        <input type="hidden" name="stat" value="{{ prop.stat }}">
+        <input type="hidden" name="line" value="{{ prop.line }}">
+        <input type="hidden" name="side" value="Over">
+        <input type="hidden" name="game_id" value="{{ g.id }}">
+        <input type="hidden" name="player" value="{{ p.slug }}">
+        <input type="hidden" name="game_label" value="{{ g.away }} @ {{ g.home }}">
+        <input type="hidden" name="source_url" value="{{ url_for('game_page', game_id=g.id) }}">
+        <button class="betbtn over" type="submit">OVER {{ prop.line }}</button>
+      </form>
+      <form method="post" action="{{ url_for('slip_add') }}">
+        <input type="hidden" name="label" value="{{ p.name }}">
+        <input type="hidden" name="market" value="{{ prop.market }}">
+        <input type="hidden" name="stat" value="{{ prop.stat }}">
+        <input type="hidden" name="line" value="{{ prop.line }}">
+        <input type="hidden" name="side" value="Under">
+        <input type="hidden" name="game_id" value="{{ g.id }}">
+        <input type="hidden" name="player" value="{{ p.slug }}">
+        <input type="hidden" name="game_label" value="{{ g.away }} @ {{ g.home }}">
+        <input type="hidden" name="source_url" value="{{ url_for('game_page', game_id=g.id) }}">
+        <button class="betbtn under" type="submit">UNDER {{ prop.line }}</button>
+      </form>
+    </div>
   </div>
   {% endfor %}
   <div class="tapmore"><a href="{{ url_for('player_page', slug=p.slug) }}" style="color:#0a7cff">Tap for full player page →</a></div>
@@ -1054,7 +1366,7 @@ PLAYER = """<!doctype html>
 """ + HEADER + """
 <div class="wrap">
 {% if request.args.get('slip_added') %}
-<div class="slipok">Added ✓ — <a href="{{ url_for('slip_page') }}">view My Slip</a></div>
+<div class="slipok">Leg added ✓{% if request.args.get('added_player') %} — {{ request.args.get('added_player') }} {{ request.args.get('added_side') }} {{ request.args.get('added_line') }} {{ request.args.get('added_stat') }}{% endif %}. <a href="{{ url_for('home') }}">Head to the board</a> to add the next leg from another game, or <a href="{{ url_for('slip_page') }}">tap My Ticket</a> to see your ticket.</div>
 {% endif %}
 <div class="gamenav">
   <a class="back" href="{{ url_for('home') }}">← All games</a>
@@ -1072,21 +1384,40 @@ PLAYER = """<!doctype html>
   <div class="seaslab">Season averages</div>
 </div>
 
-<h3 class="block">Prop hit rates</h3>
+<h3 class="block" id="props">Prop hit rates</h3>
 {% for prop in p.props %}
 <div class="move">
   <div class="ttl">{{ prop.market }}</div>
-  <div class="vals"><span>Line <b>O/U {{ prop.line }}</b></span>
+  <div class="vals"><span>Line <b>O/U {{ prop.line }}</b></span>{% if prop.move_text %}<span class="wasline">{{ prop.move_text }}</span>{% endif %}
     <span>Last 10 avg <b>{{ prop.l10_avg }}</b></span></div>
   <div class="hitbar lg">{% for i in range(prop.of) %}<span class="seg {{ 'on' if i < prop.hits }}"></span>{% endfor %}</div>
   <div class="hittext">Hit the over in {{ prop.hits }} of last {{ prop.of }}</div>
-  <form class="slipadd" method="post" action="{{ url_for('slip_add') }}">
-    <input type="hidden" name="label" value="{{ p.name }}">
-    <input type="hidden" name="detail" value="O/U {{ prop.line }} {{ prop.market }} · L10 avg {{ prop.l10_avg }}">
-    <input type="hidden" name="game_label" value="{% if g %}{{ g.away }} @ {{ g.home }}{% else %}{{ p.team }}{% endif %}">
-    <input type="hidden" name="source_url" value="{{ url_for('player_page', slug=p.slug) }}">
-    <button class="slipbtn" type="submit">+ My Slip</button>
-  </form>
+  <div class="betrow">
+    <form method="post" action="{{ url_for('slip_add') }}">
+      <input type="hidden" name="label" value="{{ p.name }}">
+      <input type="hidden" name="market" value="{{ prop.market }}">
+      <input type="hidden" name="stat" value="{{ prop.stat }}">
+      <input type="hidden" name="line" value="{{ prop.line }}">
+      <input type="hidden" name="side" value="Over">
+      <input type="hidden" name="game_id" value="{{ p.game_id }}">
+      <input type="hidden" name="player" value="{{ p.slug }}">
+      <input type="hidden" name="game_label" value="{% if g %}{{ g.away }} @ {{ g.home }}{% else %}{{ p.team }}{% endif %}">
+      <input type="hidden" name="source_url" value="{{ url_for('player_page', slug=p.slug) }}">
+      <button class="betbtn over" type="submit">OVER {{ prop.line }}</button>
+    </form>
+    <form method="post" action="{{ url_for('slip_add') }}">
+      <input type="hidden" name="label" value="{{ p.name }}">
+      <input type="hidden" name="market" value="{{ prop.market }}">
+      <input type="hidden" name="stat" value="{{ prop.stat }}">
+      <input type="hidden" name="line" value="{{ prop.line }}">
+      <input type="hidden" name="side" value="Under">
+      <input type="hidden" name="game_id" value="{{ p.game_id }}">
+      <input type="hidden" name="player" value="{{ p.slug }}">
+      <input type="hidden" name="game_label" value="{% if g %}{{ g.away }} @ {{ g.home }}{% else %}{{ p.team }}{% endif %}">
+      <input type="hidden" name="source_url" value="{{ url_for('player_page', slug=p.slug) }}">
+      <button class="betbtn under" type="submit">UNDER {{ prop.line }}</button>
+    </form>
+  </div>
 </div>
 {% endfor %}
 <p class="factnote">Hit rates are past results — facts from the last 10 games,
@@ -1117,12 +1448,13 @@ PRO = """<!doctype html>
 <h3 class="block">AOBE Stats Pro</h3>
 {% if request.args.get('slip') %}
 <div class="locked" style="margin-bottom:14px">
-  <div class="big">🔒 My Slip is a Pro feature</div>
-  <p>My Slip is your planning sheet: tap <b>+ My Slip</b> on any player,
-  prop, or line and it is saved to one sheet you can copy and take with
-  you — so you never forget the parlay you were building. It is a memory
-  tool only; AOBE Stats doesn't take bets. Pro members get it today,
-  along with line-movement history.</p>
+  <div class="big">🔒 My Ticket is a Pro feature</div>
+  <p>My Ticket is your parlay planning ticket: tap <b>OVER</b> or
+  <b>UNDER</b> on any player's prop and the leg lands on one ticket —
+  legs from as many games as you like — that you can copy into your
+  sportsbook app, so you never forget the parlay you were building.
+  It places no bets; AOBE Stats doesn't take bets. Pro members get it
+  today, along with line-movement history.</p>
 </div>
 {% endif %}
 <div class="vsgrid">
@@ -1140,7 +1472,7 @@ PRO = """<!doctype html>
     <h4>Pro — $9.99/mo or $79/yr</h4>
     <ul>
       <li>Line movement history on every game page — live now</li>
-      <li>My Slip — the tap-to-save planning sheet for the players and lines you like — live now</li>
+      <li>My Ticket — tap OVER or UNDER on any player prop to build your parlay ticket across games — live now</li>
       <li>Deep stat sheet — rolling out to Pro members next</li>
       <li>Trends &amp; head-to-head — rolling out to Pro members next</li>
       <li>Injury alerts — rolling out to Pro members next</li>
@@ -1152,9 +1484,9 @@ PRO = """<!doctype html>
 <div class="move" style="margin-top:14px">
   <div class="ttl">Straight talk</div>
   <div class="note">Pro today is line-movement history — every move a line
-  has made, on every game page — plus My Slip, the planning sheet where
-  you tap + My Slip on any player or line and keep the ones you like
-  together. Both live right now. The deep stat sheet,
+  has made, on every game page — plus My Ticket, the planning ticket
+  where you tap OVER or UNDER on any player prop and build your parlay
+  across as many games as you like. Both live right now. The deep stat sheet,
   trends &amp; head-to-head, and injury alerts roll out to Pro members
   next, at this same locked founding price. We will never sell you a
   feature that is not built yet as if it were already here.</div>
@@ -1206,21 +1538,26 @@ your free account</a> with the email you paid with.</p>
 SLIP = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>My Slip — AOBE Stats</title>
+<title>My Ticket — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
 """ + HEADER + """
 <div class="wrap">
-<h3 class="block">My Slip</h3>
-<p class="factnote" style="margin-bottom:14px">My Slip — your planning
-sheet. AOBE Stats doesn't take bets; this is just so you don't forget
-what you liked.</p>
+<h3 class="block">My Ticket{% if leg_count %} — {{ leg_count }} leg{{ 's' if leg_count != 1 }}{% endif %}</h3>
+<p class="factnote" style="margin-bottom:14px">My Ticket — your planning
+ticket. AOBE Stats doesn't take bets; build your parlay here, then copy
+it into your sportsbook app.</p>
+{% if user and user.pro %}
+<p class="factnote" style="margin-bottom:14px">Tap <b>OVER</b> or
+<b>UNDER</b> on any player to add a leg. This ticket is for planning —
+it doesn't place a bet.</p>
+{% endif %}
 {% if not user or not user.pro %}
 <div class="locked">
-  <div class="big">🔒 My Slip is a Pro feature</div>
-  <p>Tap <b>+ My Slip</b> on any player, prop, or line and it lands here —
-  one sheet you can copy and take with you, so the parlay you were
-  building never slips your mind.</p>
+  <div class="big">🔒 My Ticket is a Pro feature</div>
+  <p>Tap <b>OVER</b> or <b>UNDER</b> on any player's prop and the leg
+  lands here — one ticket for your whole parlay, across every game,
+  that you can copy and take with you.</p>
   <a class="probtn big" href="{{ url_for('pro_page') }}">Unlock with Pro — $9.99/mo</a>
   {% if not user %}<p style="margin-top:10px">Already paid? <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a></p>{% endif %}
 </div>
@@ -1230,8 +1567,11 @@ what you liked.</p>
 <div class="move">
   {% for it in grp.entries %}
   <div class="slipitem">
-    <div><div class="lab">{{ it.label }}</div>
-      {% if it.detail %}<div class="det">{{ it.detail }}</div>{% endif %}
+    <div><div class="lab"><span class="legnum">Leg {{ it.leg_no }}</span> · {{ it.label }}</div>
+      {% if it.bet_text %}<div class="det">{{ it.bet_text }}</div>{% endif %}
+      {% if it.line_note %}<div class="det">{{ it.line_note }}</div>{% endif %}
+      {% if it.tracking %}<div class="det track">{{ it.tracking }}</div>{% endif %}
+      {% if it.detail and not it.bet_text %}<div class="det">{{ it.detail }}</div>{% endif %}
       {% if it.source_url %}<div class="det"><a href="{{ it.source_url }}" style="color:#0a7cff; font-weight:800">Back to the game →</a></div>{% endif %}
     </div>
     <form method="post" action="{{ url_for('slip_remove') }}">
@@ -1245,15 +1585,15 @@ what you liked.</p>
 
 <h3 class="block">Take it with you</h3>
 <div class="move">
-  <div class="note" style="margin-bottom:10px">Copy your slip and paste it
-  into your sportsbook app or your notes — your sheet, your call.</div>
-  <textarea id="sliptext" rows="{{ text_rows }}" readonly>{{ slip_text }}</textarea>
-  <button class="slipbtn gold" type="button" id="copybtn" style="margin-top:12px">Copy my slip</button>
+  <div class="note" style="margin-bottom:10px">Copy your ticket and paste
+  it into your sportsbook app or your notes — your ticket, your call.</div>
+  <textarea id="sliptext" rows="{{ text_rows }}" readonly>{{ ticket_text }}</textarea>
+  <button class="slipbtn gold" type="button" id="copybtn" style="margin-top:12px">Copy my ticket</button>
   <span id="copied" style="margin-left:10px; font-weight:800; color:#2e7d4f"></span>
 </div>
 
-<form method="post" action="{{ url_for('slip_clear') }}" onsubmit="return confirm('Clear your whole slip? This cannot be undone.')" style="margin-top:16px; text-align:center">
-  <button class="slipx" type="submit">Clear slip</button>
+<form method="post" action="{{ url_for('slip_clear') }}" onsubmit="return confirm('Clear your whole ticket? This cannot be undone.')" style="margin-top:16px; text-align:center">
+  <button class="slipx" type="submit">Clear ticket</button>
 </form>
 <script>
 (function () {
@@ -1274,9 +1614,10 @@ what you liked.</p>
 </script>
 {% else %}
 <div class="locked">
-  <div class="big">Your slip is empty</div>
-  <p>Head to any game page and tap <b>+ My Slip</b> on a player, a prop,
-  or the game line — it will be waiting for you here.</p>
+  <div class="big">Your ticket is empty</div>
+  <p>Head to any game, open a player, and tap <b>OVER</b> or <b>UNDER</b>
+  on a prop — your first leg will be waiting for you here. Add legs
+  from as many games as you like; that is what a parlay is.</p>
   <a class="probtn big" href="{{ url_for('home') }}">See today's games</a>
 </div>
 {% endif %}
@@ -1475,14 +1816,22 @@ def game_page(game_id):
         # render it as a real game page — the sport page says
         # "Coming soon" instead.
         return redirect(f"{url_for('home')}?sport={g['sport']}")
+    players = provider.players_for_game(game_id)
+    _annotate_prop_moves(players, game_id)
     if g.get("live_players"):
+        # A Live Player Stats row links to the player's prop choices
+        # only when that player actually has a page (a props-layer
+        # player for this game). Rows are matched to players by feed
+        # name -> slug, the same key the props layer is built on.
+        page_slugs = {}
+        for p in players:
+            page_slugs.setdefault(apisports.slugify(p["name"]), p["slug"])
         for side in ("away", "home"):
             block = g["live_players"].get(side) or {}
             for r in block.get("rows", []):
-                r["slip_detail"] = _slip_line_detail(
-                    g["sport"], g["status"], r)
+                r["player_slug"] = page_slugs.get(
+                    apisports.slugify(r.get("name") or ""))
     labels = list(g["stats"]["away"].keys())
-    players = provider.players_for_game(game_id)
     prop_groups = []
     for abbr, team in ((g["away_abbr"], g["away"]), (g["home_abbr"], g["home"])):
         ps = [p for p in players if p["team_abbr"] == abbr]
@@ -1500,6 +1849,7 @@ def player_page(slug):
     p = provider.player(slug)
     if p is None:
         abort(404)
+    _annotate_prop_moves([p], p["game_id"])
     return render_template_string(
         PLAYER, p=p, g=provider.game(p["game_id"]),
         league_name=LEAGUE_NAMES.get(p["league"], p["league"]),
@@ -1512,46 +1862,107 @@ def pro_page():
 
 
 # ---------------------------------------------------------------------------
-# My Slip — the Pro planning sheet.
+# My Ticket — the Pro parlay planning ticket.
 #
-# A memory tool, nothing more: a member taps + My Slip on a player prop,
-# a live-stats row, or a game line, and the pick is saved to one sheet
-# they can copy and take with them. AOBE Stats takes no bets, links to
-# no sportsbook, and never turns a slip into a wager — the page says so.
-# Adding is Pro-only: free and signed-out taps land on the /pro pitch.
+# A memory tool, nothing more: a member taps OVER or UNDER on a player
+# prop and the pick is saved as a leg — player, market, the line at
+# the moment of the pick, and the side — on one ticket that combines
+# legs from as many games as the parlay needs. AOBE Stats takes no
+# bets, links to no sportsbook, and never turns a ticket into a
+# wager — the page says so. Adding is Pro-only: free and signed-out
+# taps land on the /pro pitch.
 # ---------------------------------------------------------------------------
 
 @app.route("/slip")
 def slip_page():
     user = current_user()
-    groups, slip_text = [], ""
+    groups, ticket_text = [], ""
+    leg_count = 0
     if user and user["pro"]:
         conn = _db()
         rows = conn.execute(
             "SELECT * FROM slip_items WHERE user_id = ? ORDER BY id",
             (user["id"],)).fetchall()
         conn.close()
-        by_game = {}
-        for r in rows:
-            by_game.setdefault(r["game_label"], []).append(dict(r))
-        groups = [{"game_label": gl, "entries": items}
-                  for gl, items in by_game.items()]
-        if rows:
-            lines = ["MY SLIP — AOBE Stats (aobestats.com)",
+        legs = [dict(r) for r in rows]
+        # One fetch per game on the ticket, shared by the ordering,
+        # the live tracking, and the line-now comparison.
+        games_by_id, players_cache = {}, {}
+        try:
+            slate_index = {g["id"]: i for i, g in
+                           enumerate(provider.todays_games())}
+        except Exception:
+            slate_index = {}
+        for leg in legs:
+            gid = leg.get("game_id")
+            game = None
+            if gid:
+                if gid not in games_by_id:
+                    try:
+                        games_by_id[gid] = provider.game(gid)
+                    except Exception:
+                        games_by_id[gid] = None
+                game = games_by_id[gid]
+            leg["bet_text"] = _leg_bet_text(leg)
+            leg["tracking"] = ""
+            if game is not None:
+                value = _leg_live_value(game, leg)
+                if value is not None:
+                    leg["tracking"] = _leg_tracking(
+                        game.get("status"), value, leg.get("line"),
+                        leg.get("side") or "",
+                        leg.get("market") or "")
+            leg["line_note"] = ""
+            leg["line_now"] = None
+            if gid and leg.get("line") is not None and leg.get("side"):
+                current = _leg_current_line(gid, leg, players_cache)
+                if current is not None:
+                    leg["line_now"] = current
+                    note = (f"Your line: {_fmt_line(leg['line'])} · "
+                            f"Line now: {_fmt_line(current)}")
+                    if current != leg["line"]:
+                        note += " ▲" if current > leg["line"] else " ▼"
+                    leg["line_note"] = note
+        groups = _ticket_groups(legs, games_by_id, slate_index)
+        flat = []
+        for grp in groups:
+            for it in grp["entries"]:
+                leg_count += 1
+                it["leg_no"] = leg_count
+                flat.append(it)
+        if legs:
+            lines = ["MY TICKET — AOBE Stats (aobestats.com)",
                      f"Member: {user['email']}", ""]
-            for grp in groups:
-                lines.append(f"— {grp['game_label']} —")
-                for it in grp["entries"]:
-                    line = f"• {it['label']}"
-                    if it["detail"]:
-                        line += f" — {it['detail']}"
-                    lines.append(line)
-                lines.append("")
-            lines.append("Planning sheet only — AOBE Stats doesn't take bets.")
-            slip_text = "\n".join(lines)
-    text_rows = min(24, max(6, slip_text.count("\n") + 2)) if slip_text else 6
+            for it in flat:
+                line = f"Leg {it['leg_no']}: {it['label']}"
+                if it["bet_text"]:
+                    line += f" — {it['bet_text']}"
+                elif it["detail"]:
+                    line += f" — {it['detail']}"
+                if it["game_label"]:
+                    line += f" ({it['game_label']})"
+                if (it.get("line_now") is not None
+                        and it.get("line") is not None
+                        and it["line_now"] != it["line"]):
+                    line += f" · Line now: {_fmt_line(it['line_now'])}"
+                lines.append(line)
+                if it["tracking"]:
+                    lines.append(f"   {it['tracking']}")
+            lines.append("")
+            lines.append(
+                "AOBE Stats doesn't take bets — this ticket is for "
+                "planning. Copy it into your sportsbook app.")
+            ticket_text = "\n".join(lines)
+    text_rows = (min(24, max(6, ticket_text.count("\n") + 2))
+                 if ticket_text else 6)
     return render_template_string(
-        SLIP, groups=groups, slip_text=slip_text, text_rows=text_rows)
+        SLIP, groups=groups, ticket_text=ticket_text,
+        text_rows=text_rows, leg_count=leg_count)
+
+
+@app.route("/ticket")
+def ticket_page():
+    return redirect(url_for("slip_page"))
 
 
 @app.route("/slip/add", methods=["POST"])
@@ -1562,7 +1973,27 @@ def slip_add():
     label = (request.form.get("label") or "").strip()[:120]
     if not label:
         return redirect(url_for("home"))
-    detail = (request.form.get("detail") or "").strip()[:240]
+    # A leg is a bet: market + line + side. Anything less (a stale
+    # form, a hand-rolled POST) falls back to a legacy label/detail
+    # item rather than a half-built leg.
+    side = (request.form.get("side") or "").strip()
+    market = (request.form.get("market") or "").strip()[:80]
+    stat_key = (request.form.get("stat") or "").strip()[:40]
+    line = None
+    if side in ("Over", "Under") and market:
+        try:
+            line = float(request.form.get("line"))
+        except (TypeError, ValueError):
+            line = None
+    is_bet = side in ("Over", "Under") and bool(market) and line is not None
+    if not is_bet:
+        side, market, stat_key, line = "", "", "", None
+    detail = "" if is_bet else (request.form.get("detail") or "").strip()[:240]
+    try:
+        game_id = int(request.form.get("game_id") or "")
+    except (TypeError, ValueError):
+        game_id = None
+    player_key = (request.form.get("player") or "").strip()[:120]
     game_label = (request.form.get("game_label") or "").strip()[:160]
     source_url = (request.form.get("source_url") or "").strip()[:300]
     if not source_url.startswith("/") or source_url.startswith("//"):
@@ -1570,12 +2001,19 @@ def slip_add():
     conn = _db()
     conn.execute(
         "INSERT INTO slip_items (user_id, created_at, label, detail, "
-        "game_label, source_url) VALUES (?, ?, ?, ?, ?, ?)",
-        (user["id"], _now_iso(), label, detail, game_label, source_url))
+        "game_label, source_url, market, stat_key, line, side, "
+        "game_id, player_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (user["id"], _now_iso(), label, detail, game_label, source_url,
+         market, stat_key, line, side, game_id, player_key))
     conn.commit()
     conn.close()
     sep = "&" if "?" in source_url else "?"
-    return redirect(source_url + sep + "slip_added=1")
+    target = source_url + sep + "slip_added=1"
+    if is_bet:
+        target += "&" + urlencode({
+            "added_player": label, "added_side": side,
+            "added_line": _fmt_line(line), "added_stat": market})
+    return redirect(target)
 
 
 @app.route("/slip/remove", methods=["POST"])
