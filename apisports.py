@@ -565,6 +565,64 @@ def _rate_label(value):
 
 
 # ---------------------------------------------------------------------------
+# Stale-live guard (shared by the AF and BB game mappers)
+# ---------------------------------------------------------------------------
+# A feed game can get stuck claiming "live" long after it ended —
+# seen live Dec 11, 2026: PHX @ DEN frozen at "Q4 · 3:41" the next
+# morning, byte-identical across polls, when Denver had actually
+# played (and finished) the night before. The mappers demote such a
+# game to "final" — same scores, detail "Final", no live badge or
+# clock — when it cannot plausibly still be playing:
+#   primary:  the game's start time is older than the longest
+#             plausible game for the sport. Basketball: 4h from
+#             tipoff (a real game, OT included, runs ~3h10m max).
+#             Football: 5h from kickoff (covers weather delays).
+#             Start times are the feed's UTC epoch timestamps,
+#             compared in UTC epoch seconds.
+#   fallback: no usable start time — the (home score, away score,
+#             detail/clock) snapshot has not changed across
+#             observations spanning 15+ minutes while the feed
+#             still says live.
+# A feed that later reports the game finished maps to the identical
+# "final" rendering, so a demotion is invisible downstream: the
+# board badge, the game page, live-player tracking and My Ticket
+# leg verdicts all key off the normalized status alone.
+STALE_LIVE_MAX_AGE = {"basketball": 4 * 3600, "football": 5 * 3600}
+STALE_LIVE_FROZEN_SPAN = 15 * 60  # seconds of identical snapshots
+
+_live_seen = {}  # (api, game id) -> [snapshot, first_seen_epoch]
+
+
+def _stale_live(api, game_id, sport, start_ts, snapshot, now=None):
+    """True when a feed-live game should be demoted to final.
+    `now` is epoch seconds (injectable for tests)."""
+    now = time.time() if now is None else now
+    start = None
+    if start_ts is not None:
+        try:
+            start = float(start_ts)
+        except (TypeError, ValueError):
+            start = None
+    if start is not None:
+        _live_seen.pop((api, game_id), None)
+        max_age = STALE_LIVE_MAX_AGE.get(sport)
+        return max_age is not None and (now - start) > max_age
+    key = (api, game_id)
+    with _LOCK:
+        seen = _live_seen.get(key)
+        if seen is None or seen[0] != snapshot:
+            _live_seen[key] = [snapshot, now]
+            return False
+        return (now - seen[1]) >= STALE_LIVE_FROZEN_SPAN
+
+
+def _forget_live(api, game_id):
+    """Drop frozen-snapshot tracking for a game the feed no longer
+    reports as live (finished or not started): nothing to guard."""
+    _live_seen.pop((api, game_id), None)
+
+
+# ---------------------------------------------------------------------------
 # API-American-Football (host v1.american-football.api-sports.io)
 # Games: identity wrapped under "game"; scores carry quarters.
 # ---------------------------------------------------------------------------
@@ -593,8 +651,10 @@ def _af_status(game_obj):
     return "upcoming", long or short
 
 
-def map_af_game(raw, league_name):
-    """One /games entry -> (normalized game dict, meta) or None."""
+def map_af_game(raw, league_name, now=None):
+    """One /games entry -> (normalized game dict, meta) or None.
+    `now` (epoch seconds) is injectable for the stale-live guard's
+    tests; production callers leave it None (wall clock)."""
     if not isinstance(raw, dict) or "game" not in raw:
         return None
     gobj = raw.get("game") or {}
@@ -604,6 +664,15 @@ def map_af_game(raw, league_name):
     if not gobj.get("id") or not home_t.get("name") or not away_t.get("name"):
         return None
     status, detail = _af_status(gobj)
+    if status == "live":
+        snap = (_int((scores.get("home") or {}).get("total")),
+                _int((scores.get("away") or {}).get("total")), detail)
+        if _stale_live("af", gobj.get("id"), "football",
+                       (gobj.get("date") or {}).get("timestamp"),
+                       snap, now=now):
+            status, detail = "final", "Final"
+    else:
+        _forget_live("af", gobj.get("id"))
     league = raw.get("league") or {}
     game = {
         "id": int(gobj["id"]),
@@ -1122,11 +1191,13 @@ def _bb_status(raw):
     return "upcoming", long or "Upcoming"
 
 
-def map_bb_game(raw, league_name, code_table=None):
+def map_bb_game(raw, league_name, code_table=None, now=None):
     """One /games entry -> (normalized game dict, meta) or None.
     code_table is an optional {team name: abbreviation} fallback for
     leagues whose payloads omit a team "code" (the NBA table, for the
-    NBA); NCAAB passes None and behaves exactly as before."""
+    NBA); NCAAB passes None and behaves exactly as before. `now`
+    (epoch seconds) is injectable for the stale-live guard's tests;
+    production callers leave it None (wall clock)."""
     if not isinstance(raw, dict) or not raw.get("id"):
         return None
     teams = raw.get("teams") or {}
@@ -1135,6 +1206,14 @@ def map_bb_game(raw, league_name, code_table=None):
     if not home_t.get("name") or not away_t.get("name"):
         return None
     status, detail = _bb_status(raw)
+    if status == "live":
+        snap = (_int((scores.get("home") or {}).get("total")),
+                _int((scores.get("away") or {}).get("total")), detail)
+        if _stale_live("bb", raw.get("id"), "basketball",
+                       raw.get("timestamp"), snap, now=now):
+            status, detail = "final", "Final"
+    else:
+        _forget_live("bb", raw.get("id"))
     game = {
         "id": int(raw["id"]),
         "league": league_name,
