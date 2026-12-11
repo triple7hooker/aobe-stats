@@ -561,6 +561,15 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
   letter-spacing:.04em; }
 .factnote { color:#44586e; font-size: 15px; margin-top: 4px; }
 
+/* Live Player Stats — this game's box score on the game page:
+   passing / rushing / receiving yards, big, with the volume detail
+   (Cmp/Att, carries, receptions, TDs) as a sub-line per column. */
+.lpnum { font-size: 22px; font-weight: 900; color:#16283f; }
+.lpsub { display:block; font-size: 14px; font-weight: 700; color:#44586e;
+  margin-top: 1px; white-space: nowrap; }
+.lppos { color:#0a7cff; font-weight: 800; font-size: 13px;
+  letter-spacing:.06em; }
+
 /* Home page: Top Player Props Today strip. */
 .propstrip { display:flex; gap: 10px; overflow-x:auto; padding: 4px 2px 12px; }
 .featcard { flex: 0 0 auto; width: 216px; background:#ffffff;
@@ -826,6 +835,35 @@ GAME = """<!doctype html>
   </div>
   {% endfor %}
 </div>
+
+{% if g.live_players %}
+<h3 class="block">{{ 'Live Player Stats' if g.status == 'live' else 'Player Stats' }}{% if g.status == 'live' %} · as it happens{% endif %}</h3>
+{% for side in ('away', 'home') %}
+{% if g.live_players[side] %}
+<div class="propteam">{{ g.live_players[side].team }} · {{ g.live_players[side].abbr }}</div>
+<div class="logwrap">
+<table class="log">
+  <tr><th>Player</th>{% if g.sport == 'basketball' %}<th>Pts</th><th>Reb</th><th>Ast</th>{% else %}<th>Pass Yds</th><th>Rush Yds</th><th>Rec Yds</th>{% endif %}</tr>
+  {% for r in g.live_players[side].rows %}
+  <tr>
+    <td>{{ r.name }}{% if r.position %} <span class="lppos">{{ r.position }}</span>{% endif %}</td>
+    {% if g.sport == 'basketball' %}
+    <td>{% if r.pts is not none %}<span class="lpnum">{{ r.pts }}</span>{% if r.pts_sub %}<span class="lpsub">{{ r.pts_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
+    <td>{% if r.reb is not none %}<span class="lpnum">{{ r.reb }}</span>{% if r.reb_sub %}<span class="lpsub">{{ r.reb_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
+    <td>{% if r.ast is not none %}<span class="lpnum">{{ r.ast }}</span>{% if r.ast_sub %}<span class="lpsub">{{ r.ast_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
+    {% else %}
+    <td>{% if r.pass is not none %}<span class="lpnum">{{ r.pass }}</span>{% if r.pass_sub %}<span class="lpsub">{{ r.pass_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
+    <td>{% if r.rush is not none %}<span class="lpnum">{{ r.rush }}</span>{% if r.rush_sub %}<span class="lpsub">{{ r.rush_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
+    <td>{% if r.rec is not none %}<span class="lpnum">{{ r.rec }}</span>{% if r.rec_sub %}<span class="lpsub">{{ r.rec_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
+    {% endif %}
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% endif %}
+{% endfor %}
+<p class="factnote">This game's box score — {% if g.sport == 'basketball' %}points, rebounds and assists{% else %}passing, rushing and receiving yards{% endif %}{% if g.status == 'live' %}, updated as the game goes{% endif %}. Facts from the feed, not a prediction.</p>
+{% endif %}
 
 {% if prop_groups %}
 <h3 class="block">Player Props</h3>

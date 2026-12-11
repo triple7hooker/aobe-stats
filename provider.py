@@ -54,6 +54,7 @@ from apisports import (
     TTL_GAME_STATS,
     TTL_INJURIES,
     TTL_LIVE,
+    TTL_LIVE_PLAYERS,
     TTL_ODDS,
     TTL_PLAYERS,
     TTL_SLATE,
@@ -716,6 +717,58 @@ def _af_rank(statline):
             + statline.get("Rec Yds", 0) + statline.get("Rec", 0) * 8)
 
 
+def _fmt_count(v):
+    return f"{v:g}"
+
+
+def _af_live_row(entry, line):
+    """One Live Player Stats row from a normalized box-score line:
+    the three yardage numbers as display strings, with the volume
+    detail (Cmp/Att, carries, receptions/targets, TDs) as a small
+    sub-line per column. Returns None for a player with no offensive
+    involvement at all. The _-prefixed keys are sort keys only."""
+    player = entry.get("player") or {}
+    name = player.get("name")
+    if not name:
+        return None
+    pass_att = line.get("Pass Att") or 0
+    carries = line.get("Carries") or 0
+    targets = line.get("Targets") or 0
+    rec = line.get("Rec") or 0
+    if not (pass_att or carries or targets or rec
+            or line.get("Pass Yds") or line.get("Rush Yds")
+            or line.get("Rec Yds")):
+        return None
+
+    def td_bit(v):
+        return f"{_fmt_count(v)} TD" if v else ""
+
+    pass_bits = []
+    if pass_att or "Cmp" in line:
+        pass_bits.append(
+            f"{_fmt_count(line.get('Cmp') or 0)}/{_fmt_count(pass_att)}")
+    pass_bits.append(td_bit(line.get("Pass TD")))
+    rush_bits = [f"{_fmt_count(carries)} car" if carries else "",
+                 td_bit(line.get("Rush TD"))]
+    rec_bits = [f"{_fmt_count(rec)} rec" if rec else "",
+                f"{_fmt_count(targets)} tgt" if targets else "",
+                td_bit(line.get("Rec TD"))]
+    return {
+        "name": name,
+        "position": apisports.af_player_position(line, entry),
+        "pass": _fmt_count(line["Pass Yds"]) if "Pass Yds" in line else None,
+        "pass_sub": " · ".join(b for b in pass_bits if b),
+        "rush": _fmt_count(line["Rush Yds"]) if "Rush Yds" in line else None,
+        "rush_sub": " · ".join(b for b in rush_bits if b),
+        "rec": _fmt_count(line["Rec Yds"]) if "Rec Yds" in line else None,
+        "rec_sub": " · ".join(b for b in rec_bits if b),
+        "_pass_att": pass_att,
+        "_pass_yds": line.get("Pass Yds") or 0,
+        "_rush_yds": line.get("Rush Yds") or 0,
+        "_rec_yds": line.get("Rec Yds") or 0,
+    }
+
+
 def _af_entry_date(raw):
     """'Dec 6'-style date from an AF game object or player entry."""
     game = raw.get("game") or raw
@@ -796,6 +849,9 @@ class RealProviderMixin:
 
     def _fetch_injuries(self, game, meta):
         return []
+
+    def _fetch_live_players(self, game, meta):
+        return None
 
     def _fetch_players(self, game, meta):
         return []
@@ -883,6 +939,19 @@ class RealProviderMixin:
             except Exception:
                 pass
             marks["inj"] = now
+        # This game's own box-score lines (Live Player Stats). Live
+        # games refresh on the short player TTL so the 45-second page
+        # reload shows movement; finals are static, so they check
+        # rarely. A failed fetch leaves any earlier lines in place.
+        if now - marks.get("players", 0) > (TTL_LIVE_PLAYERS if live
+                                            else TTL_PLAYERS):
+            try:
+                lp = self._fetch_live_players(g, meta)
+            except Exception:
+                lp = None
+            if lp:
+                g["live_players"] = lp
+            marks["players"] = now
 
     # -- players -------------------------------------------------------
     def players_for_game(self, game_id):
@@ -1012,17 +1081,72 @@ class FootballProvider(RealProviderMixin, SportProvider):
                     raw, game[f"{side}_abbr"]))
         return out
 
-    def _fetch_players(self, game, meta):
+    def _af_box_score(self, game_id, ttl):
+        """Raw /games/statistics/players response for one game, or
+        None on failure. The documented game parameter is "id"; the
+        odds endpoint's "game" spelling is tried once if "id" comes
+        back failed, so a wrong guess can never blank the section.
+        An empty list is a real answer (no box score yet) and does
+        NOT trigger the fallback."""
         client = self._af()
         raw = client.get("/games/statistics/players",
-                         {"game": game["id"]}, ttl=TTL_PLAYERS)
-        if not raw:
+                         {"id": game_id}, ttl=ttl)
+        if raw is None:
+            raw = client.get("/games/statistics/players",
+                             {"game": game_id}, ttl=ttl)
+        return raw
+
+    def _fetch_live_players(self, game, meta):
+        """This game's box-score lines for the game page's Live
+        Player Stats section: per team, every player with offensive
+        involvement, passers first, with passing / rushing /
+        receiving yards front and center. Deliberately independent
+        of the props layer — no history or odds required — so a game
+        in progress shows its leaders from the first drive on."""
+        if game["status"] not in ("live", "final"):
+            return None
+        entries = apisports.af_game_player_entries(
+            self._af_box_score(game["id"], TTL_LIVE_PLAYERS))
+        if not entries:
+            return None
+        by_side = {"away": [], "home": []}
+        for entry in entries:
+            line = apisports.af_player_statline(entry)
+            if not line:
+                continue
+            tid = (entry.get("team") or {}).get("id")
+            if tid == meta["away_id"]:
+                side = "away"
+            elif tid == meta["home_id"]:
+                side = "home"
+            else:
+                continue
+            row = _af_live_row(entry, line)
+            if row:
+                by_side[side].append(row)
+        out = {}
+        for side in ("away", "home"):
+            rows = by_side[side]
+            if not rows:
+                continue
+            rows.sort(key=lambda r: (0, -r["_pass_yds"]) if r["_pass_att"]
+                      else (1, -(r["_rush_yds"] + r["_rec_yds"])))
+            out[side] = {"team": game[side],
+                         "abbr": game[f"{side}_abbr"],
+                         "rows": rows[:10]}
+        return out or None
+
+    def _fetch_players(self, game, meta):
+        client = self._af()
+        entries = apisports.af_game_player_entries(
+            self._af_box_score(game["id"], TTL_LIVE_PLAYERS))
+        if not entries:
             return []  # no box score yet (upcoming) -> no props yet
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
             if odds_raw else {}
         by_team = {}
-        for entry in raw:
+        for entry in entries:
             line = apisports.af_player_statline(entry)
             if not line:
                 continue
@@ -1118,9 +1242,9 @@ class FootballProvider(RealProviderMixin, SportProvider):
                        reverse=True)
             for r in cands[:10]:
                 gid = (r.get("game") or {}).get("id")
-                box = client.get("/games/statistics/players",
-                                 {"game": gid}, ttl=TTL_PLAYERS)
-                for e in box or []:
+                box = apisports.af_game_player_entries(
+                    self._af_box_score(gid, TTL_PLAYERS))
+                for e in box:
                     if (e.get("player") or {}).get("id") == pid:
                         st = apisports.af_player_statline(e)
                         if st:
@@ -1205,8 +1329,16 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         # One path for both leagues: API-Basketball v1 team statistics
         # (the mapper derives pace/ratings from the counting stats;
         # for a 48-minute NBA game possessions ≈ pace, so the same
-        # derivation lands on the NBA's scale too).
-        raw = self._bb().get("/games/statistics/teams",
+        # derivation lands on the NBA's scale too). The documented
+        # game parameter for this endpoint is "id" (the vendor's
+        # sample request sends {"id": ...}); "game" — the odds
+        # endpoint's spelling — is tried once on failure, the same
+        # defensive pattern as _bb_box_score.
+        client = self._bb()
+        raw = client.get("/games/statistics/teams",
+                         {"id": game["id"]}, ttl=TTL_GAME_STATS)
+        if raw is None:
+            raw = client.get("/games/statistics/teams",
                              {"game": game["id"]}, ttl=TTL_GAME_STATS)
         if not raw:
             return None
@@ -1231,18 +1363,81 @@ class BasketballProvider(RealProviderMixin, SportProvider):
     def _fetch_players(self, game, meta):
         return self._fetch_bb_players(game, meta)
 
+    def _bb_box_score(self, game_id, ttl):
+        """Raw /games/statistics/players response for one game, or
+        None on failure. The documented game parameter is "id" —
+        the vendor's own sample request for this endpoint sends
+        {"id": "391053"}; "game" is the ODDS endpoint's parameter.
+        (The football build found the same wrong-param disease on
+        its host: asking with "game" silently returned nothing and
+        the section stayed empty.) The "game" spelling is tried
+        once if "id" comes back failed, so a wrong guess can never
+        blank the section. An empty list is a real answer (no box
+        score yet) and does NOT trigger the fallback. Callers
+        normalize the entries through
+        apisports.bb_game_player_entries."""
+        client = self._bb()
+        raw = client.get("/games/statistics/players",
+                         {"id": game_id}, ttl=ttl)
+        if raw is None:
+            raw = client.get("/games/statistics/players",
+                             {"game": game_id}, ttl=ttl)
+        return raw
+
+    def _fetch_live_players(self, game, meta):
+        """This game's box-score lines for the game page's Live
+        Player Stats section: per team, the players actually
+        producing — points / rebounds / assists front and center,
+        minutes and shooting in the sub-line. Deliberately
+        independent of the props layer (no history or odds
+        required), so a game in progress shows its leaders from the
+        first quarter on. The mixin refreshes live games on
+        TTL_LIVE_PLAYERS, so the lines move with the 45-second page
+        reload."""
+        if game["status"] not in ("live", "final"):
+            return None
+        entries = apisports.bb_game_player_entries(
+            self._bb_box_score(game["id"], TTL_LIVE_PLAYERS))
+        if not entries:
+            return None
+        by_side = {"away": [], "home": []}
+        for entry in entries:
+            line = apisports.bb_player_statline(entry)
+            if not line:
+                continue
+            tid = (entry.get("team") or {}).get("id")
+            if tid == meta["away_id"]:
+                side = "away"
+            elif tid == meta["home_id"]:
+                side = "home"
+            else:
+                continue
+            row = _bb_live_row(entry, line)
+            if row:
+                by_side[side].append(row)
+        out = {}
+        for side in ("away", "home"):
+            rows = by_side[side]
+            if not rows:
+                continue
+            rows.sort(key=lambda r: -r["_pts"])
+            out[side] = {"team": game[side],
+                         "abbr": game[f"{side}_abbr"],
+                         "rows": rows[:8]}
+        return out or None
+
     # -- Basketball players (API-Basketball v1) — NBA + NCAAB -----------
     def _fetch_bb_players(self, game, meta):
         client = self._bb()
-        raw = client.get("/games/statistics/players",
-                         {"game": game["id"]}, ttl=TTL_PLAYERS)
-        if not raw:
+        entries = apisports.bb_game_player_entries(
+            self._bb_box_score(game["id"], TTL_LIVE_PLAYERS))
+        if not entries:
             return []
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
             if odds_raw else {}
         by_team = {}
-        for entry in raw:
+        for entry in entries:
             line = apisports.bb_player_statline(entry)
             if line:
                 tid = (entry.get("team") or {}).get("id")
@@ -1254,60 +1449,191 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                             key=lambda el: el[1].get("Pts", 0),
                             reverse=True)[:3]
             for rank, (entry, _line) in enumerate(ranked):
-                p = self._build_bb_player(entry, game, meta, side,
+                p = self._build_bb_player(entry, game, meta, side, tid,
                                           prop_lines,
                                           featured=(rank == 0))
                 if p:
                     players.append(p)
         return players
 
-    def _build_bb_player(self, entry, game, meta, side, prop_lines,
-                         featured):
+    def _build_bb_player(self, entry, game, meta, side, team_id,
+                         prop_lines, featured):
         player = entry.get("player") or {}
         pid, name = player.get("id"), player.get("name")
         if not pid or not name:
             return None
-        # UNVERIFIED: API-Basketball v1 may not expose a per-player
-        # statistics endpoint at all. If it answers, entries are
-        # expected in the confirmed /games/statistics/players shape,
-        # one per game; if it does not, the player is skipped — no
-        # history means no honest hit rate.
-        raw = self._bb().get("/players/statistics",
-                             {"id": pid, "season": meta["season"]},
-                             ttl=TTL_PLAYERS)
-        by_game = {}
-        season_series = {}
-        for e in raw or []:
-            st = apisports.bb_player_statline(e)
-            if not st:
-                continue
-            for label, v in st.items():
-                season_series.setdefault(label, []).append(v)
-            gid = (e.get("game") or {}).get("id")
-            if gid:
-                by_game[gid] = st
-        if len(by_game) < 3:
-            return None
-        gids = sorted(by_game, reverse=True)[:10]
-        log = [{"date": "", "opp": "", "stats": by_game[g]} for g in gids]
+        log_entries, season_series = self._bb_player_history(
+            pid, team_id, meta)
+        if not log_entries:
+            return None  # no history at all -> nothing honest to show
+        series = {}
+        for e in log_entries:
+            for label, v in e["stats"].items():
+                series.setdefault(label, []).append(v)
+        if not season_series:
+            season_series = series
         season = {label: apisports.fmt_avg(vals)
                   for label, vals in season_series.items() if vals}
-        series = {}
-        for row in log:
-            for label, v in row["stats"].items():
-                series.setdefault(label, []).append(v)
+        # A prop is only honest with a real series behind it: three
+        # or more games for that stat, exactly as the mock computes.
+        # A player with a shorter history still gets a page — season
+        # averages and the log — just no hit-rate card yet.
         props = []
         for market, stat, line_ in prop_lines.get(
                 apisports.slugify(name), []):
             vals = series.get(stat) or []
             if len(vals) >= 3:
                 props.append(apisports.build_prop_view(
-                    market, stat, line_, vals,
+                    market, stat, line_, vals[:10],
                     featured=featured and not props))
         return _player_dict(
             apisports.slugify(name), name, game[side],
             game[f"{side}_abbr"], "basketball", game["league"],
-            "", game, season, log, props, ("Pts", "Reb", "Ast", "3PT"))
+            "", game, season, log_entries[:10], props,
+            ("Pts", "Reb", "Ast", "3PT"))
+
+    def _bb_player_history(self, pid, team_id, meta):
+        """(last-10 log entries, season series) for one v1 player.
+
+        Sources, in order — every entry is expected in the CONFIRMED
+        /games/statistics/players shape (one entry per game, each
+        carrying a "game" ref), and a source answering with fewer
+        than 3 games falls through to the next:
+        1. /games/statistics/players?id=<player>&season= — the
+           docs for this endpoint state it can return "all
+           statistics from a player id and a season" (the same "id"
+           parameter that names a game for box scores).
+        2. /games/statistics/players?player=&season= — the
+           cross-product parameter spelling, for safety.
+        3. /players/statistics, "id" then "player" spellings —
+           UNVERIFIED for v1.
+        4. A crawl of the team's last 10 finished games' box scores
+           (one /games call + one box-score call per game, all
+           TTL-cached) — built only from the confirmed box-score
+           shape, so it works whenever the first three do not.
+        Entries are normalized (grouped-shape safe) and filtered
+        to this player: an "id" the endpoint reads as a GAME id
+        returns a whole box score, whose other players must never
+        leak into this player's averages — and a single such game
+        can never reach the 3-game bar anyway. Season series come
+        from sources 1-3 when they answer (every game they
+        return); the crawl's series is its last-10 log.
+        """
+        client = self._bb()
+        season = meta["season"]
+        attempts = [("/games/statistics/players",
+                     {"id": pid, "season": season})]
+        params = {"player": pid, "season": season}
+        if meta.get("league_id"):
+            params["league"] = meta["league_id"]
+        attempts.append(("/games/statistics/players", params))
+        attempts.append(("/players/statistics",
+                         {"id": pid, "season": season}))
+        attempts.append(("/players/statistics",
+                         {"player": pid, "season": season}))
+        for path, params in attempts:
+            raw = client.get(path, params, ttl=TTL_PLAYERS)
+            by_game = {}
+            season_series = {}
+            for e in apisports.bb_game_player_entries(raw):
+                ep = e.get("player") or {}
+                if ep.get("id") is not None and ep.get("id") != pid:
+                    continue  # someone else's line — never ours
+                st = apisports.bb_player_statline(e)
+                if not st:
+                    continue
+                for label, v in st.items():
+                    season_series.setdefault(label, []).append(v)
+                gid = (e.get("game") or {}).get("id")
+                if gid:
+                    by_game[gid] = st
+            if len(by_game) >= 3:
+                gids = sorted(by_game, reverse=True)[:10]
+                entries = [{"date": "", "opp": "", "stats": by_game[g]}
+                           for g in gids]
+                return entries, season_series
+        entries = []
+        if team_id is not None:
+            code_table = apisports.NBA_CODES \
+                if meta.get("league_id") == self.BB_NBA_LEAGUE_ID \
+                else None
+            games_raw = client.get(
+                "/games", {"team": team_id, "season": season},
+                ttl=TTL_PLAYERS)
+            cands = []
+            for r in games_raw or []:
+                short = str((r.get("status") or {}).get("short")
+                            or "").upper()
+                if short in apisports.BB_FINAL:
+                    cands.append(r)
+            cands.sort(key=lambda r: r.get("id") or 0, reverse=True)
+            for r in cands[:10]:
+                box = apisports.bb_game_player_entries(
+                    self._bb_box_score(r.get("id"), TTL_PLAYERS))
+                for e in box:
+                    if (e.get("player") or {}).get("id") == pid:
+                        st = apisports.bb_player_statline(e)
+                        if st:
+                            entries.append({
+                                "date": _bb_entry_date(r),
+                                "opp": _bb_opp(r, team_id, code_table),
+                                "stats": st})
+                        break
+        return entries, {}
+
+
+def _bb_live_row(entry, line):
+    """One Live Player Stats row from a normalized box-score line:
+    points / rebounds / assists as display strings, with minutes,
+    field goals and threes as a small sub-line under the points.
+    Returns None for a player with no counting stat at all. The
+    _-prefixed key is a sort key only."""
+    player = entry.get("player") or {}
+    name = player.get("name")
+    if not name:
+        return None
+    if not (line.get("Pts") or line.get("Reb") or line.get("Ast")):
+        return None
+    bits = []
+    minutes = apisports.bb_player_minutes(entry)
+    if minutes:
+        bits.append(f"{minutes:.0f} min")
+    fgm, fga = apisports.bb_field_goals(entry)
+    if fgm is not None and fga is not None:
+        bits.append(f"FG {_fmt_count(fgm)}/{_fmt_count(fga)}")
+    if line.get("3PT"):
+        bits.append(f"3PT {_fmt_count(line['3PT'])}")
+    return {
+        "name": name,
+        "position": "Starter" if entry.get("type") == "starters" else "",
+        "pts": _fmt_count(line["Pts"]) if "Pts" in line else None,
+        "pts_sub": " · ".join(bits),
+        "reb": _fmt_count(line["Reb"]) if "Reb" in line else None,
+        "reb_sub": "",
+        "ast": _fmt_count(line["Ast"]) if "Ast" in line else None,
+        "ast_sub": "",
+        "_pts": line.get("Pts") or 0,
+    }
+
+
+def _bb_entry_date(raw_game):
+    """'Dec 6'-style date from a v1 basketball game object."""
+    ts = raw_game.get("timestamp")
+    if ts:
+        return datetime.fromtimestamp(ts, tz=apisports.DENVER) \
+            .strftime("%b %-d")
+    return ""
+
+
+def _bb_opp(raw_game, team_id, code_table=None):
+    """"vs XXX" / "@ XXX" for a team in a v1 basketball game payload."""
+    teams = raw_game.get("teams") or {}
+    home_t, away_t = teams.get("home") or {}, teams.get("away") or {}
+    if team_id == home_t.get("id"):
+        return f"vs {apisports.team_abbr(away_t, code_table)}"
+    if team_id == away_t.get("id"):
+        return f"@ {apisports.team_abbr(home_t, code_table)}"
+    return ""
 
 
 class HockeyProvider(SportProvider):

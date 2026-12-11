@@ -25,19 +25,42 @@ api-sports.io/documentation/...):
   interceptions / defense / returns / kicking / punting. Injuries are
   listed per team with a status (e.g. Questionable, Out) and a report.
   Odds bet types include Home/Away, Asian Handicap, Over/Under.
+- API-American-Football player box scores: GET
+  /games/statistics/players takes the game parameter "id" (docs
+  mirror checked Dec 10, 2026; the odds endpoint's "game" spelling
+  is kept as a one-shot fallback in the provider) and updates every
+  30 seconds. Its response is one entry per TEAM:
+  {"team": {...}, "groups": [{"name": "passing", "players":
+  [{"player": {...}, "statistics": [{"name", "value"}, ...]}]}]},
+  with groups passing / rushing / receiving / defensive / fumbles /
+  interceptions / kick_returns / kicking / punt_returns / punting,
+  and every statistic value a STRING (or null). The grouped shape
+  was confirmed against a real-data integration that matched it to
+  ESPN's live leaders. af_game_player_entries() normalizes it to
+  the flat per-player shape af_player_statline() consumes; stat
+  names inside a group are matched by synonym, so an unrecognized
+  name degrades to a missing stat, never a crash.
 - API-Basketball v1 (host v1.basketball.api-sports.io): season is a
   span string ("2025-2026"). /games/statistics/players entries are
   {game:{id}, team:{id}, player:{id,name}, type, minutes,
    field_goals{total,attempts,percentage},
    threepoint_goals{...}, freethrows_goals{...}, rebounds{total},
-   assists, points} — read verbatim from the docs example.
+   assists, points} — read verbatim from the docs example. The
+  endpoint's game parameter is "id" (the vendor's own sample
+  request sends {"id": "391053"}); "game" is the ODDS endpoint's
+  parameter — the same wrong-param disease the football host had.
+  The docs for this endpoint also state it can return all
+  statistics for a player "id" + "season". /games/statistics/teams
+  likewise takes the game "id" (vendor sample request).
 
 UNVERIFIED ASSUMPTIONS (could not be confirmed from the docs without a
 live key; each is also flagged at its call site):
-- Exact field names inside API-American-Football statistics groups
-  (e.g. passing "yards") and whether /players/statistics returns
-  per-game entries or season aggregates. The parsers below accept
-  several spellings/shapes and degrade to "no data" rather than guess.
+- Exact field names inside API-American-Football TEAM statistics
+  groups (e.g. passing "yards") and whether /players/statistics
+  returns per-game entries or season aggregates (and under which
+  parameter name). The parsers below accept several spellings/shapes
+  and degrade to "no data" rather than guess. The GAME player
+  box-score shape is confirmed — see the bullet above.
 - Whether the "status" object on AF/BB games carries a "timer".
 - API-Basketball league ids: NBA = 12 (confirmed Dec 10, 2026 from
   the vendor's own /leagues example — id 12, name "NBA", logo
@@ -78,6 +101,7 @@ SNAPSHOT_PATH = os.path.join(DATA_DIR, "line_snapshots.json")
 TTL_LIVE = 30          # games list / a slate containing live games
 TTL_SLATE = 300        # a slate with nothing live (5 min)
 TTL_GAME_STATS = 60    # team statistics for one game
+TTL_LIVE_PLAYERS = 60  # one game's player box score while it is live
 TTL_ODDS = 300         # odds for one game (5 min) — the snapshot cadence
 TTL_INJURIES = 900     # injuries (15 min)
 TTL_PLAYERS = 900      # player logs / season stats (15 min)
@@ -728,6 +752,131 @@ def af_player_statline(entry):
     rec = val(receiving, "receptions", "rec", "catches")
     if rec is not None:
         out["Rec"] = rec
+    # Volume + scoring detail, shown under the yardage numbers on the
+    # game page's Live Player Stats table (and harmless elsewhere:
+    # log columns stay filtered to AF_STAT_LABELS).
+    td = val(passing, "touchdowns", "touchdown", "tds", "td")
+    if td is not None:
+        out["Pass TD"] = td
+    cmp_ = val(passing, "completions", "comps", "comp", "completed")
+    if cmp_ is not None:
+        out["Cmp"] = cmp_
+    att = val(passing, "attempts", "att")
+    if att is not None:
+        out["Pass Att"] = att
+    td = val(rushing, "touchdowns", "touchdown", "tds", "td")
+    if td is not None:
+        out["Rush TD"] = td
+    car = val(rushing, "carries", "attempts", "att", "rushes")
+    if car is not None:
+        out["Carries"] = car
+    td = val(receiving, "touchdowns", "touchdown", "tds", "td")
+    if td is not None:
+        out["Rec TD"] = td
+    tgt = val(receiving, "targets", "target", "tgt")
+    if tgt is not None:
+        out["Targets"] = tgt
+    return out
+
+
+# Statistic names inside the grouped box-score shape, normalized
+# (lowercase, alphanumerics only) -> canonical key, per group. The
+# group context disambiguates: "attempts" is pass attempts in the
+# passing group and carries in the rushing group.
+_AF_GROUP_STATS = {
+    "passing": {
+        "yards": "yards", "yds": "yards", "passingyards": "yards",
+        "touchdowns": "touchdowns", "touchdown": "touchdowns",
+        "tds": "touchdowns", "td": "touchdowns",
+        "passingtd": "touchdowns", "passingtds": "touchdowns",
+        "completions": "completions", "completion": "completions",
+        "comps": "completions", "comp": "completions",
+        "attempts": "attempts", "att": "attempts",
+        "passingatt": "attempts", "passingattempts": "attempts",
+        "interceptions": "interceptions", "interception": "interceptions",
+        "ints": "interceptions", "int": "interceptions",
+    },
+    "rushing": {
+        "yards": "yards", "yds": "yards", "rushingyards": "yards",
+        "touchdowns": "touchdowns", "touchdown": "touchdowns",
+        "tds": "touchdowns", "td": "touchdowns",
+        "rushingtd": "touchdowns", "rushingtds": "touchdowns",
+        "attempts": "carries", "carries": "carries", "att": "carries",
+        "rushes": "carries", "rushingattempts": "carries",
+    },
+    "receiving": {
+        "yards": "yards", "yds": "yards", "receivingyards": "yards",
+        "touchdowns": "touchdowns", "touchdown": "touchdowns",
+        "tds": "touchdowns", "td": "touchdowns",
+        "receivingtd": "touchdowns", "receivingtds": "touchdowns",
+        "receptions": "receptions", "reception": "receptions",
+        "rec": "receptions", "catches": "receptions",
+        "targets": "targets", "target": "targets", "tgt": "targets",
+    },
+}
+
+
+def _norm_stat_name(name):
+    return re.sub(r"[^a-z0-9]+", "", str(name).lower())
+
+
+def af_game_player_entries(response):
+    """Normalize a /games/statistics/players response into flat
+    per-player entries — the shape af_player_statline() consumes:
+    {"player": {...}, "team": {...}, "passing": {...}, ...}.
+
+    The endpoint's real shape (CONFIRMED — see the module docstring)
+    is one entry per TEAM carrying "groups", each group holding
+    "players" whose "statistics" are {name, value} pairs with string
+    (or null) values; a player appearing in several groups (a QB who
+    also runs) is merged into one entry. Entries already in the flat
+    shape (the /players/statistics form) pass through unchanged.
+    Anything unrecognized is skipped; this never raises.
+    """
+    out = []
+    for entry in response or []:
+        if not isinstance(entry, dict):
+            continue
+        groups = entry.get("groups")
+        if not isinstance(groups, list):
+            if isinstance(entry.get("player"), dict):
+                out.append(entry)  # already flat
+            continue
+        team = entry.get("team") or {}
+        merged, order = {}, []
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            gname = str(grp.get("name") or "").strip().lower()
+            canon = _AF_GROUP_STATS.get(gname)
+            if canon is None:
+                continue  # defensive / kicking / ... — not this layer
+            for p in grp.get("players") or []:
+                if not isinstance(p, dict):
+                    continue
+                player = p.get("player") or {}
+                pid = player.get("id")
+                if pid is None or not player.get("name"):
+                    continue
+                if pid not in merged:
+                    merged[pid] = {"player": player, "team": team}
+                    order.append(pid)
+                stats = {}
+                for s in p.get("statistics") or []:
+                    if not isinstance(s, dict):
+                        continue
+                    key = canon.get(_norm_stat_name(s.get("name")))
+                    if key is None:
+                        continue
+                    v = _num(s.get("value"))
+                    if v is not None:
+                        stats[key] = v
+                if stats:
+                    merged[pid].setdefault(gname, {}).update(stats)
+        for pid in order:
+            e = merged[pid]
+            if any(k in e for k in _AF_GROUP_STATS):
+                out.append(e)
     return out
 
 
@@ -1100,4 +1249,145 @@ def bb_player_statline(entry):
         tp = _num(tp)
     if tp is not None:
         out["3PT"] = tp
+    return out
+
+
+def bb_player_minutes(entry):
+    """Minutes played from a box-score entry, as a float, or None.
+    The CONFIRMED v1 shape carries minutes as an "MM:SS" string
+    ("27:35"); a bare number (whole minutes) is also accepted."""
+    if not isinstance(entry, dict):
+        return None
+    raw = entry.get("minutes")
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw).strip()
+    if ":" in text:
+        mm, _, ss = text.partition(":")
+        try:
+            return int(mm) + int(ss) / 60.0
+        except ValueError:
+            return None
+    return _num(text)
+
+
+def bb_field_goals(entry):
+    """(made, attempts) from a box-score entry's field_goals group,
+    or (None, None) when the group is absent or malformed."""
+    if not isinstance(entry, dict):
+        return None, None
+    fg = entry.get("field_goals")
+    if not isinstance(fg, dict):
+        return None, None
+    return _num(fg.get("total")), _num(fg.get("attempts"))
+
+
+def _bb_flat_from_pairs(pairs):
+    """Build the flat stat fields bb_player_statline() consumes from
+    a grouped entry's {normalized-name: value} pairs, or None when
+    none of the counting stats is present. Names are matched by
+    synonym; values may be numbers or (for minutes) an "MM:SS"
+    string."""
+    def first(*names):
+        for n in names:
+            if n in pairs:
+                return pairs[n]
+        return None
+
+    out = {}
+    pts = first("points", "pts")
+    if pts is not None:
+        out["points"] = pts
+    ast = first("assists", "ast")
+    if ast is not None:
+        out["assists"] = ast
+    reb = first("totalrebounds", "rebounds", "reboundstotal", "reb")
+    if reb is not None:
+        out["rebounds"] = {"total": reb}
+    minutes = first("minutes", "min", "minutesplayed")
+    if minutes is not None:
+        out["minutes"] = minutes
+    fgm = first("fieldgoalsmade", "fieldgoalstotal", "fgm")
+    fga = first("fieldgoalsattempted", "fieldgoalsattempts", "fga")
+    if fgm is not None or fga is not None:
+        out["field_goals"] = {"total": fgm, "attempts": fga}
+    tpm = first("threepointersmade", "threepointgoalstotal",
+                "threepointsmade", "3pt")
+    tpa = first("threepointersattempted", "threepointgoalsattempts",
+                "threepointsattempted")
+    if tpm is not None or tpa is not None:
+        out["threepoint_goals"] = {"total": tpm, "attempts": tpa}
+    ftm = first("freethrowsmade", "freethrowsgoalstotal", "ftm")
+    fta = first("freethrowsattempted", "freethrowsgoalsattempts", "fta")
+    if ftm is not None or fta is not None:
+        out["freethrows_goals"] = {"total": ftm, "attempts": fta}
+    return out or None
+
+
+def bb_game_player_entries(response):
+    """Normalize a /games/statistics/players response into flat
+    per-player entries — the shape bb_player_statline() consumes.
+
+    The documented v1 shape is already flat (one entry per player:
+    {game, team, player, type, minutes, field_goals{...}, ...}) and
+    passes through unchanged. The per-team GROUPED shape the
+    American-Football endpoint turned out to have in production —
+    one entry per team carrying "groups", each group holding
+    "players" whose "statistics" are {name, value} pairs — is
+    flattened defensively, merging a player's groups into one
+    entry, so a shape surprise on this host can never blank the
+    section the way it did for football. Anything unrecognized is
+    skipped; this never raises.
+    """
+    out = []
+    for entry in response or []:
+        if not isinstance(entry, dict):
+            continue
+        groups = entry.get("groups")
+        if not isinstance(groups, list):
+            if isinstance(entry.get("player"), dict):
+                out.append(entry)  # already flat (documented shape)
+            continue
+        team = entry.get("team") or {}
+        game = entry.get("game") or {}
+        merged, order = {}, []
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            for p in grp.get("players") or []:
+                if not isinstance(p, dict):
+                    continue
+                player = p.get("player") or {}
+                pid = player.get("id")
+                if pid is None or not player.get("name"):
+                    continue
+                slot = merged.get(pid)
+                if slot is None:
+                    slot = merged[pid] = {"player": player, "pairs": {}}
+                    order.append(pid)
+                if p.get("type") and "type" not in slot:
+                    slot["type"] = p["type"]
+                for s in p.get("statistics") or []:
+                    if not isinstance(s, dict):
+                        continue
+                    key = _norm_stat_name(s.get("name"))
+                    v = _num(s.get("value"))
+                    if v is not None:
+                        slot["pairs"][key] = v
+                    elif key in ("minutes", "min", "minutesplayed") \
+                            and isinstance(s.get("value"), str) \
+                            and ":" in s["value"]:
+                        slot["pairs"][key] = s["value"]
+        for pid in order:
+            slot = merged[pid]
+            flat = _bb_flat_from_pairs(slot["pairs"])
+            if flat is None:
+                continue
+            flat.update({"game": game, "team": team,
+                         "player": slot["player"]})
+            if slot.get("type"):
+                flat["type"] = slot["type"]
+            out.append(flat)
     return out
