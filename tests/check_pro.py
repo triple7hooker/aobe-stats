@@ -39,12 +39,16 @@ client = appmod.app.test_client()
 DUMMY_M = "https://buy.stripe.com/TEST_founding_monthly"
 DUMMY_Y = "https://buy.stripe.com/TEST_founding_yearly"
 
-# --- constants ship empty (section gated on real links) --------------
-check("founding constants default to empty",
-      appmod.STRIPE_FOUNDING_MONTHLY == ""
-      and appmod.STRIPE_FOUNDING_YEARLY == "")
+# --- constants ship with the real founding links (launched Dec 11) --
+check("founding constants default to the real links",
+      appmod.STRIPE_FOUNDING_MONTHLY
+      == "https://buy.stripe.com/00weVdeaq1903Wy5d40gw09"
+      and appmod.STRIPE_FOUNDING_YEARLY
+      == "https://buy.stripe.com/9B66oH0jA41c2Su8pg0gw0a")
 
 # --- mode A: no founding links -> no founding section ----------------
+appmod.STRIPE_FOUNDING_MONTHLY = ""
+appmod.STRIPE_FOUNDING_YEARLY = ""
 r = client.get("/pro")
 body = r.get_data(as_text=True)
 check("pro page 200 without founding links", r.status_code == 200)

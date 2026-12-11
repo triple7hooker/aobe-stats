@@ -28,6 +28,8 @@ Run:  venv/bin/python tests/check_bb_players.py
 import json
 import os
 import sys
+
+os.environ["AOBE_ALLOW_MOCK"] = "1"  # fixture mode: tests only, never prod
 import time
 
 os.environ.pop("API_SPORTS_KEY", None)  # mock-mode checks must not see a key

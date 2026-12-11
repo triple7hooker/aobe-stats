@@ -290,12 +290,27 @@ with tempfile.TemporaryDirectory() as tmp:
         apisports.SNAPSHOT_PATH = orig_path
 
 # ---------------------------------------------------------------------------
-# 8. Mock fallback is untouched when no key is set
+# 8. No key and no fixture flag: the launch leagues serve NOTHING —
+# never the mock slate (Dec 11, 2026 honesty fix). With the fixture
+# flag on (local tests only), the mock slate is served as before.
 # ---------------------------------------------------------------------------
+os.environ.pop("AOBE_ALLOW_MOCK", None)
 p = provider.get_provider()
 games = p.todays_games()
-check("mock slate still served without a key", len(games) == 12)
+LAUNCH = ("NFL", "NCAAF", "NBA", "NCAAB", "WNBA")
+check("no mock games served without a key",
+      not any(g["league"] in LAUNCH for g in games))
+check("no mock player resolves without a key",
+      p.player("josh-allen") is None)
+check("no mock featured props without a key",
+      len(p.featured_props()) == 0)
+
+os.environ["AOBE_ALLOW_MOCK"] = "1"
+p = provider.get_provider()
+games = p.todays_games()
+check("mock slate still served in fixture mode", len(games) == 12)
 check("mock player still resolves", p.player("josh-allen")["name"] == "Josh Allen")
 check("mock featured props still served", len(p.featured_props()) == 6)
+os.environ.pop("AOBE_ALLOW_MOCK", None)
 
 print(f"\nAll {len(CHECKS)} checks passed.")
