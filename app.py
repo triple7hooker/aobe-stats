@@ -62,6 +62,13 @@ STRIPE_PRO_MONTHLY = os.environ.get(
     "AOBE_STRIPE_MONTHLY", "https://buy.stripe.com/8x228rgiy19064G4900gw07")
 STRIPE_PRO_YEARLY = os.environ.get(
     "AOBE_STRIPE_YEARLY", "https://buy.stripe.com/bJeeVdfeu9FwfFgaxo0gw08")
+# Founding Member offer (first 10 paid Pro signups, locked rate).
+# Empty until the real founding payment links exist: the /pro page
+# renders the founding section ONLY when both links are non-empty.
+STRIPE_FOUNDING_MONTHLY = os.environ.get(
+    "AOBE_STRIPE_FOUNDING_MONTHLY", "https://buy.stripe.com/00weVdeaq1903Wy5d40gw09")
+STRIPE_FOUNDING_YEARLY = os.environ.get(
+    "AOBE_STRIPE_FOUNDING_YEARLY", "https://buy.stripe.com/9B66oH0jA41c2Su8pg0gw0a")
 SUPPORT_EMAIL = "thestandardgloryshop@gmail.com"
 
 
@@ -140,7 +147,11 @@ def current_user():
 def inject_user():
     return {"user": current_user(),
             "stripe_monthly": STRIPE_PRO_MONTHLY,
-            "stripe_yearly": STRIPE_PRO_YEARLY}
+            "stripe_yearly": STRIPE_PRO_YEARLY,
+            "stripe_founding_monthly": STRIPE_FOUNDING_MONTHLY,
+            "stripe_founding_yearly": STRIPE_FOUNDING_YEARLY,
+            "founding_open": bool(STRIPE_FOUNDING_MONTHLY
+                                  and STRIPE_FOUNDING_YEARLY)}
 
 
 def _start_session(resp, user_id):
@@ -1091,6 +1102,15 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
 .vscard li::before { content: "✓"; position: absolute; left: 2px;
   color:#0a7cff; font-weight: 900; }
 .vscard li.no::before { content: "—"; color:#b9ac7f; }
+.founding { background: linear-gradient(180deg,#fff6d8 0%,#ffffff 70%);
+  border: 4px solid #ffc933; border-radius:16px;
+  padding: 20px 18px; margin-bottom: 16px; text-align:center;
+  box-shadow: 0 4px 18px rgba(245,163,0,.40); }
+.founding h3 { font-size: 23px; font-weight: 900; letter-spacing:.02em;
+  color:#16283f; margin-bottom: 8px; }
+.founding p { font-size: 17px; color:#16283f; line-height: 1.5; }
+.founding .spots { font-size: 14px; color:#44586e; font-weight: 700;
+  margin-top: 12px; }
 .steps { background:#ffffff; border:1px solid #e3dcc8; border-radius:16px;
   padding: 16px 18px; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
 .steps ol { margin-left: 20px; }
@@ -1590,6 +1610,19 @@ PRO = """<!doctype html>
 """ + HEADER + """
 <div class="wrap">
 <h3 class="block">AOBE Stats Pro</h3>
+{% if founding_open %}
+<div class="founding">
+  <h3>⭐ FOUNDING MEMBERS — FIRST 10 ONLY</h3>
+  <p>This site is brand new, and it's getting better every single day.
+  The first 10 Pro members lock in <b>$4.99/month or $49/year</b> — and
+  that rate never goes up for as long as you stay a member. When the 10
+  spots are gone, Pro is $9.99/month or $79/year for everyone.</p>
+  <a class="probtn big" href="{{ stripe_founding_monthly }}">GO PRO — FOUNDING $4.99/mo</a>
+  <a class="probtn big" href="{{ stripe_founding_yearly }}">GO PRO — FOUNDING $49/yr</a>
+  <p class="spots">Founding spots are counted from paid signups, in
+  order. When all 10 are taken, these buttons come down.</p>
+</div>
+{% endif %}
 {% if request.args.get('slip') %}
 <div class="locked" style="margin-bottom:14px">
   <div class="big">🔒 My Ticket is a Pro feature</div>
@@ -1639,7 +1672,7 @@ PRO = """<!doctype html>
 <h3 class="block">What happens after you pay</h3>
 <div class="steps">
   <ol>
-    <li>Pick monthly or yearly below — you go to Stripe's secure checkout.</li>
+    <li>Pick a plan — monthly or yearly — and you go to Stripe's secure checkout.</li>
     <li>Pay — Stripe emails your receipt.</li>
     <li>Create a free account here with the <b>same email</b> you paid with.</li>
     <li>We match your payment to your account and switch Pro on — usually
