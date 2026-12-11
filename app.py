@@ -150,7 +150,7 @@ def _start_session(resp, user_id):
                  "VALUES (?, ?, ?)", (token, user_id, _now_iso()))
     conn.commit()
     conn.close()
-    resp.set_cookie(SESSION_COOKIE, token, max_age=90 * 24 * 3600,
+    resp.set_cookie(SESSION_COOKIE, token, max_age=400 * 24 * 3600,
                     httponly=True, samesite="Lax")
     return resp
 
@@ -497,7 +497,7 @@ def _prop_snap_path():
     return os.path.join(DATA_DIR, "prop_lines.json")
 
 
-def _prop_first_seen():
+def _prop_store():
     try:
         with open(_prop_snap_path()) as fh:
             data = json.load(fh)
@@ -506,10 +506,40 @@ def _prop_first_seen():
         return {}
 
 
+def _prop_points_of(entry):
+    """A store entry -> its series of sighted lines, oldest first.
+    Entries written before the series existed are a bare float (the
+    first-seen line) and read as a one-point series."""
+    if isinstance(entry, dict):
+        entry = entry.get("points")
+    if isinstance(entry, (int, float)):
+        return [float(entry)]
+    points = []
+    for v in entry or []:
+        try:
+            points.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    return points
+
+
+def _prop_save(snaps):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = _prop_snap_path() + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(snaps, fh)
+        os.replace(tmp, _prop_snap_path())
+    except Exception:
+        pass
+
+
 def _prop_move_text(game_id, player_key, stat_key, current_line):
     """'was 271.5 ▼' when the freshest line differs from the first
     line seen for this prop; records the first-seen line on first
-    sight. '' when the line is unchanged or unusable."""
+    sight, and appends a point to the prop's series whenever the
+    line actually changes (the series feeds the movement chart).
+    '' when the line is unchanged or unusable."""
     if game_id is None or current_line is None:
         return ""
     try:
@@ -518,31 +548,36 @@ def _prop_move_text(game_id, player_key, stat_key, current_line):
         return ""
     key = f"{game_id}|{player_key}|{stat_key}"
     with _PROP_SNAP_LOCK:
-        snaps = _prop_first_seen()
-        first = snaps.get(key)
-        if first is None:
-            snaps[key] = current
-            try:
-                os.makedirs(DATA_DIR, exist_ok=True)
-                tmp = _prop_snap_path() + ".tmp"
-                with open(tmp, "w") as fh:
-                    json.dump(snaps, fh)
-                os.replace(tmp, _prop_snap_path())
-            except Exception:
-                pass
+        snaps = _prop_store()
+        points = _prop_points_of(snaps.get(key))
+        if not points:
+            snaps[key] = [current]
+            _prop_save(snaps)
             return ""
-    try:
-        first = float(first)
-    except (TypeError, ValueError):
-        return ""
+        if points[-1] != current:
+            points.append(current)
+            snaps[key] = points[-200:]
+            _prop_save(snaps)
+    first = points[0]
     if first == current:
         return ""
     arrow = "▲" if current > first else "▼"
     return f"was {_fmt_line(first)} {arrow}"
 
 
+def _prop_history(game_id, player_key, stat_key):
+    """The recorded series of lines for one prop, oldest first —
+    read-only; [] when nothing has been sighted."""
+    if game_id is None:
+        return []
+    key = f"{game_id}|{player_key}|{stat_key}"
+    with _PROP_SNAP_LOCK:
+        return _prop_points_of(_prop_store().get(key))
+
+
 def _annotate_prop_moves(players, game_id):
-    """Stamp each prop dict with its movement text for the templates.
+    """Stamp each prop dict with its movement text for the templates,
+    plus its movement chart when the recorded series has 2+ points.
     The line itself always comes fresh from the provider on this
     render (the pages auto-refresh); only the 'was' is remembered."""
     for p in players:
@@ -550,6 +585,75 @@ def _annotate_prop_moves(players, game_id):
             prop["move_text"] = _prop_move_text(
                 game_id, p.get("slug") or "", prop.get("stat") or "",
                 prop.get("line"))
+            prop["chart"] = _svg_line_chart(
+                _prop_history(game_id, p.get("slug") or "",
+                              prop.get("stat") or ""),
+                _fmt_line)
+
+
+def _esc(text):
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+def _svg_line_chart(values, fmt):
+    """Inline SVG sparkline of a line's recorded history — the
+    Kalshi signature: a gold line on the white card, the opening
+    point in blue and the current point in gold, each labeled with
+    its value. Hand-rolled SVG, no JS libraries. '' unless there
+    are 2+ usable points: a chart is drawn only from real recorded
+    snapshots, never interpolated or projected."""
+    pts = []
+    for v in values or []:
+        try:
+            pts.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    if len(pts) < 2:
+        return ""
+    w, h = 300, 92
+    pad_x, top, bottom = 12, 20, 16
+    lo, hi = min(pts), max(pts)
+    if hi == lo:
+        hi = lo + 1.0
+    n = len(pts)
+    xs = [pad_x + i * (w - 2 * pad_x) / (n - 1) for i in range(n)]
+    ys = [top + (hi - v) / (hi - lo) * (h - top - bottom) for v in pts]
+    coords = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys))
+    return (
+        f'<svg viewBox="0 0 {w} {h}" role="img" '
+        f'aria-label="Line movement chart" '
+        f'style="width:100%;height:auto;display:block">'
+        f'<polyline points="{coords}" fill="none" stroke="#e6a817" '
+        f'stroke-width="2.5" stroke-linejoin="round" '
+        f'stroke-linecap="round"/>'
+        f'<circle cx="{xs[0]:.1f}" cy="{ys[0]:.1f}" r="4.5" '
+        f'fill="#0a7cff" stroke="#ffffff" stroke-width="1.5"/>'
+        f'<circle cx="{xs[-1]:.1f}" cy="{ys[-1]:.1f}" r="5" '
+        f'fill="#ffc933" stroke="#b97e00" stroke-width="1.5"/>'
+        f'<text x="{xs[0]:.1f}" y="12" font-size="11" font-weight="700" '
+        f'fill="#44586e">Opened {_esc(fmt(pts[0]))}</text>'
+        f'<text x="{xs[-1]:.1f}" y="12" font-size="11" font-weight="700" '
+        f'fill="#44586e" text-anchor="end">Now {_esc(fmt(pts[-1]))}</text>'
+        f'</svg>')
+
+
+def line_charts(g):
+    """Movement charts for the game page, drawn from the game's own
+    snapshot history (g['line_history']). Each series charts only
+    with 2+ recorded snapshots; with less, the page keeps the
+    Opened/Now meter and the 'was' text, and no chart is drawn."""
+    hist = g.get("line_history") or []
+    if len(hist) < 2:
+        return {"spread": "", "total": ""}
+    return {
+        "spread": _svg_line_chart(
+            [s.get("spread") for s in hist],
+            lambda v: fmt_spread(g, v)),
+        "total": _svg_line_chart(
+            [s.get("total") for s in hist],
+            lambda v: f"O/U {v:g}"),
+    }
 
 
 def _leg_current_line(game_id, leg, players_cache):
@@ -582,8 +686,11 @@ def _leg_current_line(game_id, leg, players_cache):
 # Sport / league taxonomy for the two-level switcher.
 # Level 1: sports. Level 2: leagues inside the selected sport.
 # A league is in DATA_LEAGUES only when it runs on real data today
-# (NFL/NCAAF + NBA/NCAAB via API-Sports). Sports and leagues not in it
-# open a coming-soon page instead — no mock slate is ever shown as real.
+# (NFL/NCAAF + NBA/NCAAB via API-Sports). WNBA is wired the same way
+# (Dec 10, 2026) ahead of its May season: the provider fetches it on
+# the same plan, and its slate simply stays empty until games exist.
+# Sports and leagues not in it open a coming-soon page instead — no
+# mock slate is ever shown as real.
 # ---------------------------------------------------------------------------
 
 SPORT_ORDER = ["football", "basketball", "baseball", "hockey", "soccer",
@@ -613,9 +720,9 @@ SPORT_LEAGUES = {
     "more": [],
 }
 LEAGUE_SPORT = {lg: sport for sport, lgs in SPORT_LEAGUES.items() for lg in lgs}
-DATA_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB"]
+DATA_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA"]
 
-LEAGUE_ORDER = ["NFL", "NCAAF", "NBA", "NCAAB", "NHL", "EPL", "MLS", "MLB"]
+LEAGUE_ORDER = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA", "NHL", "EPL", "MLS", "MLB"]
 LEAGUE_NAMES = {
     "NFL": "NFL",
     "NCAAF": "College Football",
@@ -685,6 +792,7 @@ def movement(game):
             "open_pct": pct(s_open, -12, 12),
             "now_pct": pct(s_now, -12, 12),
             "text": s_text,
+            "arrow": "▲" if s_now > s_open else "▼" if s_now < s_open else "",
         },
         "total": {
             "open_label": f"O/U {t_open:g}",
@@ -692,6 +800,7 @@ def movement(game):
             "open_pct": pct(t_open, t_open - 10, t_open + 10),
             "now_pct": pct(t_now, t_open - 10, t_open + 10),
             "text": t_text,
+            "arrow": "▲" if t_now > t_open else "▼" if t_now < t_open else "",
         },
     }
 
@@ -822,6 +931,22 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
   margin-right:6px; vertical-align: 0; }
 .dot.b { background:#0a7cff; } .dot.g { background:#ffc933; }
 .move .note { color:#a86e00; font-size: 16px; font-weight: 800; margin-top: 10px; }
+
+/* Line-movement chart (Kalshi-style sparkline) inside a .move card,
+   and the big-number line strip under the game hero: the live number
+   leads, its movement since open rides beside it. */
+.chartbox { margin-top: 12px; border-top: 1px solid #eee7d3; padding-top: 10px; }
+.propchart { margin-top: 10px; border-top: 1px solid #eee7d3; padding-top: 8px; }
+.linestrip { display:flex; gap:12px; margin-bottom: 14px; }
+.linecell { flex:1; background:#ffffff; border:1px solid #e3dcc8;
+  border-top: 4px solid #ffc933; border-radius: 16px; padding: 12px 10px 10px;
+  text-align:center; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
+.linecell-lab { font-size: 13px; font-weight: 900; letter-spacing:.12em;
+  color:#0a7cff; text-transform: uppercase; }
+.linecell-num { font-size: 32px; font-weight: 900; color:#16283f;
+  line-height: 1.15; margin-top: 2px; }
+.linecell-sub { font-size: 14px; font-weight: 700; color:#44586e; margin-top: 2px; }
+.mvdir { color:#b97e00; font-weight: 900; }
 
 .inj { background:#ffffff; border:1px solid #e3dcc8; border-radius: 16px;
   padding: 8px 18px; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
@@ -1044,6 +1169,7 @@ HEADER = """
     <a href="{{ url_for('logout') }}">Sign out</a>
   {% else %}
     <a href="{{ url_for('login') }}">Sign in</a>
+    <a href="{{ url_for('pro_page') }}">My Ticket 🔒</a>
     <a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>
     <a href="{{ url_for('signup') }}">Create free account</a>
   {% endif %}
@@ -1181,6 +1307,21 @@ GAME = """<!doctype html>
   </div>
 </div>
 
+{% if g.total_now %}
+<div class="linestrip">
+  <div class="linecell">
+    <div class="linecell-lab">Spread · now</div>
+    <div class="linecell-num">{{ mv.spread.now_label }}</div>
+    <div class="linecell-sub">Opened {{ mv.spread.open_label }}{% if mv.spread.arrow %} <span class="mvdir">{{ mv.spread.arrow }}</span>{% endif %}</div>
+  </div>
+  <div class="linecell">
+    <div class="linecell-lab">Total · now</div>
+    <div class="linecell-num">{{ mv.total.now_label }}</div>
+    <div class="linecell-sub">Opened {{ mv.total.open_label }}{% if mv.total.arrow %} <span class="mvdir">{{ mv.total.arrow }}</span>{% endif %}</div>
+  </div>
+</div>
+{% endif %}
+
 {% if g.pitchers %}
 <h3 class="block">Probable pitchers</h3>
 <div class="move">
@@ -1298,6 +1439,7 @@ GAME = """<!doctype html>
   <div class="legend"><span><span class="dot b"></span>Opening</span>
     <span><span class="dot g"></span>Current</span></div>
   <div class="note">{{ mv.spread.text }}</div>
+  {% if charts and charts.spread %}<div class="chartbox">{{ charts.spread|safe }}</div>{% endif %}
 </div>
 <div class="move">
   <div class="ttl">Total (Over/Under)</div>
@@ -1310,6 +1452,7 @@ GAME = """<!doctype html>
   <div class="legend"><span><span class="dot b"></span>Opening</span>
     <span><span class="dot g"></span>Current</span></div>
   <div class="note">{{ mv.total.text }}</div>
+  {% if charts and charts.total %}<div class="chartbox">{{ charts.total|safe }}</div>{% endif %}
 </div>
 
 <h3 class="block">Line movement history<span class="protag">PRO</span></h3>
@@ -1418,6 +1561,7 @@ PLAYER = """<!doctype html>
       <button class="betbtn under" type="submit">UNDER {{ prop.line }}</button>
     </form>
   </div>
+  {% if prop.chart %}<div class="propchart">{{ prop.chart|safe }}</div>{% endif %}
 </div>
 {% endfor %}
 <p class="factnote">Hit rates are past results — facts from the last 10 games,
@@ -1841,6 +1985,7 @@ def game_page(game_id):
         GAME, g=g, mv=movement(g), stat_labels=labels,
         league_name=LEAGUE_NAMES.get(g["league"], g["league"]),
         prop_groups=prop_groups, hist=history_rows(g),
+        charts=line_charts(g),
     )
 
 

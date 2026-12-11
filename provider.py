@@ -1262,8 +1262,10 @@ class FootballProvider(RealProviderMixin, SportProvider):
 
 class BasketballProvider(RealProviderMixin, SportProvider):
     sport = "basketball"
-    # API-Basketball v1 carries BOTH basketball leagues on the one Pro
-    # plan the site already pays for: NBA = league 12, NCAA = 116.
+    # API-Basketball v1 carries ALL the site's basketball leagues on
+    # the one Pro plan the site already pays for: NBA = league 12,
+    # NCAA = 116, WNBA = league 13 (wired Dec 10, 2026 ahead of its
+    # May season; see BB_WNBA_LEAGUE_ID for the confirmation note).
     # The standalone API-NBA v2 product (v2.nba.api-sports.io) is
     # deliberately NOT used — it sits on a free plan that refuses the
     # current season and served frozen scores (rewired Dec 10, 2026).
@@ -1271,12 +1273,38 @@ class BasketballProvider(RealProviderMixin, SportProvider):
 
     BB_NBA_LEAGUE_ID = 12    # confirmed — see apisports.py docstring
     BB_NCAA_LEAGUE_ID = 116  # confirmed live Dec 10, 2026
+    # WNBA on API-Basketball v1. The id follows the vendor's league
+    # numbering (12 NBA, 13 WNBA) but could NOT be confirmed from
+    # this build environment — the API key lives only in the Render
+    # env, and the WNBA is dark until its May 2027 season anyway.
+    # The wiring is safe if the id is wrong: _fetch_slate treats a
+    # failed or empty fetch for one league as that league's failure
+    # only, and there are deliberately NO mock WNBA games, so a
+    # wrong id degrades to an empty WNBA slate — never an error,
+    # never fake games.
+    BB_WNBA_LEAGUE_ID = 13   # UNCONFIRMED — verify at May tip-off
 
     # (league name, API-Basketball league id, abbreviation table).
     # The NBA table covers v1 team objects that omit a "code"; the
-    # NCAA passes None and maps exactly as it always has.
+    # NCAA passes None and maps exactly as it always has. The WNBA
+    # passes None the same way (its payloads carry team codes).
     BB_LEAGUES = (("NBA", BB_NBA_LEAGUE_ID, apisports.NBA_CODES),
-                  ("NCAAB", BB_NCAA_LEAGUE_ID, None))
+                  ("NCAAB", BB_NCAA_LEAGUE_ID, None),
+                  ("WNBA", BB_WNBA_LEAGUE_ID, None))
+
+    @staticmethod
+    def _bb_seasons(league_name):
+        """Season strings to try for one league, best guess first.
+        The fall leagues key by span ("2025-2026"); the WNBA is a
+        summer league and the vendor keys it by calendar year, so
+        its candidates are built from the calendar year instead."""
+        if league_name == "WNBA":
+            year = apisports.denver_today().year
+            return (str(year), apisports.bb_season_span(year - 1),
+                    str(year - 1))
+        return (apisports.bb_season_span(),
+                apisports.bb_season_span(
+                    apisports.current_season_year() - 1))
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1296,9 +1324,7 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         today = apisports.denver_today().isoformat()
         for league_name, league_id, code_table in self.BB_LEAGUES:
             raw = None
-            for season in (apisports.bb_season_span(),
-                           apisports.bb_season_span(
-                               apisports.current_season_year() - 1)):
+            for season in self._bb_seasons(league_name):
                 raw = self._bb().get("/games", {
                     "league": league_id, "season": season,
                     "date": today, "timezone": "America/Denver",
@@ -1599,7 +1625,13 @@ def _bb_live_row(entry, line):
     if minutes:
         bits.append(f"{minutes:.0f} min")
     fgm, fga = apisports.bb_field_goals(entry)
-    if fgm is not None and fga is not None:
+    # The FG bit prints only on a real shooting line (attempts > 0).
+    # Production served a box-score shape the parse did not match and
+    # every row showed a bogus "FG 0/0" under players who had plainly
+    # scored; a 0/0 pair is either that same unmatched shape or a
+    # player who has not shot yet, and in both cases printing nothing
+    # is the honest render — a missing stat beats a wrong one.
+    if fgm is not None and fga is not None and fga > 0:
         bits.append(f"FG {_fmt_count(fgm)}/{_fmt_count(fga)}")
     if line.get("3PT"):
         bits.append(f"3PT {_fmt_count(line['3PT'])}")

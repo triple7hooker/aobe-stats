@@ -1275,13 +1275,29 @@ def bb_player_minutes(entry):
 
 def bb_field_goals(entry):
     """(made, attempts) from a box-score entry's field_goals group,
-    or (None, None) when the group is absent or malformed."""
+    or (None, None) when the group is absent or malformed.
+
+    Defensive about the group's inner shape: the documented keys are
+    total/attempts, but "made" is accepted for the makes, and a
+    combined "11/19" string in any of the make slots is split into
+    the pair. (Production served a shape this parse did not match
+    and every live row rendered a bogus "FG 0/0" — the caller now
+    also refuses to print a 0/0 pair at all; see provider.py.)"""
     if not isinstance(entry, dict):
         return None, None
     fg = entry.get("field_goals")
     if not isinstance(fg, dict):
         return None, None
-    return _num(fg.get("total")), _num(fg.get("attempts"))
+    made = fg.get("total")
+    if made is None:
+        made = fg.get("made")
+    attempts = fg.get("attempts")
+    if attempts is None:
+        attempts = fg.get("attempted")
+    if isinstance(made, str) and "/" in made:
+        left, _, right = made.partition("/")
+        return _num(left), _num(attempts if attempts is not None else right)
+    return _num(made), _num(attempts)
 
 
 def _bb_flat_from_pairs(pairs):
@@ -1311,6 +1327,11 @@ def _bb_flat_from_pairs(pairs):
         out["minutes"] = minutes
     fgm = first("fieldgoalsmade", "fieldgoalstotal", "fgm")
     fga = first("fieldgoalsattempted", "fieldgoalsattempts", "fga")
+    if fgm is None and fga is None:
+        combined = first("fieldgoals", "fg")
+        if isinstance(combined, str) and "/" in combined:
+            left, _, right = combined.partition("/")
+            fgm, fga = _num(left), _num(right)
     if fgm is not None or fga is not None:
         out["field_goals"] = {"total": fgm, "attempts": fga}
     tpm = first("threepointersmade", "threepointgoalstotal",
@@ -1379,6 +1400,12 @@ def bb_game_player_entries(response):
                     elif key in ("minutes", "min", "minutesplayed") \
                             and isinstance(s.get("value"), str) \
                             and ":" in s["value"]:
+                        slot["pairs"][key] = s["value"]
+                    elif key in ("fieldgoals", "fg") \
+                            and isinstance(s.get("value"), str) \
+                            and "/" in s["value"]:
+                        # A combined "11/19" shooting string: kept
+                        # raw for _bb_flat_from_pairs to split.
                         slot["pairs"][key] = s["value"]
         for pid in order:
             slot = merged[pid]
