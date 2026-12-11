@@ -646,6 +646,16 @@ MOCK_BASKETBALL = [g for g in MOCK_GAMES if g["sport"] == "basketball"]
 # can light up independently as plans are added (see README).
 # ---------------------------------------------------------------------------
 
+def _allow_mock():
+    """Fixture mode for the local test suites ONLY: AOBE_ALLOW_MOCK=1
+    re-enables serving the sample slate when there is no API key or a
+    fetch fails. Production never sets it — without it, a failed feed
+    means an empty slate, never fake games (Randy's rule, Dec 11,
+    2026). Read lazily so tests can set it before creating providers.
+    """
+    return os.environ.get("AOBE_ALLOW_MOCK") == "1"
+
+
 class SportProvider:
     """Base class for one sport family's provider: the mock slate.
 
@@ -874,7 +884,15 @@ class RealProviderMixin:
                   flush=True)
             built = None
         if built is None:
-            self._slate, self._meta = list(self._mock_games), {}
+            # Total fetch failure: serve an EMPTY slate, never the
+            # mock games. Fake games on a stats-for-bettors site are
+            # worse than no games (Randy's rule, Dec 11, 2026 — a
+            # mock Phoenix @ Denver game sat "LIVE" for a day).
+            # AOBE_ALLOW_MOCK=1 (local tests only) restores fixtures.
+            if _allow_mock():
+                self._slate, self._meta = list(self._mock_games), {}
+            else:
+                self._slate, self._meta = [], {}
         else:
             self._slate, self._meta = built
             for g in self._slate:
@@ -889,14 +907,16 @@ class RealProviderMixin:
 
     def todays_games(self):
         if not self.api_key:
-            return super().todays_games()
+            # No key, no games — never mock (Dec 11, 2026;
+            # AOBE_ALLOW_MOCK=1 restores fixtures for local tests).
+            return super().todays_games() if _allow_mock() else []
         self._ensure_slate()
         return list(self._slate)
 
     # -- game page -----------------------------------------------------
     def game(self, game_id):
         if not self.api_key:
-            return super().game(game_id)
+            return super().game(game_id) if _allow_mock() else None
         self._ensure_slate()
         g = next((x for x in self._slate if x["id"] == game_id), None)
         if g is None:
@@ -956,11 +976,14 @@ class RealProviderMixin:
     # -- players -------------------------------------------------------
     def players_for_game(self, game_id):
         if not self.api_key:
-            return super().players_for_game(game_id)
+            # No key, no players — never mock (Dec 11, 2026).
+            return super().players_for_game(game_id) \
+                if _allow_mock() else []
         self._ensure_slate()
         meta = self._meta.get(game_id)
         if meta is None:
-            return super().players_for_game(game_id)
+            return super().players_for_game(game_id) \
+                if _allow_mock() else []
         now = time.time()
         cached = self._player_cache.get(game_id)
         if cached and now - cached[0] < TTL_PLAYERS:
@@ -981,11 +1004,12 @@ class RealProviderMixin:
     def player(self, slug):
         if self.api_key and slug in self._player_registry:
             return self._player_registry[slug]
-        return super().player(slug)
+        # Never a mock player in production (Dec 11, 2026).
+        return super().player(slug) if _allow_mock() else None
 
     def featured_props(self):
         if not self.api_key:
-            return super().featured_props()
+            return super().featured_props() if _allow_mock() else []
         # Real mode: feature only players already built for a game page
         # (building them here would burn the request budget on spec).
         out = []
@@ -1030,18 +1054,23 @@ class FootballProvider(RealProviderMixin, SportProvider):
                 if raw:
                     break
             if raw is None:
-                games.extend(g for g in self._mock_games
-                             if g["league"] == league_name)
+                # League fetch failed: no games for this league,
+                # never mock games (Dec 11, 2026 honesty fix;
+                # AOBE_ALLOW_MOCK=1 restores fixtures for tests).
+                if _allow_mock():
+                    games.extend(g for g in self._mock_games
+                                 if g["league"] == league_name)
                 continue
             any_success = True
             pairs = [p for p in (apisports.map_af_game(r, league_name)
                                  for r in raw) if p]
             if not pairs and league_name == "NCAAF":
                 # An empty success for college is likelier a wrong
-                # league id than a gameless day in season; fall back
-                # for this league only.
-                games.extend(g for g in self._mock_games
-                             if g["league"] == "NCAAF")
+                # league id than a gameless day in season; either way
+                # the honest slate is empty — never mock games.
+                if _allow_mock():
+                    games.extend(g for g in self._mock_games
+                                 if g["league"] == "NCAAF")
                 continue
             for g, m in pairs:
                 games.append(g)
@@ -1332,17 +1361,25 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                 if raw:
                     break
             if raw is None:
-                games.extend(g for g in self._mock_games
-                             if g["league"] == league_name)
+                # League fetch failed: no games for this league,
+                # never mock games (Dec 11, 2026 honesty fix — the
+                # mock slate's frozen Phoenix @ Denver game sat
+                # "LIVE · Q4 · 3:41" on the NBA board for a day;
+                # AOBE_ALLOW_MOCK=1 restores fixtures for tests).
+                if _allow_mock():
+                    games.extend(g for g in self._mock_games
+                                 if g["league"] == league_name)
                 continue
             any_success = True
             pairs = [p for p in (apisports.map_bb_game(
                         r, league_name, code_table) for r in raw) if p]
             if not pairs:
                 # An empty success is likelier a wrong league id than
-                # a gameless day in season; fall back for this league.
-                games.extend(g for g in self._mock_games
-                             if g["league"] == league_name)
+                # a gameless day in season; either way the honest
+                # slate for this league is empty — never mock games.
+                if _allow_mock():
+                    games.extend(g for g in self._mock_games
+                                 if g["league"] == league_name)
                 continue
             for g, m in pairs:
                 games.append(g)
