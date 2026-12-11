@@ -12,14 +12,176 @@ Then open http://127.0.0.1:5057
 Data comes from provider.py — mock games until API_SPORTS_KEY is set.
 """
 
+import hashlib
+import json
 import os
+import secrets
+import sqlite3
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
-from flask import Flask, abort, render_template_string, request, url_for
+from flask import (Flask, abort, jsonify, make_response, redirect,
+                   render_template_string, request, url_for)
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from provider import get_provider
 
 app = Flask(__name__)
 provider = get_provider()
+
+# ---------------------------------------------------------------------------
+# Accounts + Pro membership.
+#
+# Free is free forever: live scores, glance stat cards, and the current
+# line on every game. Pro ($9.99/mo or $79/yr through Stripe payment
+# links) unlocks the line-movement history on every game page, with the
+# deep stat sheet, trends, and injury alerts rolling out to Pro members
+# at the same price. Activation v1 is by hand: the member pays on Stripe,
+# creates an account here with the same email, and /admin/member flips
+# the pro flag (the Stripe receipt email is the match key).
+#
+# Accounts live in a SQLite file beside the line snapshots. The host's
+# disk is ephemeral, so /admin/backup + /admin/restore mirror The Truth's
+# safety net: a guard job exports regularly and restores after a wipe.
+# The admin key is stored only as a SHA-256 digest.
+# ---------------------------------------------------------------------------
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+DB_PATH = os.path.join(DATA_DIR, "app.db")
+ADMIN_KEY_DIGEST = hashlib.sha256(b"Payne777").hexdigest()
+SESSION_COOKIE = "aobe_session"
+DENVER = ZoneInfo("America/Denver")
+
+STRIPE_PRO_MONTHLY = os.environ.get(
+    "AOBE_STRIPE_MONTHLY", "https://buy.stripe.com/8x228rgiy19064G4900gw07")
+STRIPE_PRO_YEARLY = os.environ.get(
+    "AOBE_STRIPE_YEARLY", "https://buy.stripe.com/bJeeVdfeu9FwfFgaxo0gw08")
+SUPPORT_EMAIL = "thestandardgloryshop@gmail.com"
+
+
+def _db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS users ("
+        "id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, "
+        "pw_hash TEXT NOT NULL, pro INTEGER NOT NULL DEFAULT 0, "
+        "created_at TEXT NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS sessions ("
+        "token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, "
+        "created_at TEXT NOT NULL)")
+    return conn
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def current_user():
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        return None
+    conn = _db()
+    row = conn.execute(
+        "SELECT u.id, u.email, u.pro FROM sessions s "
+        "JOIN users u ON u.id = s.user_id WHERE s.token = ?",
+        (token,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+@app.context_processor
+def inject_user():
+    return {"user": current_user(),
+            "stripe_monthly": STRIPE_PRO_MONTHLY,
+            "stripe_yearly": STRIPE_PRO_YEARLY}
+
+
+def _start_session(resp, user_id):
+    token = secrets.token_urlsafe(32)
+    conn = _db()
+    conn.execute("INSERT INTO sessions (token, user_id, created_at) "
+                 "VALUES (?, ?, ?)", (token, user_id, _now_iso()))
+    conn.commit()
+    conn.close()
+    resp.set_cookie(SESSION_COOKIE, token, max_age=90 * 24 * 3600,
+                    httponly=True, samesite="Lax")
+    return resp
+
+
+def _admin_ok(key):
+    return bool(key) and hashlib.sha256(key.encode()).hexdigest() == ADMIN_KEY_DIGEST
+
+
+@app.route("/admin/backup")
+def admin_backup():
+    if not _admin_ok(request.args.get("key", "")):
+        abort(403)
+    conn = _db()
+    data = {
+        "users": [dict(r) for r in conn.execute("SELECT * FROM users")],
+        "sessions": [dict(r) for r in conn.execute("SELECT * FROM sessions")],
+    }
+    conn.close()
+    return jsonify(data)
+
+
+@app.route("/admin/restore", methods=["POST"])
+def admin_restore():
+    payload = request.get_json(force=True, silent=True) or {}
+    if not _admin_ok(payload.get("key", "")):
+        abort(403)
+    data = payload.get("backup") or {}
+    conn = _db()
+    for r in data.get("users", []):
+        conn.execute(
+            "INSERT OR IGNORE INTO users (id, email, pw_hash, pro, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (r["id"], r["email"], r["pw_hash"], r.get("pro", 0), r["created_at"]))
+    for r in data.get("sessions", []):
+        conn.execute(
+            "INSERT OR IGNORE INTO sessions (token, user_id, created_at) "
+            "VALUES (?, ?, ?)", (r["token"], r["user_id"], r["created_at"]))
+    conn.commit()
+    count = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+    conn.close()
+    return jsonify({"ok": True, "users": count})
+
+
+@app.route("/admin/member", methods=["POST"])
+def admin_member():
+    payload = request.get_json(force=True, silent=True) or {}
+    if not _admin_ok(payload.get("key", "")):
+        abort(403)
+    email = (payload.get("email") or "").strip().lower()
+    pro = 1 if payload.get("pro") else 0
+    conn = _db()
+    cur = conn.execute("UPDATE users SET pro = ? WHERE email = ?", (pro, email))
+    conn.commit()
+    found = cur.rowcount > 0
+    conn.close()
+    return jsonify({"ok": found, "email": email, "pro": pro})
+
+
+def history_rows(g):
+    """Line-movement history for the game page: snapshot points with
+    Denver times and spread/total labels, oldest first."""
+    rows = []
+    for snap in g.get("line_history") or []:
+        try:
+            ts = datetime.fromisoformat(snap["ts"]).astimezone(DENVER)
+            when = ts.strftime("%b %d · %I:%M %p")
+        except Exception:
+            when = snap.get("ts", "")
+        rows.append({
+            "when": when,
+            "spread": fmt_spread(g, snap["spread"]),
+            "total": f"O/U {snap['total']:g}",
+        })
+    return rows
 
 # ---------------------------------------------------------------------------
 # Sport / league taxonomy for the two-level switcher.
@@ -370,6 +532,52 @@ table.log td { padding: 10px 8px; text-align: right; font-weight: 700;
 table.log td:first-child { font-weight: 800; text-align: left; white-space: nowrap; }
 table.log td:nth-child(2) { text-align: left; }
 table.log tr:nth-child(even) td { background:#fffdf7; }
+.acctbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center;
+  justify-content:center; padding: 10px 12px 2px; font-size: 15px;
+  font-weight: 700; color:#44586e; text-align:center; }
+.acctbar a { color:#0a7cff; font-weight: 800; }
+.probtn { display:inline-block; padding: 9px 18px; border-radius: 999px;
+  font-weight: 900; letter-spacing:.04em; color:#16283f !important;
+  background: linear-gradient(180deg,#ffe066 0%,#ffc933 45%,#f5a300 100%);
+  box-shadow: 0 2px 8px rgba(245,163,0,.45); }
+.probtn.big { display:block; text-align:center; font-size: 19px;
+  padding: 15px 18px; margin-top: 12px; }
+.protag { display:inline-block; font-size: 12px; font-weight: 900;
+  letter-spacing:.1em; color:#16283f; border-radius: 6px; padding: 2px 7px;
+  vertical-align: middle; margin-left: 8px;
+  background: linear-gradient(180deg,#ffe066,#ffc933 55%,#f5a300); }
+.locked { background:#ffffff; border:2px dashed #d8cfae; border-radius:16px;
+  padding: 18px 16px; text-align:center; box-shadow: 0 2px 8px rgba(22,40,63,.06); }
+.locked .big { font-size: 19px; font-weight: 900; color:#16283f; }
+.locked p { color:#44586e; margin-top: 6px; }
+.vsgrid { display:grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 560px) { .vsgrid { grid-template-columns: 1fr; } }
+.vscard { background:#ffffff; border:1px solid #e3dcc8; border-radius:16px;
+  padding: 16px; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
+.vscard.pro { border: 3px solid #ffc933; }
+.vscard h4 { font-size: 18px; font-weight: 900; margin-bottom: 8px; }
+.vscard ul { list-style: none; }
+.vscard li { padding: 5px 0 5px 24px; position: relative; font-size: 16px; }
+.vscard li::before { content: "✓"; position: absolute; left: 2px;
+  color:#0a7cff; font-weight: 900; }
+.vscard li.no::before { content: "—"; color:#b9ac7f; }
+.steps { background:#ffffff; border:1px solid #e3dcc8; border-radius:16px;
+  padding: 16px 18px; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
+.steps ol { margin-left: 20px; }
+.steps li { padding: 5px 0; font-size: 16px; }
+.authform { background:#ffffff; border:1px solid #e3dcc8; border-radius:16px;
+  padding: 18px 16px; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
+.authform label { display:block; font-weight: 800; font-size: 14px;
+  letter-spacing:.06em; text-transform: uppercase; color:#44586e;
+  margin: 12px 0 5px; }
+.authform input { width:100%; font-size: 17px; padding: 12px;
+  border: 2px solid #d8cfae; border-radius: 10px; }
+.authform button { width:100%; margin-top: 16px; font-size: 18px;
+  font-weight: 900; padding: 13px; border: none; border-radius: 999px;
+  color:#16283f; cursor: pointer;
+  background: linear-gradient(180deg,#ffe066 0%,#ffc933 45%,#f5a300 100%); }
+.formerr { background:#fdecec; border:1px solid #e5a3a3; color:#7c1d1d;
+  border-radius: 10px; padding: 10px 12px; font-weight: 700; }
 """
 
 HEADER = """
@@ -379,6 +587,17 @@ HEADER = """
   <div class="sub">Hawks don't guess. They see.</div>
   <div class="sub">Hawk vision: every stat that decides the game, in one glance.</div>
   <div class="sub">Live stats across every sport — football, basketball, baseball, hockey, soccer and more</div>
+</div>
+<div class="acctbar">
+  {% if user %}
+    <span>{{ user.email }}{% if user.pro %} · <b style="color:#b97e00">PRO</b>{% endif %}</span>
+    {% if not user.pro %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% endif %}
+    <a href="{{ url_for('logout') }}">Sign out</a>
+  {% else %}
+    <a href="{{ url_for('login') }}">Sign in</a>
+    <a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>
+    <a href="{{ url_for('signup') }}">Create free account</a>
+  {% endif %}
 </div>
 """
 
@@ -585,6 +804,34 @@ GAME = """<!doctype html>
   <div class="note">{{ mv.total.text }}</div>
 </div>
 
+<h3 class="block">Line movement history<span class="protag">PRO</span></h3>
+{% if user and user.pro %}
+  {% if hist %}
+  <div class="logwrap">
+  <table class="log">
+    <tr><th>Time (Denver)</th><th>Spread</th><th>Total</th></tr>
+    {% for h in hist %}
+    <tr><td>{{ h.when }}</td><td>{{ h.spread }}</td><td>{{ h.total }}</td></tr>
+    {% endfor %}
+  </table>
+  </div>
+  <p class="factnote">Every point is recorded the moment this line moves.
+  Facts, not a prediction.</p>
+  {% else %}
+  <div class="move"><div class="note">History is building — a new point is
+  recorded every time this line moves.</div></div>
+  {% endif %}
+{% else %}
+<div class="locked">
+  <div class="big">🔒 Every move this line has made</div>
+  <p>Pro members see the full history — every spread and total change,
+  from the first snapshot to right now.{% if hist %} This line has already
+  moved {{ hist|length }} time{{ 's' if hist|length != 1 }}.{% endif %}</p>
+  <a class="probtn big" href="{{ url_for('pro_page') }}">Unlock with Pro — $9.99/mo</a>
+  <p style="margin-top:10px">Already paid? <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a></p>
+</div>
+{% endif %}
+
 <h3 class="block">Injuries</h3>
 <div class="inj">
   {% for inj in g.injuries %}
@@ -648,6 +895,143 @@ not a prediction of the next one.</p>
   {% endfor %}
 </table>
 </div>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+
+PRO = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Pro — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">AOBE Stats Pro</h3>
+<div class="vsgrid">
+  <div class="vscard">
+    <h4>Free — forever</h4>
+    <ul>
+      <li>Live scores on every game</li>
+      <li>Glance stat cards — the numbers that matter</li>
+      <li>The current line on every game</li>
+      <li>Player props with last-10 hit rates</li>
+      <li>No card, no trial, never taken back</li>
+    </ul>
+  </div>
+  <div class="vscard pro">
+    <h4>Pro — $9.99/mo or $79/yr</h4>
+    <ul>
+      <li>Line movement history on every game page — live now</li>
+      <li>Deep stat sheet — rolling out to Pro members next</li>
+      <li>Trends &amp; head-to-head — rolling out to Pro members next</li>
+      <li>Injury alerts — rolling out to Pro members next</li>
+      <li>Founding price, locked in — it never goes up for you</li>
+    </ul>
+  </div>
+</div>
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">Straight talk</div>
+  <div class="note">Pro today is line-movement history — every move a line
+  has made, on every game page, live right now. The deep stat sheet,
+  trends &amp; head-to-head, and injury alerts roll out to Pro members
+  next, at this same locked founding price. We will never sell you a
+  feature that is not built yet as if it were already here.</div>
+</div>
+
+<h3 class="block">What happens after you pay</h3>
+<div class="steps">
+  <ol>
+    <li>Pick monthly or yearly below — you go to Stripe's secure checkout.</li>
+    <li>Pay — Stripe emails your receipt.</li>
+    <li>Create a free account here with the <b>same email</b> you paid with.</li>
+    <li>We match your payment to your account and switch Pro on — usually
+    within the hour, always within one business day. Your confirmation
+    email comes from thestandardgloryshop@gmail.com.</li>
+    <li>Sign in and the Pro sections open. Cancel anytime in Stripe —
+    Pro stays on until the end of the period you paid for.</li>
+  </ol>
+</div>
+
+{% if user and user.pro %}
+<div class="move" style="margin-top:14px">
+  <div class="note">You are Pro — thank you. Every Pro section is already
+  open on your account.</div>
+</div>
+{% else %}
+<a class="probtn big" href="{{ stripe_monthly }}">Go Pro — $9.99/month</a>
+<a class="probtn big" href="{{ stripe_yearly }}">Go Pro — $79/year · Save $40</a>
+{% if user %}
+<p class="factnote" style="margin-top:10px">Signed in as {{ user.email }} —
+pay with this same email and step 4 is automatic to match.</p>
+{% else %}
+<p class="factnote" style="margin-top:10px">Already paid?
+<a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a>
+— or <a href="{{ url_for('signup') }}" style="color:#0a7cff; font-weight:800">create
+your free account</a> with the email you paid with.</p>
+{% endif %}
+{% endif %}
+
+<div class="move" style="margin-top:14px">
+  <div class="note">And the free board stays free forever — live scores,
+  glance stat cards, and the current line on every game, no card, ever.
+  Pro pays for the history and the deep tools; it never takes the free
+  board away.</div>
+</div>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+LOGIN = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Sign in</h3>
+<form class="authform" method="post" action="{{ url_for('login') }}">
+  {% if error %}<div class="formerr">{{ error }}</div>{% endif %}
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" autocomplete="email" required>
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button type="submit">Sign in</button>
+  <p class="factnote" style="margin-top:12px">No account yet?
+  <a href="{{ url_for('signup') }}" style="color:#0a7cff; font-weight:800">Create a free account</a> —
+  it takes a few seconds and the free board is free forever.</p>
+</form>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+SIGNUP = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Create free account — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Create your free account</h3>
+<form class="authform" method="post" action="{{ url_for('signup') }}">
+  {% if error %}<div class="formerr">{{ error }}</div>{% endif %}
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" autocomplete="email" required>
+  <label for="password">Password (8+ characters)</label>
+  <input id="password" name="password" type="password" autocomplete="new-password" required>
+  <label for="password2">Password again</label>
+  <input id="password2" name="password2" type="password" autocomplete="new-password" required>
+  <button type="submit">Create free account</button>
+  <p class="factnote" style="margin-top:12px">Free forever — no card.
+  Paid for Pro on Stripe? Use the <b>same email</b> here so we can match
+  your payment and switch Pro on.</p>
+  <p class="factnote" style="margin-top:8px">Already have an account?
+  <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a></p>
+</form>
 """ + FOOTER + """
 </div></body></html>
 """
@@ -758,7 +1142,7 @@ def game_page(game_id):
     return render_template_string(
         GAME, g=g, mv=movement(g), stat_labels=labels,
         league_name=LEAGUE_NAMES.get(g["league"], g["league"]),
-        prop_groups=prop_groups,
+        prop_groups=prop_groups, hist=history_rows(g),
     )
 
 
@@ -771,6 +1155,81 @@ def player_page(slug):
         PLAYER, p=p, g=provider.game(p["game_id"]),
         league_name=LEAGUE_NAMES.get(p["league"], p["league"]),
     )
+
+
+@app.route("/pro")
+def pro_page():
+    return render_template_string(PRO)
+
+
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    error = None
+    if request.method == "POST":
+        email = (request.form.get("email") or "").strip().lower()
+        pw = request.form.get("password") or ""
+        pw2 = request.form.get("password2") or ""
+        if not email or "@" not in email:
+            error = "Enter a valid email address."
+        elif len(pw) < 8:
+            error = "Password must be at least 8 characters."
+        elif pw != pw2:
+            error = "The two passwords do not match — try again."
+        else:
+            conn = _db()
+            try:
+                cur = conn.execute(
+                    "INSERT INTO users (email, pw_hash, pro, created_at) "
+                    "VALUES (?, ?, 0, ?)",
+                    (email, generate_password_hash(pw), _now_iso()))
+                conn.commit()
+                user_id = cur.lastrowid
+            except sqlite3.IntegrityError:
+                user_id = None
+            conn.close()
+            if user_id is None:
+                error = ("That email already has an account — "
+                         "sign in instead.")
+            else:
+                # Land new accounts on /pro: it explains the free board
+                # and, for Stripe payers, confirms the match step.
+                return _start_session(make_response(redirect(url_for("pro_page"))),
+                                      user_id)
+    return render_template_string(SIGNUP, error=error)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    error = None
+    if request.method == "POST":
+        email = (request.form.get("email") or "").strip().lower()
+        pw = request.form.get("password") or ""
+        conn = _db()
+        row = conn.execute(
+            "SELECT id, pw_hash FROM users WHERE email = ?",
+            (email,)).fetchone()
+        conn.close()
+        if row and check_password_hash(row["pw_hash"], pw):
+            nxt = request.args.get("next") or ""
+            if not nxt.startswith("/") or nxt.startswith("//"):
+                nxt = url_for("home")
+            return _start_session(make_response(redirect(nxt)), row["id"])
+        error = ("That email and password do not match. Try again, or "
+                 "create a free account.")
+    return render_template_string(LOGIN, error=error)
+
+
+@app.route("/logout")
+def logout():
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        conn = _db()
+        conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        conn.commit()
+        conn.close()
+    resp = make_response(redirect(url_for("home")))
+    resp.delete_cookie(SESSION_COOKIE)
+    return resp
 
 
 if __name__ == "__main__":
