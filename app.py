@@ -289,8 +289,9 @@ def _slip_line_detail(sport, status, r):
 # ---------------------------------------------------------------------------
 # Sport / league taxonomy for the two-level switcher.
 # Level 1: sports. Level 2: leagues inside the selected sport.
-# A league is in DATA_LEAGUES when it has a real (mock) slate today;
-# sports and leagues not in it open a coming-soon page instead.
+# A league is in DATA_LEAGUES only when it runs on real data today
+# (NFL/NCAAF + NBA/NCAAB via API-Sports). Sports and leagues not in it
+# open a coming-soon page instead — no mock slate is ever shown as real.
 # ---------------------------------------------------------------------------
 
 SPORT_ORDER = ["football", "basketball", "baseball", "hockey", "soccer",
@@ -320,7 +321,7 @@ SPORT_LEAGUES = {
     "more": [],
 }
 LEAGUE_SPORT = {lg: sport for sport, lgs in SPORT_LEAGUES.items() for lg in lgs}
-DATA_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB", "NHL", "EPL", "MLS", "MLB"]
+DATA_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB"]
 
 LEAGUE_ORDER = ["NFL", "NCAAF", "NBA", "NCAAB", "NHL", "EPL", "MLS", "MLB"]
 LEAGUE_NAMES = {
@@ -726,7 +727,7 @@ HEADER = """
   <div class="tagline">Educated bets, not educated guesses.</div>
   <div class="sub">Hawks don't guess. They see.</div>
   <div class="sub">Hawk vision: every stat that decides the game, in one glance.</div>
-  <div class="sub">Live stats across every sport — football, basketball, baseball, hockey, soccer and more</div>
+  <div class="sub">Live football and basketball stats — baseball, hockey, soccer and more coming soon</div>
 </div>
 <div class="acctbar">
   {% if user %}
@@ -1376,6 +1377,10 @@ def home():
     games = provider.todays_games()
     for g in games:
         g["card_line"] = card_line(g)
+    # Only real-data leagues ever reach a board. The mock slates for
+    # sports whose feeds have not lit up (hockey, soccer, baseball)
+    # stay hidden everywhere; those sports get a coming-soon page.
+    games = [g for g in games if g["league"] in DATA_LEAGUES]
 
     sport = request.args.get("sport", "")
     if sport not in SPORT_NAMES:
@@ -1413,10 +1418,13 @@ def home():
                 "on": league == lg,
             })
 
-    # Coming soon: a sport with no leagues on the board yet, or a league
-    # (e.g. WNBA) whose data has not lit up. No fake stats, ever.
+    # Coming soon: a sport with no live-data league on the board yet
+    # (no leagues at all, like MMA — or leagues whose feeds have not lit
+    # up, like hockey/soccer/baseball), or a single league (e.g. WNBA)
+    # whose data has not lit up. No fake stats, ever.
     soon = None
-    if sport and not SPORT_LEAGUES.get(sport):
+    if sport and not any(lg in DATA_LEAGUES
+                         for lg in SPORT_LEAGUES.get(sport, [])):
         soon = {
             "title": SPORT_NAMES[sport],
             "line": f"{SPORT_NAMES[sport]} joins the board soon — the stats, "
@@ -1462,6 +1470,11 @@ def game_page(game_id):
     g = provider.game(game_id)
     if g is None:
         abort(404)
+    if g["league"] not in DATA_LEAGUES:
+        # A mock game from a sport whose feed has not lit up: never
+        # render it as a real game page — the sport page says
+        # "Coming soon" instead.
+        return redirect(f"{url_for('home')}?sport={g['sport']}")
     if g.get("live_players"):
         for side in ("away", "home"):
             block = g["live_players"].get(side) or {}
