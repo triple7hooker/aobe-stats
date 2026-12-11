@@ -17,7 +17,7 @@ import json
 import os
 import secrets
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from flask import (Flask, abort, jsonify, make_response, redirect,
@@ -73,6 +73,11 @@ def _db():
         "CREATE TABLE IF NOT EXISTS sessions ("
         "token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, "
         "created_at TEXT NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS visits ("
+        "day TEXT NOT NULL, page TEXT NOT NULL, "
+        "count INTEGER NOT NULL DEFAULT 0, "
+        "PRIMARY KEY (day, page))")
     return conn
 
 
@@ -124,6 +129,7 @@ def admin_backup():
     data = {
         "users": [dict(r) for r in conn.execute("SELECT * FROM users")],
         "sessions": [dict(r) for r in conn.execute("SELECT * FROM sessions")],
+        "visits": [dict(r) for r in conn.execute("SELECT * FROM visits")],
     }
     conn.close()
     return jsonify(data)
@@ -145,6 +151,10 @@ def admin_restore():
         conn.execute(
             "INSERT OR IGNORE INTO sessions (token, user_id, created_at) "
             "VALUES (?, ?, ?)", (r["token"], r["user_id"], r["created_at"]))
+    for r in data.get("visits", []):
+        conn.execute(
+            "INSERT OR IGNORE INTO visits (day, page, count) "
+            "VALUES (?, ?, ?)", (r["day"], r["page"], r.get("count", 0)))
     conn.commit()
     count = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
     conn.close()
@@ -164,6 +174,67 @@ def admin_member():
     found = cur.rowcount > 0
     conn.close()
     return jsonify({"ok": found, "email": email, "pro": pro})
+
+
+# ---------------------------------------------------------------------------
+# Visit counter — counts only, never people.
+#
+# One row per (Denver day, page bucket): how many times the home page, a
+# game page, a player page, and the Pro page were successfully viewed.
+# No IPs, no user agents, no cookies — nothing that identifies a visitor.
+# Counting must never break a page: any error is swallowed.
+# ---------------------------------------------------------------------------
+
+_PAGE_BUCKETS = {"home": "home", "game_page": "game",
+                 "player_page": "player", "pro_page": "pro"}
+_VISIT_PAGES = ["home", "game", "player", "pro"]
+
+
+@app.after_request
+def _count_visit(response):
+    try:
+        if request.method == "GET" and response.status_code == 200:
+            bucket = _PAGE_BUCKETS.get(request.endpoint or "")
+            if bucket:
+                day = datetime.now(DENVER).strftime("%Y-%m-%d")
+                conn = _db()
+                conn.execute(
+                    "INSERT INTO visits (day, page, count) VALUES (?, ?, 1) "
+                    "ON CONFLICT(day, page) "
+                    "DO UPDATE SET count = count + 1",
+                    (day, bucket))
+                conn.commit()
+                conn.close()
+    except Exception:
+        pass
+    return response
+
+
+@app.route("/admin/stats")
+def admin_stats():
+    if not _admin_ok(request.args.get("key", "")):
+        abort(403)
+    today = datetime.now(DENVER).date()
+    conn = _db()
+    by_day = {}
+    for r in conn.execute(
+            "SELECT day, page, count FROM visits WHERE day >= ?",
+            ((today - timedelta(days=13)).isoformat(),)):
+        by_day.setdefault(r["day"], {})[r["page"]] = r["count"]
+    all_time = conn.execute(
+        "SELECT COALESCE(SUM(count), 0) AS t FROM visits").fetchone()["t"]
+    conn.close()
+    days = []
+    for i in range(14):
+        d = (today - timedelta(days=i)).isoformat()
+        counts = by_day.get(d, {})
+        days.append({"day": d, "counts": counts,
+                     "total": sum(counts.get(p, 0) for p in _VISIT_PAGES)})
+    today_counts = by_day.get(today.isoformat(), {})
+    return render_template_string(
+        ADMIN_STATS, days=days, today=today.isoformat(),
+        today_counts=today_counts, today_total=days[0]["total"],
+        all_time=all_time)
 
 
 def history_rows(g):
@@ -1032,6 +1103,37 @@ SIGNUP = """<!doctype html>
   <p class="factnote" style="margin-top:8px">Already have an account?
   <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a></p>
 </form>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+ADMIN_STATS = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visit counts — AOBE Stats admin</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Visits — private admin</h3>
+<div class="move">
+  <div class="ttl">Today — {{ today }} (Denver)</div>
+  <div class="vals"><span>Home <b>{{ today_counts.get('home', 0) }}</b></span>
+    <span>Game pages <b>{{ today_counts.get('game', 0) }}</b></span></div>
+  <div class="vals"><span>Player pages <b>{{ today_counts.get('player', 0) }}</b></span>
+    <span>Pro page <b>{{ today_counts.get('pro', 0) }}</b></span></div>
+  <div class="note">Today's total: {{ today_total }} · All-time total: {{ all_time }}</div>
+</div>
+<h3 class="block">Last 14 days</h3>
+<div class="logwrap">
+<table class="log">
+  <tr><th>Day</th><th>Home</th><th>Game</th><th>Player</th><th>Pro</th><th>Total</th></tr>
+  {% for d in days %}
+  <tr><td>{{ d.day }}</td><td>{{ d.counts.get('home', 0) }}</td><td>{{ d.counts.get('game', 0) }}</td><td>{{ d.counts.get('player', 0) }}</td><td>{{ d.counts.get('pro', 0) }}</td><td>{{ d.total }}</td></tr>
+  {% endfor %}
+</table>
+</div>
+<p class="factnote">Counts only — no IPs and no visitor details are stored.</p>
 """ + FOOTER + """
 </div></body></html>
 """
