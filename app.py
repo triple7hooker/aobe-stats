@@ -78,6 +78,13 @@ def _db():
         "day TEXT NOT NULL, page TEXT NOT NULL, "
         "count INTEGER NOT NULL DEFAULT 0, "
         "PRIMARY KEY (day, page))")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS slip_items ("
+        "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, "
+        "created_at TEXT NOT NULL, label TEXT NOT NULL, "
+        "detail TEXT NOT NULL DEFAULT '', "
+        "game_label TEXT NOT NULL DEFAULT '', "
+        "source_url TEXT NOT NULL DEFAULT '')")
     return conn
 
 
@@ -130,6 +137,7 @@ def admin_backup():
         "users": [dict(r) for r in conn.execute("SELECT * FROM users")],
         "sessions": [dict(r) for r in conn.execute("SELECT * FROM sessions")],
         "visits": [dict(r) for r in conn.execute("SELECT * FROM visits")],
+        "slip_items": [dict(r) for r in conn.execute("SELECT * FROM slip_items")],
     }
     conn.close()
     return jsonify(data)
@@ -155,6 +163,14 @@ def admin_restore():
         conn.execute(
             "INSERT OR IGNORE INTO visits (day, page, count) "
             "VALUES (?, ?, ?)", (r["day"], r["page"], r.get("count", 0)))
+    for r in data.get("slip_items", []):
+        conn.execute(
+            "INSERT OR IGNORE INTO slip_items "
+            "(id, user_id, created_at, label, detail, game_label, source_url) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (r["id"], r["user_id"], r["created_at"], r["label"],
+             r.get("detail", ""), r.get("game_label", ""),
+             r.get("source_url", "")))
     conn.commit()
     count = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
     conn.close()
@@ -253,6 +269,22 @@ def history_rows(g):
             "total": f"O/U {snap['total']:g}",
         })
     return rows
+
+
+def _slip_line_detail(sport, status, r):
+    """One-line summary of a Live Player Stats row, for a My Slip entry:
+    the player's headline numbers from this game, nothing more."""
+    if sport == "basketball":
+        parts = [("Pts", r.get("pts")), ("Reb", r.get("reb")),
+                 ("Ast", r.get("ast"))]
+    else:
+        parts = [("Pass Yds", r.get("pass")), ("Rush Yds", r.get("rush")),
+                 ("Rec Yds", r.get("rec"))]
+    bits = [f"{v} {k}" for k, v in parts if v is not None]
+    if not bits:
+        return ""
+    head = "Tonight" if status == "live" else "Final line"
+    return head + ": " + " · ".join(bits)
 
 # ---------------------------------------------------------------------------
 # Sport / league taxonomy for the two-level switcher.
@@ -658,6 +690,34 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   background: linear-gradient(180deg,#ffe066 0%,#ffc933 45%,#f5a300 100%); }
 .formerr { background:#fdecec; border:1px solid #e5a3a3; color:#7c1d1d;
   border-radius: 10px; padding: 10px 12px; font-weight: 700; }
+
+/* My Slip — the Pro planning sheet. Add buttons are big tap targets;
+   the slip page reuses .move/.propteam so it reads like the rest. */
+.slipadd { margin-top: 10px; }
+.slipbtn { display:inline-flex; align-items:center; min-height: 44px;
+  padding: 8px 16px; border-radius: 999px; cursor: pointer;
+  background:#ffffff; border: 2px solid #0a7cff; color:#0a7cff;
+  font-size: 15px; font-weight: 900; letter-spacing:.03em; }
+.slipbtn:active { background:#eaf3ff; }
+.slipbtn.gold { border-color:#d98f00; color:#16283f;
+  background: linear-gradient(180deg,#ffe066 0%,#ffc933 45%,#f5a300 100%); }
+.slipok { background:#e9f7ee; border:1px solid #9fd3ae; color:#14532d;
+  border-radius: 12px; padding: 12px 14px; font-weight: 800;
+  margin-top: 14px; text-align:center; }
+.slipok a { color:#0a7cff; font-weight: 900; }
+.slipitem { display:flex; justify-content:space-between; align-items:center;
+  gap:10px; padding: 12px 0; }
+.slipitem + .slipitem { border-top: 1px solid #eee7d3; }
+.slipitem .lab { font-weight: 900; font-size: 17px; }
+.slipitem .det { color:#44586e; font-weight: 700; font-size: 15px;
+  margin-top: 2px; }
+.slipx { flex: 0 0 auto; min-height: 44px; padding: 8px 14px;
+  border-radius: 999px; cursor: pointer; background:#ffffff;
+  border: 2px solid #d8cfae; color:#7c1d1d; font-size: 14px;
+  font-weight: 900; }
+#sliptext { width:100%; font-size: 15px; line-height: 1.5; padding: 12px;
+  border: 2px solid #d8cfae; border-radius: 10px; background:#fffdf7;
+  color:#16283f; font-family: inherit; }
 """
 
 HEADER = """
@@ -671,6 +731,7 @@ HEADER = """
 <div class="acctbar">
   {% if user %}
     <span>{{ user.email }}{% if user.pro %} · <b style="color:#b97e00">PRO</b>{% endif %}</span>
+    {% if user.pro %}<a href="{{ url_for('slip_page') }}">My Slip</a>{% else %}<a href="{{ url_for('pro_page') }}">My Slip 🔒</a>{% endif %}
     {% if not user.pro %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% endif %}
     <a href="{{ url_for('logout') }}">Sign out</a>
   {% else %}
@@ -786,6 +847,9 @@ GAME = """<!doctype html>
 <body>
 """ + HEADER + """
 <div class="wrap">
+{% if request.args.get('slip_added') %}
+<div class="slipok">Added ✓ — <a href="{{ url_for('slip_page') }}">view My Slip</a></div>
+{% endif %}
 <div class="gamenav">
   <a class="back" href="{{ url_for('home') }}">← All games</a>
   <a class="back" href="{{ url_for('home') }}?sport={{ g.sport }}&league={{ g.league }}">More {{ league_name }} →</a>
@@ -808,6 +872,14 @@ GAME = """<!doctype html>
     </div>
   </div>
 </div>
+
+<form class="slipadd" method="post" action="{{ url_for('slip_add') }}" style="text-align:center">
+  <input type="hidden" name="label" value="{{ g.away }} @ {{ g.home }}">
+  <input type="hidden" name="detail" value="Line now: {{ mv.spread.now_label }} · {{ mv.total.now_label }}">
+  <input type="hidden" name="game_label" value="{{ g.away }} @ {{ g.home }}">
+  <input type="hidden" name="source_url" value="{{ url_for('game_page', game_id=g.id) }}">
+  <button class="slipbtn" type="submit">+ My Slip — this game</button>
+</form>
 
 {% if g.pitchers %}
 <h3 class="block">Probable pitchers</h3>
@@ -843,7 +915,7 @@ GAME = """<!doctype html>
 <div class="propteam">{{ g.live_players[side].team }} · {{ g.live_players[side].abbr }}</div>
 <div class="logwrap">
 <table class="log">
-  <tr><th>Player</th>{% if g.sport == 'basketball' %}<th>Pts</th><th>Reb</th><th>Ast</th>{% else %}<th>Pass Yds</th><th>Rush Yds</th><th>Rec Yds</th>{% endif %}</tr>
+  <tr><th>Player</th>{% if g.sport == 'basketball' %}<th>Pts</th><th>Reb</th><th>Ast</th>{% else %}<th>Pass Yds</th><th>Rush Yds</th><th>Rec Yds</th>{% endif %}<th></th></tr>
   {% for r in g.live_players[side].rows %}
   <tr>
     <td>{{ r.name }}{% if r.position %} <span class="lppos">{{ r.position }}</span>{% endif %}</td>
@@ -856,6 +928,13 @@ GAME = """<!doctype html>
     <td>{% if r.rush is not none %}<span class="lpnum">{{ r.rush }}</span>{% if r.rush_sub %}<span class="lpsub">{{ r.rush_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
     <td>{% if r.rec is not none %}<span class="lpnum">{{ r.rec }}</span>{% if r.rec_sub %}<span class="lpsub">{{ r.rec_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
     {% endif %}
+    <td><form method="post" action="{{ url_for('slip_add') }}">
+      <input type="hidden" name="label" value="{{ r.name }}">
+      <input type="hidden" name="detail" value="{{ r.slip_detail }}">
+      <input type="hidden" name="game_label" value="{{ g.away }} @ {{ g.home }}">
+      <input type="hidden" name="source_url" value="{{ url_for('game_page', game_id=g.id) }}">
+      <button class="slipbtn" type="submit">+ My Slip</button>
+    </form></td>
   </tr>
   {% endfor %}
 </table>
@@ -870,8 +949,8 @@ GAME = """<!doctype html>
 {% for grp in prop_groups %}
 <div class="propteam">{{ grp.team }} · {{ grp.abbr }}</div>
 {% for p in grp.players %}
-<a class="propcard" href="{{ url_for('player_page', slug=p.slug) }}">
-  <div class="proprow"><span class="pname">{{ p.name }}</span>
+<div class="propcard">
+  <div class="proprow"><a class="pname" href="{{ url_for('player_page', slug=p.slug) }}">{{ p.name }}</a>
     <span class="ppos">{{ p.position }} · {{ p.team_abbr }}</span></div>
   {% for prop in p.props %}
   <div class="propblock">
@@ -879,10 +958,17 @@ GAME = """<!doctype html>
       <span class="pl10">L10 avg {{ prop.l10_avg }}</span></div>
     <div class="hitbar">{% for i in range(prop.of) %}<span class="seg {{ 'on' if i < prop.hits }}"></span>{% endfor %}</div>
     <div class="hittext">Hit the over in {{ prop.hits }} of last {{ prop.of }}</div>
+    <form class="slipadd" method="post" action="{{ url_for('slip_add') }}">
+      <input type="hidden" name="label" value="{{ p.name }}">
+      <input type="hidden" name="detail" value="O/U {{ prop.line }} {{ prop.stat }} · L10 avg {{ prop.l10_avg }}">
+      <input type="hidden" name="game_label" value="{{ g.away }} @ {{ g.home }}">
+      <input type="hidden" name="source_url" value="{{ url_for('game_page', game_id=g.id) }}">
+      <button class="slipbtn" type="submit">+ My Slip</button>
+    </form>
   </div>
   {% endfor %}
-  <div class="tapmore">Tap for full player page →</div>
-</a>
+  <div class="tapmore"><a href="{{ url_for('player_page', slug=p.slug) }}" style="color:#0a7cff">Tap for full player page →</a></div>
+</div>
 {% endfor %}
 {% endfor %}
 {% endif %}
@@ -966,6 +1052,9 @@ PLAYER = """<!doctype html>
 <body>
 """ + HEADER + """
 <div class="wrap">
+{% if request.args.get('slip_added') %}
+<div class="slipok">Added ✓ — <a href="{{ url_for('slip_page') }}">view My Slip</a></div>
+{% endif %}
 <div class="gamenav">
   <a class="back" href="{{ url_for('home') }}">← All games</a>
   {% if g %}<a class="back" href="{{ url_for('game_page', game_id=g.id) }}">← {{ g.away_abbr }} @ {{ g.home_abbr }}</a>{% endif %}
@@ -990,6 +1079,13 @@ PLAYER = """<!doctype html>
     <span>Last 10 avg <b>{{ prop.l10_avg }}</b></span></div>
   <div class="hitbar lg">{% for i in range(prop.of) %}<span class="seg {{ 'on' if i < prop.hits }}"></span>{% endfor %}</div>
   <div class="hittext">Hit the over in {{ prop.hits }} of last {{ prop.of }}</div>
+  <form class="slipadd" method="post" action="{{ url_for('slip_add') }}">
+    <input type="hidden" name="label" value="{{ p.name }}">
+    <input type="hidden" name="detail" value="O/U {{ prop.line }} {{ prop.market }} · L10 avg {{ prop.l10_avg }}">
+    <input type="hidden" name="game_label" value="{% if g %}{{ g.away }} @ {{ g.home }}{% else %}{{ p.team }}{% endif %}">
+    <input type="hidden" name="source_url" value="{{ url_for('player_page', slug=p.slug) }}">
+    <button class="slipbtn" type="submit">+ My Slip</button>
+  </form>
 </div>
 {% endfor %}
 <p class="factnote">Hit rates are past results — facts from the last 10 games,
@@ -1018,6 +1114,16 @@ PRO = """<!doctype html>
 """ + HEADER + """
 <div class="wrap">
 <h3 class="block">AOBE Stats Pro</h3>
+{% if request.args.get('slip') %}
+<div class="locked" style="margin-bottom:14px">
+  <div class="big">🔒 My Slip is a Pro feature</div>
+  <p>My Slip is your planning sheet: tap <b>+ My Slip</b> on any player,
+  prop, or line and it is saved to one sheet you can copy and take with
+  you — so you never forget the parlay you were building. It is a memory
+  tool only; AOBE Stats doesn't take bets. Pro members get it today,
+  along with line-movement history.</p>
+</div>
+{% endif %}
 <div class="vsgrid">
   <div class="vscard">
     <h4>Free — forever</h4>
@@ -1033,6 +1139,7 @@ PRO = """<!doctype html>
     <h4>Pro — $9.99/mo or $79/yr</h4>
     <ul>
       <li>Line movement history on every game page — live now</li>
+      <li>My Slip — the tap-to-save planning sheet for the players and lines you like — live now</li>
       <li>Deep stat sheet — rolling out to Pro members next</li>
       <li>Trends &amp; head-to-head — rolling out to Pro members next</li>
       <li>Injury alerts — rolling out to Pro members next</li>
@@ -1044,7 +1151,9 @@ PRO = """<!doctype html>
 <div class="move" style="margin-top:14px">
   <div class="ttl">Straight talk</div>
   <div class="note">Pro today is line-movement history — every move a line
-  has made, on every game page, live right now. The deep stat sheet,
+  has made, on every game page — plus My Slip, the planning sheet where
+  you tap + My Slip on any player or line and keep the ones you like
+  together. Both live right now. The deep stat sheet,
   trends &amp; head-to-head, and injury alerts roll out to Pro members
   next, at this same locked founding price. We will never sell you a
   feature that is not built yet as if it were already here.</div>
@@ -1089,6 +1198,87 @@ your free account</a> with the email you paid with.</p>
   Pro pays for the history and the deep tools; it never takes the free
   board away.</div>
 </div>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+SLIP = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My Slip — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">My Slip</h3>
+<p class="factnote" style="margin-bottom:14px">My Slip — your planning
+sheet. AOBE Stats doesn't take bets; this is just so you don't forget
+what you liked.</p>
+{% if not user or not user.pro %}
+<div class="locked">
+  <div class="big">🔒 My Slip is a Pro feature</div>
+  <p>Tap <b>+ My Slip</b> on any player, prop, or line and it lands here —
+  one sheet you can copy and take with you, so the parlay you were
+  building never slips your mind.</p>
+  <a class="probtn big" href="{{ url_for('pro_page') }}">Unlock with Pro — $9.99/mo</a>
+  {% if not user %}<p style="margin-top:10px">Already paid? <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a></p>{% endif %}
+</div>
+{% elif groups %}
+{% for grp in groups %}
+<div class="propteam">{{ grp.game_label }}</div>
+<div class="move">
+  {% for it in grp.entries %}
+  <div class="slipitem">
+    <div><div class="lab">{{ it.label }}</div>
+      {% if it.detail %}<div class="det">{{ it.detail }}</div>{% endif %}
+      {% if it.source_url %}<div class="det"><a href="{{ it.source_url }}" style="color:#0a7cff; font-weight:800">Back to the game →</a></div>{% endif %}
+    </div>
+    <form method="post" action="{{ url_for('slip_remove') }}">
+      <input type="hidden" name="item_id" value="{{ it.id }}">
+      <button class="slipx" type="submit">Remove</button>
+    </form>
+  </div>
+  {% endfor %}
+</div>
+{% endfor %}
+
+<h3 class="block">Take it with you</h3>
+<div class="move">
+  <div class="note" style="margin-bottom:10px">Copy your slip and paste it
+  into your sportsbook app or your notes — your sheet, your call.</div>
+  <textarea id="sliptext" rows="{{ text_rows }}" readonly>{{ slip_text }}</textarea>
+  <button class="slipbtn gold" type="button" id="copybtn" style="margin-top:12px">Copy my slip</button>
+  <span id="copied" style="margin-left:10px; font-weight:800; color:#2e7d4f"></span>
+</div>
+
+<form method="post" action="{{ url_for('slip_clear') }}" onsubmit="return confirm('Clear your whole slip? This cannot be undone.')" style="margin-top:16px; text-align:center">
+  <button class="slipx" type="submit">Clear slip</button>
+</form>
+<script>
+(function () {
+  var btn = document.getElementById('copybtn');
+  var ta = document.getElementById('sliptext');
+  var done = document.getElementById('copied');
+  btn.addEventListener('click', function () {
+    function ok() { done.textContent = 'Copied ✓'; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(ta.value).then(ok, function () {
+        ta.focus(); ta.select(); if (document.execCommand('copy')) { ok(); }
+      });
+    } else {
+      ta.focus(); ta.select(); if (document.execCommand('copy')) { ok(); }
+    }
+  });
+})();
+</script>
+{% else %}
+<div class="locked">
+  <div class="big">Your slip is empty</div>
+  <p>Head to any game page and tap <b>+ My Slip</b> on a player, a prop,
+  or the game line — it will be waiting for you here.</p>
+  <a class="probtn big" href="{{ url_for('home') }}">See today's games</a>
+</div>
+{% endif %}
 """ + FOOTER + """
 </div></body></html>
 """
@@ -1272,6 +1462,12 @@ def game_page(game_id):
     g = provider.game(game_id)
     if g is None:
         abort(404)
+    if g.get("live_players"):
+        for side in ("away", "home"):
+            block = g["live_players"].get(side) or {}
+            for r in block.get("rows", []):
+                r["slip_detail"] = _slip_line_detail(
+                    g["sport"], g["status"], r)
     labels = list(g["stats"]["away"].keys())
     players = provider.players_for_game(game_id)
     prop_groups = []
@@ -1300,6 +1496,102 @@ def player_page(slug):
 @app.route("/pro")
 def pro_page():
     return render_template_string(PRO)
+
+
+# ---------------------------------------------------------------------------
+# My Slip — the Pro planning sheet.
+#
+# A memory tool, nothing more: a member taps + My Slip on a player prop,
+# a live-stats row, or a game line, and the pick is saved to one sheet
+# they can copy and take with them. AOBE Stats takes no bets, links to
+# no sportsbook, and never turns a slip into a wager — the page says so.
+# Adding is Pro-only: free and signed-out taps land on the /pro pitch.
+# ---------------------------------------------------------------------------
+
+@app.route("/slip")
+def slip_page():
+    user = current_user()
+    groups, slip_text = [], ""
+    if user and user["pro"]:
+        conn = _db()
+        rows = conn.execute(
+            "SELECT * FROM slip_items WHERE user_id = ? ORDER BY id",
+            (user["id"],)).fetchall()
+        conn.close()
+        by_game = {}
+        for r in rows:
+            by_game.setdefault(r["game_label"], []).append(dict(r))
+        groups = [{"game_label": gl, "entries": items}
+                  for gl, items in by_game.items()]
+        if rows:
+            lines = ["MY SLIP — AOBE Stats (aobestats.com)",
+                     f"Member: {user['email']}", ""]
+            for grp in groups:
+                lines.append(f"— {grp['game_label']} —")
+                for it in grp["entries"]:
+                    line = f"• {it['label']}"
+                    if it["detail"]:
+                        line += f" — {it['detail']}"
+                    lines.append(line)
+                lines.append("")
+            lines.append("Planning sheet only — AOBE Stats doesn't take bets.")
+            slip_text = "\n".join(lines)
+    text_rows = min(24, max(6, slip_text.count("\n") + 2)) if slip_text else 6
+    return render_template_string(
+        SLIP, groups=groups, slip_text=slip_text, text_rows=text_rows)
+
+
+@app.route("/slip/add", methods=["POST"])
+def slip_add():
+    user = current_user()
+    if not user or not user["pro"]:
+        return redirect(url_for("pro_page") + "?slip=1")
+    label = (request.form.get("label") or "").strip()[:120]
+    if not label:
+        return redirect(url_for("home"))
+    detail = (request.form.get("detail") or "").strip()[:240]
+    game_label = (request.form.get("game_label") or "").strip()[:160]
+    source_url = (request.form.get("source_url") or "").strip()[:300]
+    if not source_url.startswith("/") or source_url.startswith("//"):
+        source_url = url_for("home")
+    conn = _db()
+    conn.execute(
+        "INSERT INTO slip_items (user_id, created_at, label, detail, "
+        "game_label, source_url) VALUES (?, ?, ?, ?, ?, ?)",
+        (user["id"], _now_iso(), label, detail, game_label, source_url))
+    conn.commit()
+    conn.close()
+    sep = "&" if "?" in source_url else "?"
+    return redirect(source_url + sep + "slip_added=1")
+
+
+@app.route("/slip/remove", methods=["POST"])
+def slip_remove():
+    user = current_user()
+    if not user or not user["pro"]:
+        return redirect(url_for("pro_page") + "?slip=1")
+    try:
+        item_id = int(request.form.get("item_id") or 0)
+    except ValueError:
+        item_id = 0
+    conn = _db()
+    conn.execute("DELETE FROM slip_items WHERE id = ? AND user_id = ?",
+                 (item_id, user["id"]))
+    conn.commit()
+    conn.close()
+    return redirect(url_for("slip_page"))
+
+
+@app.route("/slip/clear", methods=["POST"])
+def slip_clear():
+    user = current_user()
+    if not user or not user["pro"]:
+        return redirect(url_for("pro_page") + "?slip=1")
+    conn = _db()
+    conn.execute("DELETE FROM slip_items WHERE user_id = ?", (user["id"],))
+    conn.commit()
+    conn.close()
+    return redirect(url_for("slip_page"))
 
 
 @app.route("/signup", methods=["GET", "POST"])
