@@ -13,8 +13,9 @@ How it works:
 - If the environment variable API_SPORTS_KEY is NOT set, the providers
   serve realistic sample games shaped the way API-Sports responses look.
 - If API_SPORTS_KEY IS set, the two launch families (football via
-  API-American-Football, basketball via API-NBA v2 + API-Basketball)
-  fetch real data through apisports.py — HTTP client, TTL cache, daily
+  API-American-Football, basketball via API-Basketball v1 — NBA is
+  league 12 and the NCAA is league 116 on that one Pro plan) fetch
+  real data through apisports.py — HTTP client, TTL cache, daily
   budget guard, odds snapshots, and the response mappers — and fall
   back to the mock slate per league whenever a call fails, so the
   prototype never breaks. Hockey, soccer, and baseball stay on mock
@@ -742,10 +743,6 @@ def _af_opp(raw_game, team_id):
     return ""
 
 
-def _norm_name(name):
-    return "".join(ch for ch in str(name).lower() if ch.isalnum())
-
-
 def _player_dict(slug, name, team, abbr, sport, league, position, game,
                  season, log, props, column_order):
     return {
@@ -1141,78 +1138,62 @@ class FootballProvider(RealProviderMixin, SportProvider):
 
 class BasketballProvider(RealProviderMixin, SportProvider):
     sport = "basketball"
-    api_base = "https://v1.basketball.api-sports.io"  # API-Basketball (NCAAB)
-    nba_base = "https://v2.nba.api-sports.io"         # API-NBA (NBA)
+    # API-Basketball v1 carries BOTH basketball leagues on the one Pro
+    # plan the site already pays for: NBA = league 12, NCAA = 116.
+    # The standalone API-NBA v2 product (v2.nba.api-sports.io) is
+    # deliberately NOT used — it sits on a free plan that refuses the
+    # current season and served frozen scores (rewired Dec 10, 2026).
+    api_base = "https://v1.basketball.api-sports.io"  # API-Basketball
 
-    BB_NBA_LEAGUE_ID = 12    # API-Basketball league id for the NBA
-    BB_NCAA_LEAGUE_ID = 116  # UNVERIFIED — see apisports.py docstring
+    BB_NBA_LEAGUE_ID = 12    # confirmed — see apisports.py docstring
+    BB_NCAA_LEAGUE_ID = 116  # confirmed live Dec 10, 2026
+
+    # (league name, API-Basketball league id, abbreviation table).
+    # The NBA table covers v1 team objects that omit a "code"; the
+    # NCAA passes None and maps exactly as it always has.
+    BB_LEAGUES = (("NBA", BB_NBA_LEAGUE_ID, apisports.NBA_CODES),
+                  ("NCAAB", BB_NCAA_LEAGUE_ID, None))
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._init_real()
 
-    def _nba(self):
-        return self._client("nba", self.nba_base)
-
     def _bb(self):
         return self._client("basketball", self.api_base)
 
     def _fetch_slate(self):
+        # Both leagues come from API-Basketball v1 on Denver's date
+        # (the v1 "date" + "timezone" parameters do the day-slicing
+        # server-side, exactly as the NCAA path always worked). Any
+        # failure or empty success falls back to that league's mock
+        # slate only — never the whole sport.
         games, meta = [], {}
         any_success = False
-        # NBA via API-NBA v2. US evening games straddle two UTC dates,
-        # so fetch Denver today + tomorrow and keep Denver-today games.
-        nba_raw, nba_failed = [], False
-        for day in (apisports.denver_today(),
-                    apisports.denver_today() + timedelta(days=1)):
-            raw = self._nba().get("/games", {
-                "date": day.isoformat(), "league": "standard",
-                "season": apisports.current_season_year(),
-            }, ttl=TTL_LIVE)
+        today = apisports.denver_today().isoformat()
+        for league_name, league_id, code_table in self.BB_LEAGUES:
+            raw = None
+            for season in (apisports.bb_season_span(),
+                           apisports.bb_season_span(
+                               apisports.current_season_year() - 1)):
+                raw = self._bb().get("/games", {
+                    "league": league_id, "season": season,
+                    "date": today, "timezone": "America/Denver",
+                }, ttl=TTL_LIVE)
+                if raw:
+                    break
             if raw is None:
-                nba_failed = True
-                break
-            nba_raw.extend(raw)
-        if nba_failed:
-            games.extend(g for g in self._mock_games if g["league"] == "NBA")
-        else:
-            any_success = True
-            today_iso = apisports.denver_today().isoformat()
-            seen = set()
-            for r in nba_raw:
-                pair = apisports.map_nba_game(r)
-                if not pair:
-                    continue
-                g, m = pair
-                if m.get("denver_date") != today_iso or g["id"] in seen:
-                    continue
-                seen.add(g["id"])
-                games.append(g)
-                meta[g["id"]] = m
-        # NCAAB via API-Basketball v1.
-        raw = None
-        for season in (apisports.bb_season_span(),
-                       apisports.bb_season_span(
-                           apisports.current_season_year() - 1)):
-            raw = self._bb().get("/games", {
-                "league": self.BB_NCAA_LEAGUE_ID, "season": season,
-                "date": apisports.denver_today().isoformat(),
-                "timezone": "America/Denver",
-            }, ttl=TTL_LIVE)
-            if raw:
-                break
-        if raw is None:
-            games.extend(g for g in self._mock_games
-                         if g["league"] == "NCAAB")
-        else:
-            any_success = True
-            pairs = [p for p in (apisports.map_bb_game(r, "NCAAB")
-                                 for r in raw) if p]
-            if not pairs:
-                # NCAA league id is UNVERIFIED; an empty success is
-                # likelier a wrong id than a gameless day in season.
                 games.extend(g for g in self._mock_games
-                             if g["league"] == "NCAAB")
+                             if g["league"] == league_name)
+                continue
+            any_success = True
+            pairs = [p for p in (apisports.map_bb_game(
+                        r, league_name, code_table) for r in raw) if p]
+            if not pairs:
+                # An empty success is likelier a wrong league id than
+                # a gameless day in season; fall back for this league.
+                games.extend(g for g in self._mock_games
+                             if g["league"] == league_name)
+                continue
             for g, m in pairs:
                 games.append(g)
                 meta[g["id"]] = m
@@ -1221,15 +1202,10 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         return games, meta
 
     def _fetch_stats(self, game, meta):
-        if meta["api"] == "nba":
-            raw = self._nba().get("/games/statistics",
-                                  {"id": game["id"]}, ttl=TTL_GAME_STATS)
-            if not raw:
-                return None
-            return apisports.map_nba_team_stats(
-                raw, meta["home_code"], meta["away_code"],
-                game["home_score"], game["away_score"],
-                apisports.nba_minutes_elapsed(meta))
+        # One path for both leagues: API-Basketball v1 team statistics
+        # (the mapper derives pace/ratings from the counting stats;
+        # for a 48-minute NBA game possessions ≈ pace, so the same
+        # derivation lands on the NBA's scale too).
         raw = self._bb().get("/games/statistics/teams",
                              {"game": game["id"]}, ttl=TTL_GAME_STATS)
         if not raw:
@@ -1238,160 +1214,24 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             raw, meta["home_id"], meta["away_id"])
 
     def _fetch_lines(self, game, meta):
-        if meta["api"] == "bb":
-            raw = self._bb().get("/odds", {"game": game["id"]},
-                                 ttl=TTL_ODDS)
-            return apisports.parse_soccer_style_lines(raw) \
-                if raw else (None, None)
-        # NBA: try API-NBA v2 odds first (UNVERIFIED that v2 exposes an
-        # odds endpoint); otherwise match the game on API-Basketball v1
-        # (NBA = league 12 there) and take its lines.
-        raw = self._nba().get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
-        if raw:
-            lines = apisports.parse_soccer_style_lines(raw)
-            if lines != (None, None):
-                return lines
-        v1_id = self._bb_nba_game_id(game, meta)
-        if v1_id is not None:
-            raw = self._bb().get("/odds", {"game": v1_id}, ttl=TTL_ODDS)
-            if raw:
-                return apisports.parse_soccer_style_lines(raw)
-        return None, None
-
-    def _bb_nba_game_id(self, game, meta):
-        """The API-Basketball v1 id for an API-NBA v2 game, matched by
-        team names on the same Denver date (the two products number
-        their games independently)."""
-        raw = self._bb().get("/games", {
-            "league": self.BB_NBA_LEAGUE_ID,
-            "season": apisports.bb_season_span(meta["season"]),
-            "date": meta.get("denver_date")
-                    or apisports.denver_today().isoformat(),
-            "timezone": "America/Denver",
-        }, ttl=TTL_ODDS)
-        if not raw:
-            return None
-        want = {_norm_name(game["home"]), _norm_name(game["away"])}
-        for r in raw:
-            teams = r.get("teams") or {}
-            names = {_norm_name((teams.get("home") or {}).get("name", "")),
-                     _norm_name((teams.get("away") or {}).get("name", ""))}
-            if names == want:
-                return r.get("id")
-        return None
+        # Game ids ARE API-Basketball v1 ids now (both leagues), so
+        # the v1 odds endpoint answers directly — no cross-product
+        # team-name matching, and no call to the v2 host.
+        raw = self._bb().get("/odds", {"game": game["id"]},
+                             ttl=TTL_ODDS)
+        return apisports.parse_soccer_style_lines(raw) \
+            if raw else (None, None)
 
     def _fetch_injuries(self, game, meta):
-        # Neither API-NBA v2 nor API-Basketball v1 documents an
-        # injuries endpoint; the game page shows "No injuries
-        # reported" for real basketball games until a source exists.
+        # API-Basketball v1 documents no injuries endpoint; the game
+        # page shows "No injuries reported" for real basketball games
+        # until a source exists.
         return []
 
     def _fetch_players(self, game, meta):
-        if meta["api"] == "nba":
-            return self._fetch_nba_players(game, meta)
         return self._fetch_bb_players(game, meta)
 
-    # -- NBA players (API-NBA v2) --------------------------------------
-    def _fetch_nba_players(self, game, meta):
-        client = self._nba()
-        raw = client.get("/players/statistics", {"game": game["id"]},
-                         ttl=TTL_PLAYERS)
-        if not raw:
-            return []
-        odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
-        prop_lines = apisports.parse_player_prop_lines(odds_raw) \
-            if odds_raw else {}
-        by_team = {}
-        for entry in raw:
-            line = apisports.nba_player_statline(entry)
-            if not line:
-                continue
-            tid = (entry.get("team") or {}).get("id")
-            by_team.setdefault(tid, []).append(entry)
-        players = []
-        for side, tid in (("away", meta["away_id"]),
-                          ("home", meta["home_id"])):
-            ranked = sorted(
-                by_team.get(tid, []),
-                key=lambda e: apisports.nba_player_statline(e).get("Pts", 0),
-                reverse=True)[:3]
-            for rank, entry in enumerate(ranked):
-                p = self._build_nba_player(entry, game, meta, side, tid,
-                                           prop_lines,
-                                           featured=(rank == 0))
-                if p:
-                    players.append(p)
-        return players
-
-    def _build_nba_player(self, entry, game, meta, side, team_id,
-                          prop_lines, featured):
-        player = entry.get("player") or {}
-        pid = player.get("id")
-        name = " ".join(x for x in (player.get("firstname"),
-                                    player.get("lastname")) if x) \
-            or player.get("name")
-        if not pid or not name:
-            return None
-        client = self._nba()
-        raw = client.get("/players/statistics",
-                         {"id": pid, "season": meta["season"]},
-                         ttl=TTL_PLAYERS)
-        entries = [e for e in raw or [] if apisports.nba_player_statline(e)]
-        if len(entries) < 3:
-            return None  # not enough history for an honest hit rate
-        season_series = {}
-        for e in entries:
-            for label, v in apisports.nba_player_statline(e).items():
-                season_series.setdefault(label, []).append(v)
-        season = {label: apisports.fmt_avg(vals)
-                  for label, vals in season_series.items() if vals}
-        # Dates/opponents for the log come from the team's season
-        # schedule (one call, cached across the team's players).
-        info = {}
-        team_games = client.get(
-            "/games", {"team": team_id, "season": meta["season"]},
-            ttl=TTL_PLAYERS)
-        for r in team_games or []:
-            pair = apisports.map_nba_game(r)
-            if pair:
-                g2, m2 = pair
-                info[g2["id"]] = (g2, m2)
-        entries.sort(key=lambda e: (e.get("game") or {}).get("id") or 0,
-                     reverse=True)  # game ids grow over the season
-        log = []
-        for e in entries[:10]:
-            gid = (e.get("game") or {}).get("id")
-            date, opp = "", ""
-            if gid in info:
-                g2, m2 = info[gid]
-                if m2.get("denver_date"):
-                    date = datetime.fromisoformat(
-                        m2["denver_date"]).strftime("%b %-d")
-                if team_id == m2.get("home_id"):
-                    opp = f"vs {g2['away_abbr']}"
-                elif team_id == m2.get("away_id"):
-                    opp = f"@ {g2['home_abbr']}"
-            log.append({"date": date, "opp": opp,
-                        "stats": apisports.nba_player_statline(e)})
-        series = {}
-        for row in log:
-            for label, v in row["stats"].items():
-                series.setdefault(label, []).append(v)
-        props = []
-        for market, stat, line_ in prop_lines.get(
-                apisports.slugify(name), []):
-            vals = series.get(stat) or []
-            if len(vals) >= 3:
-                props.append(apisports.build_prop_view(
-                    market, stat, line_, vals,
-                    featured=featured and not props))
-        return _player_dict(
-            apisports.slugify(name), name, game[side],
-            game[f"{side}_abbr"], "basketball", game["league"],
-            entry.get("pos") or "", game, season, log, props,
-            ("Pts", "Reb", "Ast", "3PT"))
-
-    # -- NCAAB players (API-Basketball v1) ------------------------------
+    # -- Basketball players (API-Basketball v1) — NBA + NCAAB -----------
     def _fetch_bb_players(self, game, meta):
         client = self._bb()
         raw = client.get("/games/statistics/players",

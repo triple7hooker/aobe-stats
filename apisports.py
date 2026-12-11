@@ -39,13 +39,19 @@ live key; each is also flagged at its call site):
   per-game entries or season aggregates. The parsers below accept
   several spellings/shapes and degrade to "no data" rather than guess.
 - Whether the "status" object on AF/BB games carries a "timer".
-- API-NBA v2 (host v2.nba.api-sports.io) field-level shapes are from
-  the widely mirrored v2 schema (teams carry "code"; scores carry
-  "points" + "linescore"; team statistics is a list holding one dict
-  of counting stats) — the v2 docs page itself is JS-rendered and did
-  not yield its examples to a text fetch.
-- API-Basketball league ids NBA = 12 and NCAA = 116, and whether v1
-  basketball has a per-player /players/statistics endpoint at all.
+- API-Basketball league ids: NBA = 12 (confirmed Dec 10, 2026 from
+  the vendor's own /leagues example — id 12, name "NBA", logo
+  basketball/leagues/12.png, coverage including team/player game
+  statistics and odds — and from API-Sports connector docs) and
+  NCAA = 116 (confirmed live Dec 10, 2026). Whether v1 basketball's
+  per-player /players/statistics endpoint answers is still
+  unverified.
+- The standalone API-NBA v2 product (host v2.nba.api-sports.io) is
+  NOT used: it sits on a free plan that refuses the current season
+  and served frozen scores. NBA data comes from API-Basketball v1
+  league 12 instead (rewired Dec 10, 2026). The v2 mapping helpers
+  below are retained only because the offline test suite exercises
+  them; no provider constructs a v2 client or calls that host.
 - Odds value label formats ("Home -3.5", "Over 47.5", player markets
   like "Patrick Mahomes Over 274.5"). The odds parsers are regex-based
   and return None/{} when the labels do not match.
@@ -342,7 +348,7 @@ def team_abbr(team, table=None):
 
 # ---------------------------------------------------------------------------
 # Odds parsing (soccer-framework shape, shared by the AF and basketball
-# v1 hosts; attempted on NBA v2 as well). A response is a list of
+# v1 hosts). A response is a list of
 # per-game entries, each with "bookmakers": [{name, bets: [{name,
 # values: [{value, odd}]}]}]. UNVERIFIED: exact value label formats.
 # ---------------------------------------------------------------------------
@@ -763,10 +769,13 @@ def map_af_injuries(response, team_abbr):
 
 
 # ---------------------------------------------------------------------------
-# API-NBA v2 (host v2.nba.api-sports.io) — NBA only.
+# API-NBA v2 (host v2.nba.api-sports.io) — LEGACY, NOT CALLED.
 # Games are flat objects: teams.visitors / teams.home with "code",
 # scores.*.points, status.short 1/2/3, status.clock, periods.current.
 # (Schema from the widely mirrored v2 shape; see module docstring.)
+# No provider uses these helpers or the v2 host since the Dec 10,
+# 2026 rewire (NBA comes from API-Basketball v1 league 12); they
+# remain only because tests/check_mapping.py exercises them.
 # ---------------------------------------------------------------------------
 
 def _nba_status(raw):
@@ -937,7 +946,7 @@ def nba_player_statline(entry):
 
 
 # ---------------------------------------------------------------------------
-# API-Basketball v1 (host v1.basketball.api-sports.io) — NCAAB.
+# API-Basketball v1 (host v1.basketball.api-sports.io) — NBA + NCAAB.
 # Soccer-framework shapes: identity flat on the object, scores carry
 # quarters, season is a span string. Player game statistics shape is
 # CONFIRMED (see module docstring); team statistics and any per-player
@@ -964,8 +973,11 @@ def _bb_status(raw):
     return "upcoming", long or "Upcoming"
 
 
-def map_bb_game(raw, league_name):
-    """One /games entry -> (normalized game dict, meta) or None."""
+def map_bb_game(raw, league_name, code_table=None):
+    """One /games entry -> (normalized game dict, meta) or None.
+    code_table is an optional {team name: abbreviation} fallback for
+    leagues whose payloads omit a team "code" (the NBA table, for the
+    NBA); NCAAB passes None and behaves exactly as before."""
     if not isinstance(raw, dict) or not raw.get("id"):
         return None
     teams = raw.get("teams") or {}
@@ -978,8 +990,8 @@ def map_bb_game(raw, league_name):
         "id": int(raw["id"]),
         "league": league_name,
         "sport": "basketball",
-        "away": away_t["name"], "away_abbr": team_abbr(away_t),
-        "home": home_t["name"], "home_abbr": team_abbr(home_t),
+        "away": away_t["name"], "away_abbr": team_abbr(away_t, code_table),
+        "home": home_t["name"], "home_abbr": team_abbr(home_t, code_table),
         "status": status, "detail": detail,
         "away_score": _int((scores.get("away") or {}).get("total")),
         "home_score": _int((scores.get("home") or {}).get("total")),
