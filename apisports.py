@@ -76,7 +76,7 @@ TTL_ODDS = 300         # odds for one game (5 min) — the snapshot cadence
 TTL_INJURIES = 900     # injuries (15 min)
 TTL_PLAYERS = 900      # player logs / season stats (15 min)
 
-DAILY_BUDGET = 95      # free tier allows 100/day per API; keep a margin
+DAILY_BUDGET = 7000    # Pro plan allows 7,500/day per API; keep a margin
 HTTP_TIMEOUT = 6       # seconds
 
 _LOCK = threading.Lock()
