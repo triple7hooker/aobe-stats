@@ -859,7 +859,7 @@ SPORT_LEAGUES = {
     "baseball": ["MLB"],
     "hockey": ["NHL"],
     "soccer": ["EPL", "MLS"],
-    "mma": [],
+    "mma": ["UFC"],
     "golf": [],
     "tennis": [],
     "racing": [],
@@ -879,10 +879,29 @@ LEAGUE_NAMES = {
     "EPL": "Premier League",
     "MLS": "MLS",
     "MLB": "MLB",
+    "UFC": "UFC",
 }
 
 # Extra sports listed on the More Sports coming-soon page.
 MORE_SPORTS = ["Rugby", "Volleyball", "Handball", "Cricket", "Esports"]
+
+# Per-league coming-soon overrides: a league whose launch is announced
+# for a specific night gets its own honest page instead of the generic
+# "joins the board soon" line. The league stays OUT of DATA_LEAGUES
+# until its real feed is live — the override announces coverage, it
+# never presents the league as a live-data league, and it never names
+# a fight or fighter the feed has not delivered yet.
+SOON_OVERRIDES = {
+    "UFC": {
+        "title": "UFC",
+        "big": "Live coverage starts tonight — Saturday, Dec 12.",
+        "line": "Full fight cards, the odds on every fight, and live "
+                "round-by-round stats arrive with tonight's event. "
+                "Pro members get the full UFC coverage as it rolls "
+                "out tonight.",
+        "pro": True,
+    },
+}
 
 # ---------------------------------------------------------------------------
 # Small formatting helpers
@@ -1446,8 +1465,11 @@ SOON = """<!doctype html>
 <div class="soon">
   <div class="soonlogo"><img src="{{ url_for('static', filename='logo.png') }}" alt="AOBE Stats"></div>
   <div class="soonname">{{ soon.title }}</div>
-  <div class="soonbig">Coming soon — the Hawk is watching.</div>
+  <div class="soonbig">{{ soon.big or "Coming soon — the Hawk is watching." }}</div>
   <p class="soonsub">{{ soon.line }}</p>
+  {% if soon.pro %}
+  <p class="soonsub"><a href="{{ url_for('pro_page') }}">See AOBE Stats Pro →</a></p>
+  {% endif %}
   {% if soon.more_list %}
   <div class="chips">
     {% for s in soon.more_list %}<span class="chip">{{ s }}</span>{% endfor %}
@@ -2196,8 +2218,10 @@ def home():
     # up, like hockey/soccer/baseball), or a single league (e.g. WNBA)
     # whose data has not lit up. No fake stats, ever.
     soon = None
-    if sport and not any(lg in DATA_LEAGUES
-                         for lg in SPORT_LEAGUES.get(sport, [])):
+    if league and league in SOON_OVERRIDES:
+        soon = dict(SOON_OVERRIDES[league])
+    elif sport and not any(lg in DATA_LEAGUES
+                           for lg in SPORT_LEAGUES.get(sport, [])):
         soon = {
             "title": SPORT_NAMES[sport],
             "line": f"{SPORT_NAMES[sport]} joins the board soon — the stats, "
