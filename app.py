@@ -1392,6 +1392,7 @@ HOME = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AOBE Stats — Educated bets, not educated guesses.</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -1435,6 +1436,7 @@ SOON = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ soon.title }} — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -1461,6 +1463,7 @@ GAME = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ g.away }} vs {{ g.home }} — AOBE Stats</title>
 {% if g.status == 'live' %}<meta http-equiv="refresh" content="20">{% endif %}
@@ -1758,6 +1761,7 @@ PLAYER = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ p.name }} — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -1841,6 +1845,7 @@ PRO = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Go Pro — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -1954,6 +1959,7 @@ SLIP = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>My Ticket — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -2046,6 +2052,7 @@ LOGIN = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -2072,6 +2079,7 @@ SIGNUP = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Create free account — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -2102,6 +2110,7 @@ ADMIN_STATS = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Visit counts — AOBE Stats admin</title>
 <style>""" + BASE_CSS + """</style></head>
