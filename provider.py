@@ -641,6 +641,168 @@ MOCK_BASKETBALL = [g for g in MOCK_GAMES if g["sport"] == "basketball"]
 
 
 # ---------------------------------------------------------------------------
+# Pre-game windows — Season / Last 10 / Last 5 per-game averages, for
+# players and for teams, shown on the game page BEFORE the game starts
+# (and left in place during it). Everything here is computed from games
+# already played: a player's per-game log (most recent first) and a
+# team's actual results. Honesty rules, same as everywhere else on the
+# site:
+#   * A window with no games behind it is None — never a relabeled
+#     copy of another window.
+#   * The Season window comes ONLY from season-scoped endpoint data
+#     (per-game entries for the whole season). Recent-form crawl data
+#     is never dressed up as "Season".
+#   * Every window carries its games-played count, so a 2-game average
+#     can never pose as a season.
+# ---------------------------------------------------------------------------
+
+# (label, column header) per sport for the leaders tables. Football
+# adds a combined TD column, synthesized per game from whichever of
+# Pass TD / Rush TD / Rec TD the log carries.
+FB_LEADER_LABELS = ("Pass Yds", "Rush Yds", "Rec Yds", "TD")
+BB_LEADER_LABELS = ("Pts", "Reb", "Ast")
+LEADER_COLUMNS = {
+    "football": [("Pass Yds", "Pass"), ("Rush Yds", "Rush"),
+                 ("Rec Yds", "Rec"), ("TD", "TD")],
+    "basketball": [("Pts", "Pts"), ("Reb", "Reb"), ("Ast", "Ast")],
+}
+WINDOW_ORDER = (("season", "Season"), ("last10", "Last 10"),
+                ("last5", "Last 5"))
+
+
+def _with_td(stats):
+    """Copy of a football statline with a combined "TD" total, added
+    only when the line carries at least one TD component."""
+    tds = [stats[k] for k in ("Pass TD", "Rush TD", "Rec TD")
+           if k in stats]
+    if not tds:
+        return stats
+    out = dict(stats)
+    out["TD"] = sum(tds)
+    return out
+
+
+def window_averages(entries, labels):
+    """One window's per-game averages from log entries (most recent
+    first; each entry a {"stats": {label: number}} dict).
+
+    A stat the player did not record in a game he appeared in counts
+    as 0 for that game (he played; he recorded none of it). A stat
+    absent from EVERY entry in the window is None — the feed never
+    tracked it, and a made-up 0 would be a lie of a different kind.
+    Returns {"gp": games, "avgs": {label: str|None}} or None."""
+    if not entries:
+        return None
+    avgs = {}
+    for label in labels:
+        if any(label in e["stats"] for e in entries):
+            avgs[label] = apisports.fmt_avg(
+                [e["stats"].get(label, 0) for e in entries])
+        else:
+            avgs[label] = None
+    return {"gp": len(entries), "avgs": avgs}
+
+
+def player_windows(recent_log, season_log, labels):
+    """The three windows for one player.
+
+    recent_log: last-10 log from the team's recent box scores.
+    season_log: full-season per-game entries from a season-scoped
+    endpoint, or None when that source did not answer — the Season
+    window is then omitted, not approximated. When the season log
+    exists it is also the freshest source for Last 10 / Last 5 (same
+    games, one source, no seams)."""
+    out = {"season": None, "last10": None, "last5": None}
+    if season_log:
+        out["season"] = window_averages(season_log, labels)
+    src = season_log if season_log else recent_log
+    if src:
+        out["last10"] = window_averages(src[:10], labels)
+        out["last5"] = window_averages(src[:5], labels)
+    return out
+
+
+def window_rows(windows):
+    """Flatten a player_windows() dict into display rows, in window
+    order, skipping windows that do not exist."""
+    rows = []
+    for key, label in WINDOW_ORDER:
+        w = windows.get(key)
+        if w:
+            rows.append({"key": key, "label": label, "gp": w["gp"],
+                         "avgs": w["avgs"]})
+    return rows
+
+
+def team_windows(results):
+    """Scoring windows from a team's actual results: a list of
+    (points_for, points_against) for finals this season, most recent
+    first. Season covers every result given; Last 10 / Last 5 slice
+    the same list. A window with no results is None."""
+    if not results:
+        return None
+
+    def block(rs):
+        if not rs:
+            return None
+        return {"gp": len(rs),
+                "pf": apisports.fmt_avg([r[0] for r in rs]),
+                "pa": apisports.fmt_avg([r[1] for r in rs])}
+
+    return {"season": block(results), "last10": block(results[:10]),
+            "last5": block(results[:5])}
+
+
+def _leader_rows(leaders):
+    """True when at least one leader has at least one window row."""
+    return any(p["window_rows"] for p in leaders)
+
+
+def _pregame_shell(game, sport, teams):
+    """Assemble the game page's pre-game block from per-team pieces
+    ({"side", "team", "abbr", "leaders", "team_windows"}), or None
+    when there is nothing real to show. The team scoring form joins
+    both teams' windows window-by-window: a side missing a window
+    renders as a dash, and a window neither side has is dropped."""
+    form_rows = []
+    for key, label in WINDOW_ORDER:
+        row = {"label": label}
+        any_side = False
+        for t in teams:
+            tw = (t.get("team_windows") or {}).get(key)
+            row[f"{t['side']}_gp"] = tw["gp"] if tw else None
+            row[f"{t['side']}_pf"] = tw["pf"] if tw else None
+            row[f"{t['side']}_pa"] = tw["pa"] if tw else None
+            any_side = any_side or tw is not None
+        if any_side:
+            form_rows.append(row)
+    for t in teams:
+        t["has_leaders"] = _leader_rows(t["leaders"])
+    if not form_rows and not any(t["has_leaders"] for t in teams):
+        return None
+    return {
+        "columns": LEADER_COLUMNS[sport],
+        "teams": teams,
+        "team_form": ({"away_abbr": game["away_abbr"],
+                       "home_abbr": game["home_abbr"],
+                       "rows": form_rows} if form_rows else None),
+    }
+
+
+def _avg_total(window):
+    """Sum of a window's numeric averages (0 for missing) — a rough
+    production total used only to rank leaders against each other."""
+    if not window:
+        return 0.0
+    total = 0.0
+    for v in window["avgs"].values():
+        n = apisports._num(v)
+        if n is not None:
+            total += n
+    return total
+
+
+# ---------------------------------------------------------------------------
 # Per-sport providers. API-Sports sells each sport family as its own API
 # with its own plan, so each sport gets its own provider entry point and
 # can light up independently as plans are added (see README).
@@ -711,6 +873,52 @@ class SportProvider:
                                 "game_id": p["game_id"],
                                 "matchup": p["matchup"], **prop})
         return out
+
+    def pregame(self, game_id):
+        """Mock pre-game windows, built from the fixture players'
+        last-10 logs. The fixtures carry no team results (their
+        schedules list dates and opponents but no scores), so team
+        scoring windows are omitted in fixture mode — the same
+        omit-don't-invent rule as production. Season averages come
+        from each fixture player's declared season dict; the
+        fixtures carry no season games-played count, so gp is None
+        on that one window here (production always has a real one).
+        Real providers override this via RealProviderMixin."""
+        game = self.game(game_id)
+        players = [p for p in self._mock_players
+                   if p["game_id"] == game_id]
+        if game is None or not players:
+            return None
+        labels = FB_LEADER_LABELS if self.sport == "football" \
+            else BB_LEADER_LABELS
+        teams = []
+        for side in ("away", "home"):
+            abbr = game[f"{side}_abbr"]
+            leaders = []
+            for p in players:
+                if p["team_abbr"] != abbr:
+                    continue
+                log = [{"stats": _with_td(r["stats"])}
+                       for r in p["log"]]
+                windows = player_windows(log, None, labels)
+                season_avgs = {label: p["season"].get(label)
+                               for label in labels}
+                if any(v is not None for v in season_avgs.values()):
+                    windows["season"] = {"gp": None,
+                                          "avgs": season_avgs}
+                leaders.append({
+                    "name": p["name"], "position": p["position"],
+                    "windows": windows,
+                    "window_rows": window_rows(windows),
+                    "_rank": _avg_total(windows["last10"]),
+                })
+            leaders.sort(key=lambda p: -p["_rank"])
+            for p in leaders:
+                p.pop("_rank", None)
+            teams.append({"side": side, "team": game[side],
+                          "abbr": abbr, "leaders": leaders[:4],
+                          "team_windows": None})
+        return _pregame_shell(game, self.sport, teams)
 
 
 # ---------------------------------------------------------------------------
@@ -840,6 +1048,7 @@ class RealProviderMixin:
         self._enrich_at = {}
         self._player_cache = {}
         self._player_registry = {}
+        self._pregame_cache = {}
 
     def _client(self, name, base):
         if name not in self._clients:
@@ -1006,6 +1215,39 @@ class RealProviderMixin:
             return self._player_registry[slug]
         # Never a mock player in production (Dec 11, 2026).
         return super().player(slug) if _allow_mock() else None
+
+    # -- pre-game windows ----------------------------------------------
+    def _fetch_pregame(self, game, meta):
+        return None
+
+    def pregame(self, game_id):
+        """Season / Last 10 / Last 5 windows for the game page, built
+        from games already played. Cached on the player TTL; any
+        failure returns None and the section simply does not render
+        — the page never breaks over a pre-game extra."""
+        if not self.api_key:
+            # No key, no real windows — never mock (Dec 11, 2026).
+            return super().pregame(game_id) if _allow_mock() else None
+        self._ensure_slate()
+        meta = self._meta.get(game_id)
+        if meta is None:
+            # Mock-fallback game (test fixtures): the fixture path.
+            return super().pregame(game_id) if _allow_mock() else None
+        now = time.time()
+        cached = self._pregame_cache.get(game_id)
+        if cached and now - cached[0] < TTL_PLAYERS:
+            return cached[1]
+        g = next((x for x in self._slate if x["id"] == game_id), None)
+        if g is None:
+            return None
+        try:
+            built = self._fetch_pregame(g, meta)
+        except Exception as exc:  # never break the page on a fetch bug
+            print(f"[aobe-stats] {self.sport} pregame fetch failed: "
+                  f"{exc}", flush=True)
+            built = None
+        self._pregame_cache[game_id] = (now, built)
+        return built
 
     def featured_props(self):
         if not self.api_key:
@@ -1287,6 +1529,128 @@ class FootballProvider(RealProviderMixin, SportProvider):
                     for label, v in e["stats"].items():
                         season_series.setdefault(label, []).append(v)
         return entries, season_series
+
+    # -- pre-game windows ------------------------------------------------
+    def _af_recent_finals(self, team_id, season):
+        """The team's finished games this season, most recent first
+        (game ids are chronological), from one /games call."""
+        raw = self._af().get("/games", {"team": team_id,
+                                        "season": season},
+                             ttl=TTL_PLAYERS)
+        finals = []
+        for r in raw or []:
+            short = str(((r.get("game") or {}).get("status") or {})
+                        .get("short") or "").upper()
+            if short in apisports.AF_FINAL:
+                finals.append(r)
+        finals.sort(key=lambda r: (r.get("game") or {}).get("id") or 0,
+                    reverse=True)
+        return finals
+
+    def _af_team_form(self, team_id, meta):
+        """(results, player logs) for one team from its real games.
+
+        results: [(points_for, points_against)] over EVERY final the
+        season schedule returned, most recent first — the raw /games
+        entries carry the scores, so this costs no extra calls.
+        logs: {player id: {"pid", "name", "entries", "entry0",
+        "line0"}} built by crawling the box scores of the team's
+        last 10 finals (the same cached crawl the props layer's
+        history fallback uses)."""
+        finals = self._af_recent_finals(team_id, meta["season"])
+        results = []
+        for r in finals:
+            teams_r = r.get("teams") or {}
+            scores = r.get("scores") or {}
+            home_total = apisports._int(
+                (scores.get("home") or {}).get("total"))
+            away_total = apisports._int(
+                (scores.get("away") or {}).get("total"))
+            if home_total is None or away_total is None:
+                continue
+            if (teams_r.get("home") or {}).get("id") == team_id:
+                results.append((home_total, away_total))
+            elif (teams_r.get("away") or {}).get("id") == team_id:
+                results.append((away_total, home_total))
+        logs = {}
+        for r in finals[:10]:
+            gid = (r.get("game") or {}).get("id")
+            if not gid:
+                continue
+            entries = apisports.af_game_player_entries(
+                self._af_box_score(gid, TTL_PLAYERS))
+            for e in entries:
+                if (e.get("team") or {}).get("id") != team_id:
+                    continue
+                st = apisports.af_player_statline(e)
+                if not st:
+                    continue
+                player = e.get("player") or {}
+                pid, name = player.get("id"), player.get("name")
+                if pid is None or not name:
+                    continue
+                slot = logs.get(pid)
+                if slot is None:
+                    slot = logs[pid] = {
+                        "pid": pid, "name": name, "entries": [],
+                        "entry0": e, "line0": st}
+                slot["entries"].append({"stats": _with_td(st)})
+        return results, logs
+
+    def _af_season_log(self, pid, meta):
+        """Full-season per-game entries for one player from the
+        season-scoped /players/statistics endpoint — the ONLY source
+        the Season window is ever built from. Entries without a game
+        ref are not per-game data (a season aggregate row cannot be
+        averaged into a per-game number) and are skipped; when no
+        per-game entries answer, the window is omitted (None)."""
+        raw = self._af().get("/players/statistics",
+                             {"player": pid, "season": meta["season"]},
+                             ttl=TTL_PLAYERS)
+        per_game = []
+        for e in raw or []:
+            gid = (e.get("game") or {}).get("id")
+            if not gid:
+                continue
+            st = apisports.af_player_statline(e)
+            if st:
+                per_game.append((gid, st))
+        if not per_game:
+            return None
+        per_game.sort(key=lambda t: t[0], reverse=True)
+        return [{"stats": _with_td(st)} for _gid, st in per_game]
+
+    def _fetch_pregame(self, game, meta):
+        teams = []
+        for side in ("away", "home"):
+            tid = meta[f"{side}_id"]
+            results, logs = (self._af_team_form(tid, meta)
+                             if tid is not None else ([], {}))
+
+            def rank(slot):
+                vals = [_af_rank(e["stats"])
+                        + 6 * (e["stats"].get("TD") or 0)
+                        for e in slot["entries"]]
+                return sum(vals) / len(vals) if vals else 0.0
+
+            leaders = []
+            ranked = sorted(logs.values(), key=rank, reverse=True)
+            for slot in ranked[:4]:
+                season_log = self._af_season_log(slot["pid"], meta)
+                windows = player_windows(slot["entries"], season_log,
+                                         FB_LEADER_LABELS)
+                leaders.append({
+                    "name": slot["name"],
+                    "position": apisports.af_player_position(
+                        slot["line0"], slot["entry0"]),
+                    "windows": windows,
+                    "window_rows": window_rows(windows),
+                })
+            teams.append({"side": side, "team": game[side],
+                          "abbr": game[f"{side}_abbr"],
+                          "leaders": leaders,
+                          "team_windows": team_windows(results)})
+        return _pregame_shell(game, "football", teams)
 
 
 class BasketballProvider(RealProviderMixin, SportProvider):
@@ -1644,6 +2008,137 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                         break
         return entries, {}
 
+    # -- pre-game windows ------------------------------------------------
+    def _bb_recent_finals(self, team_id, season):
+        """The team's finished games this season, most recent first
+        (game ids are chronological), from one /games call."""
+        raw = self._bb().get("/games", {"team": team_id,
+                                        "season": season},
+                             ttl=TTL_PLAYERS)
+        finals = []
+        for r in raw or []:
+            short = str((r.get("status") or {}).get("short")
+                        or "").upper()
+            if short in apisports.BB_FINAL:
+                finals.append(r)
+        finals.sort(key=lambda r: r.get("id") or 0, reverse=True)
+        return finals
+
+    def _bb_team_form(self, team_id, meta):
+        """(results, player logs) for one team — the basketball twin
+        of _af_team_form: results ride along on the /games entries;
+        logs come from crawling the last 10 finals' box scores (the
+        same cached crawl the props layer's history fallback uses).
+        """
+        finals = self._bb_recent_finals(team_id, meta["season"])
+        results = []
+        for r in finals:
+            teams_r = r.get("teams") or {}
+            scores = r.get("scores") or {}
+            home_total = apisports._int(
+                (scores.get("home") or {}).get("total"))
+            away_total = apisports._int(
+                (scores.get("away") or {}).get("total"))
+            if home_total is None or away_total is None:
+                continue
+            if (teams_r.get("home") or {}).get("id") == team_id:
+                results.append((home_total, away_total))
+            elif (teams_r.get("away") or {}).get("id") == team_id:
+                results.append((away_total, home_total))
+        logs = {}
+        for r in finals[:10]:
+            gid = r.get("id")
+            if not gid:
+                continue
+            entries = apisports.bb_game_player_entries(
+                self._bb_box_score(gid, TTL_PLAYERS))
+            for e in entries:
+                if (e.get("team") or {}).get("id") != team_id:
+                    continue
+                st = apisports.bb_player_statline(e)
+                if not st:
+                    continue
+                player = e.get("player") or {}
+                pid, name = player.get("id"), player.get("name")
+                if pid is None or not name:
+                    continue
+                slot = logs.get(pid)
+                if slot is None:
+                    slot = logs[pid] = {"pid": pid, "name": name,
+                                        "entries": []}
+                slot["entries"].append({"stats": st})
+        return results, logs
+
+    def _bb_season_log(self, pid, meta):
+        """Full-season per-game entries for one player — the ONLY
+        source the Season window is built from. Tries the same
+        season-scoped endpoint spellings as _bb_player_history
+        (minus its box-score crawl: crawl data is recent form, never
+        "Season"). A spelling is accepted only when it yields at
+        least 2 of the player's games: the "id" spelling can be read
+        as a GAME id and answer with one whole box score, and a
+        single stray game must never pose as a season."""
+        client = self._bb()
+        season = meta["season"]
+        attempts = [("/games/statistics/players",
+                     {"id": pid, "season": season})]
+        params = {"player": pid, "season": season}
+        if meta.get("league_id"):
+            params["league"] = meta["league_id"]
+        attempts.append(("/games/statistics/players", params))
+        attempts.append(("/players/statistics",
+                         {"id": pid, "season": season}))
+        attempts.append(("/players/statistics",
+                         {"player": pid, "season": season}))
+        for path, params in attempts:
+            raw = client.get(path, params, ttl=TTL_PLAYERS)
+            by_game = {}
+            for e in apisports.bb_game_player_entries(raw):
+                ep = e.get("player") or {}
+                if ep.get("id") is not None and ep.get("id") != pid:
+                    continue  # someone else's line — never ours
+                st = apisports.bb_player_statline(e)
+                if not st:
+                    continue
+                gid = (e.get("game") or {}).get("id")
+                if gid:
+                    by_game[gid] = st
+            if len(by_game) >= 2:
+                return [{"stats": by_game[g]}
+                        for g in sorted(by_game, reverse=True)]
+        return None
+
+    def _fetch_pregame(self, game, meta):
+        teams = []
+        for side in ("away", "home"):
+            tid = meta[f"{side}_id"]
+            results, logs = (self._bb_team_form(tid, meta)
+                             if tid is not None else ([], {}))
+
+            def rank(slot):
+                vals = [(e["stats"].get("Pts", 0)
+                         + e["stats"].get("Reb", 0)
+                         + e["stats"].get("Ast", 0))
+                        for e in slot["entries"]]
+                return sum(vals) / len(vals) if vals else 0.0
+
+            leaders = []
+            ranked = sorted(logs.values(), key=rank, reverse=True)
+            for slot in ranked[:4]:
+                season_log = self._bb_season_log(slot["pid"], meta)
+                windows = player_windows(slot["entries"], season_log,
+                                         BB_LEADER_LABELS)
+                leaders.append({
+                    "name": slot["name"], "position": "",
+                    "windows": windows,
+                    "window_rows": window_rows(windows),
+                })
+            teams.append({"side": side, "team": game[side],
+                          "abbr": game[f"{side}_abbr"],
+                          "leaders": leaders,
+                          "team_windows": team_windows(results)})
+        return _pregame_shell(game, "basketball", teams)
+
 
 def _bb_live_row(entry, line):
     """One Live Player Stats row from a normalized box-score line:
@@ -1781,6 +2276,13 @@ class AllSportsProvider:
         if g is None:
             return []
         return self.providers[g["sport"]].players_for_game(game_id)
+
+    def pregame(self, game_id):
+        g = self.game(game_id)
+        if g is None:
+            return None
+        fn = getattr(self.providers[g["sport"]], "pregame", None)
+        return fn(game_id) if fn else None
 
     def player(self, slug):
         for sport in PROVIDER_SPORT_ORDER:

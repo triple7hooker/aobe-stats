@@ -71,11 +71,93 @@ STRIPE_FOUNDING_YEARLY = os.environ.get(
     "AOBE_STRIPE_FOUNDING_YEARLY", "https://buy.stripe.com/9B66oH0jA41c2Su8pg0gw0a")
 SUPPORT_EMAIL = "thestandardgloryshop@gmail.com"
 
+# --- Durable database (Turso) -------------------------------------------
+# Render's free disk is ephemeral: every restart wipes the local SQLite
+# file, taking user accounts with it. When TURSO_DATABASE_URL is set,
+# the app stores everything in a Turso (libSQL) database that lives
+# outside Render, so restarts can no longer wipe accounts, visits or
+# ticket legs. Without the env vars it falls back to the local file
+# (local development and tests). The auth token lives ONLY in the
+# Render environment — never in code, chat or memory.
+TURSO_URL = os.environ.get("TURSO_DATABASE_URL", "").strip()
+TURSO_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
+
+
+class _TursoRow(tuple):
+    """sqlite3.Row stand-in over a libsql tuple row: supports index
+    access, column-name access, keys() and dict(row)."""
+
+    def __new__(cls, values, cols):
+        self = tuple.__new__(cls, values)
+        self._cols = cols
+        return self
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            key = self._cols.index(key)
+        return tuple.__getitem__(self, key)
+
+    def keys(self):
+        return list(self._cols)
+
+
+class _TursoCursor:
+    def __init__(self, cur):
+        self._cur = cur
+        self._cols = [d[0] for d in (cur.description or ())]
+        self.lastrowid = getattr(cur, "lastrowid", None)
+        self.rowcount = getattr(cur, "rowcount", -1)
+
+    def _wrap(self, row):
+        return None if row is None else _TursoRow(row, self._cols)
+
+    def fetchone(self):
+        return self._wrap(self._cur.fetchone())
+
+    def fetchall(self):
+        return [self._wrap(r) for r in self._cur.fetchall()]
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _TursoConn:
+    """Wraps a libsql connection with the sqlite3 surface app.py uses."""
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, sql, params=()):
+        try:
+            cur = self._raw.execute(sql, params)
+        except Exception as exc:
+            if "UNIQUE constraint" in str(exc):
+                raise sqlite3.IntegrityError(str(exc)) from exc
+            raise
+        return _TursoCursor(cur)
+
+    def commit(self):
+        self._raw.commit()
+
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
 
 def _db():
-    os.makedirs(DATA_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    if TURSO_URL:
+        import libsql
+        if TURSO_TOKEN:
+            conn = _TursoConn(libsql.connect(TURSO_URL,
+                                             auth_token=TURSO_TOKEN))
+        else:
+            conn = _TursoConn(libsql.connect(TURSO_URL))
+    else:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
     conn.execute(
         "CREATE TABLE IF NOT EXISTS users ("
         "id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, "
@@ -1061,6 +1143,10 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
   color:#44586e; text-transform: uppercase; margin-top: 2px; }
 .seaslab { color:#44586e; font-size: 13px; font-weight: 800; letter-spacing:.12em;
   text-transform: uppercase; margin-top: 10px; }
+.formlab { color:#44586e; font-size: 13px; font-weight: 800; letter-spacing:.12em;
+  text-transform: uppercase; margin: 14px 0 8px; }
+table.log td.winlab { color:#44586e; font-size: 13px; font-weight: 800;
+  letter-spacing:.06em; text-transform: uppercase; }
 .logwrap { background:#ffffff; border:1px solid #e3dcc8; border-radius: 16px;
   overflow:hidden; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
 table.log { width:100%; border-collapse: collapse; }
@@ -1371,6 +1457,53 @@ GAME = """<!doctype html>
   </div>
   {% endfor %}
 </div>
+
+{% if pregame and pregame.team_form %}
+<div class="formlab">Team scoring · points per game</div>
+<div class="logwrap">
+<table class="log">
+  <tr><th>Window</th><th>GP</th><th>{{ pregame.team_form.away_abbr }} For</th><th>Against</th><th>GP</th><th>{{ pregame.team_form.home_abbr }} For</th><th>Against</th></tr>
+  {% for r in pregame.team_form.rows %}
+  <tr>
+    <td>{{ r.label }}</td>
+    <td>{{ r.away_gp if r.away_gp is not none else '—' }}</td>
+    <td>{% if r.away_pf is not none %}<span class="lpnum">{{ r.away_pf }}</span>{% else %}—{% endif %}</td>
+    <td>{% if r.away_pa is not none %}<span class="lpnum">{{ r.away_pa }}</span>{% else %}—{% endif %}</td>
+    <td>{{ r.home_gp if r.home_gp is not none else '—' }}</td>
+    <td>{% if r.home_pf is not none %}<span class="lpnum">{{ r.home_pf }}</span>{% else %}—{% endif %}</td>
+    <td>{% if r.home_pa is not none %}<span class="lpnum">{{ r.home_pa }}</span>{% else %}—{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+<p class="factnote">From games already played this season — the season window is every game so far, and GP is the games behind each number.</p>
+{% endif %}
+
+{% if pregame %}
+{% set leader_teams = pregame.teams | selectattr('has_leaders') | list %}
+{% if leader_teams %}
+<h3 class="block">Player leaders · season &amp; recent form</h3>
+{% for t in leader_teams %}
+<div class="propteam">{{ t.team }} · {{ t.abbr }}</div>
+<div class="logwrap">
+<table class="log">
+  <tr><th>Player</th><th>Window</th>{% for _label, header in pregame.columns %}<th>{{ header }}</th>{% endfor %}<th>GP</th></tr>
+  {% for p in t.leaders %}
+  {% for w in p.window_rows %}
+  <tr>
+    {% if loop.first %}<td rowspan="{{ p.window_rows | length }}">{{ p.name }}{% if p.position %} <span class="lppos">{{ p.position }}</span>{% endif %}</td>{% endif %}
+    <td class="winlab">{{ w.label }}</td>
+    {% for label, _header in pregame.columns %}<td>{% if w.avgs[label] is not none %}<span class="lpnum">{{ w.avgs[label] }}</span>{% else %}—{% endif %}</td>{% endfor %}
+    <td>{{ w.gp if w.gp is not none else '—' }}</td>
+  </tr>
+  {% endfor %}
+  {% endfor %}
+</table>
+</div>
+{% endfor %}
+<p class="factnote">Per-game averages from games already played. A player with no games in a window shows nothing for that window. Facts from the feed, not a prediction.</p>
+{% endif %}
+{% endif %}
 
 {% if g.live_players %}
 <h3 class="block">{{ 'Live Player Stats' if g.status == 'live' else 'Player Stats' }}{% if g.status == 'live' %} · as it happens{% endif %}</h3>
@@ -2004,6 +2137,7 @@ def game_page(game_id):
         return redirect(f"{url_for('home')}?sport={g['sport']}")
     players = provider.players_for_game(game_id)
     _annotate_prop_moves(players, game_id)
+    pregame = provider.pregame(game_id)
     if g.get("live_players"):
         # A Live Player Stats row links to the player's prop choices
         # only when that player actually has a page (a props-layer
@@ -2027,7 +2161,7 @@ def game_page(game_id):
         GAME, g=g, mv=movement(g), stat_labels=labels,
         league_name=LEAGUE_NAMES.get(g["league"], g["league"]),
         prop_groups=prop_groups, hist=history_rows(g),
-        charts=line_charts(g),
+        charts=line_charts(g), pregame=pregame,
     )
 
 
