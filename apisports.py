@@ -617,15 +617,267 @@ def _rate_label(value):
 # "final" rendering, so a demotion is invisible downstream: the
 # board badge, the game page, live-player tracking and My Ticket
 # leg verdicts all key off the normalized status alone.
+# All three trackers are mirrored into the app's durable store so
+# their timers survive host restarts — see "Guard-state
+# persistence" below, right after the snapshot tracker.
 STALE_LIVE_MAX_AGE = {"basketball": 4 * 3600, "football": 5 * 3600}
 STALE_LIVE_FROZEN_SPAN = 15 * 60  # seconds of identical snapshots
 
 _live_seen = {}  # (api, game id) -> [snapshot, first_seen_epoch]
 
 
+# ---------------------------------------------------------------------------
+# Guard-state persistence. The three stale-guard trackers
+# (_live_seen, _clock_seen / _clock_ever, _noclock_seen) live in
+# module memory, and the host (Render free tier) restarts/sleeps
+# the service often enough that a restart mid-game used to reset
+# every timer — a clock-less zombie spanning a restart escaped
+# the 60-minute no-clock window again and again (Dec 12, 2026:
+# Boston University vs Maine flagged at 12:47, St. Bonaventure
+# vs Temple still "live" an hour later, with a 55-second page
+# load in between pointing at a service restart). The trackers
+# are therefore mirrored into the app's durable store: the same
+# Turso (libSQL) database app.py keeps accounts in when
+# TURSO_DATABASE_URL is set — read from the same env vars, so no
+# app.py change is needed — or a SQLite file named by
+# AOBE_GUARD_STATE_DB (tests / local runs). With neither
+# configured there is no durable store to write to (app.py's own
+# local fallback file is wiped by the same restart), and the
+# guards behave exactly as before: in-memory only.
+#
+# One row per tracked game in guard_state; payload is JSON of
+# the key's combined tracker state:
+#   {"live": [snapshot, first_seen] | null,
+#    "clock": [[period, clock], last_change, armed] | null,
+#    "noclock": [first_live, period, period_since] | null,
+#    "ever": bool}
+# Writes happen only when a tracked value actually changes
+# (first sighting, a snapshot/pair/period change, a clock first
+# seen, a forget) — a steady poll writes nothing. Rows are
+# deleted when a game leaves the live slate (_forget_live),
+# when a key's combined state empties, and at load time when a
+# row is over a day old (a game the feed dropped without ever
+# reporting it final), so the table stays roughly the size of
+# the live slate. Any store failure drops silently to in-memory
+# behavior and is retried only after a cooldown — persistence
+# must never break game mapping.
+# ---------------------------------------------------------------------------
+
+_GUARD_TABLE_DDL = (
+    "CREATE TABLE IF NOT EXISTS guard_state ("
+    "api TEXT NOT NULL, game_id TEXT NOT NULL, "
+    "payload TEXT NOT NULL, updated_at REAL NOT NULL, "
+    "PRIMARY KEY (api, game_id))")
+_GUARD_PRUNE_AGE = 24 * 3600   # rows untouched this long are dropped
+_GUARD_RETRY_SPAN = 300        # seconds before retrying a failed store
+
+_guard_loaded = False          # persisted state hydrated this process
+_guard_dirty = set()           # keys whose row needs an upsert/delete
+_guard_forgotten = set()       # keys whose row needs a delete
+_guard_retry_at = 0.0          # wall-clock: no store attempts before
+
+
+def _guard_store_configured():
+    return bool(os.environ.get("TURSO_DATABASE_URL", "").strip()
+                or os.environ.get("AOBE_GUARD_STATE_DB", "").strip())
+
+
+def _guard_connect():
+    """A fresh connection to the durable store with the sqlite3
+    surface (execute/commit/close), or None when no store is
+    configured. Raises on a configured-but-broken store; callers
+    treat that as "fall back to memory"."""
+    url = os.environ.get("TURSO_DATABASE_URL", "").strip()
+    if url:
+        import libsql
+        token = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
+        if token:
+            return libsql.connect(url, auth_token=token)
+        return libsql.connect(url)
+    path = os.environ.get("AOBE_GUARD_STATE_DB", "").strip()
+    if path:
+        import sqlite3
+        os.makedirs(os.path.dirname(os.path.abspath(path)),
+                    exist_ok=True)
+        return sqlite3.connect(path)
+    return None
+
+
+def _guard_state_of(key):
+    """The combined persistable state for one key, or None when
+    the key is tracked nowhere (its row should not exist)."""
+    live = _live_seen.get(key)
+    clock = _clock_seen.get(key)
+    noclock = _noclock_seen.get(key)
+    ever = key in _clock_ever
+    if live is None and clock is None and noclock is None and not ever:
+        return None
+    return {"live": live, "clock": clock, "noclock": noclock,
+            "ever": ever}
+
+
+def _guard_decode(payload):
+    """JSON payload -> tracker state with tuples restored: the
+    snapshot and clock-pair comparisons are tuple equality, and a
+    JSON round trip would otherwise hand back lists that never
+    compare equal to the tuples the mappers build."""
+    state = json.loads(payload)
+    live = state.get("live")
+    if live is not None:
+        live = [tuple(live[0]), live[1]]
+    clock = state.get("clock")
+    if clock is not None:
+        clock = [tuple(clock[0]), clock[1], bool(clock[2])]
+    noclock = state.get("noclock")
+    if noclock is not None:
+        noclock = [noclock[0], noclock[1], noclock[2]]
+    return live, clock, noclock, bool(state.get("ever"))
+
+
+def _guard_id_back(text):
+    """Persisted game ids are TEXT; the trackers key on the raw
+    id the payload carried (an int for both APIs)."""
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return text
+
+
+def _guard_hydrate():
+    """Load persisted tracker state once per process, on first
+    guard use. Rows older than a day are pruned instead of
+    loaded (their games are long gone). Any failure leaves the
+    in-memory trackers as they are and starts the retry
+    cooldown."""
+    global _guard_loaded, _guard_retry_at
+    if _guard_loaded:
+        return
+    _guard_loaded = True
+    if not _guard_store_configured() or time.time() < _guard_retry_at:
+        return
+    conn = None
+    try:
+        conn = _guard_connect()
+        if conn is None:
+            return
+        conn.execute(_GUARD_TABLE_DDL)
+        rows = conn.execute(
+            "SELECT api, game_id, payload, updated_at "
+            "FROM guard_state").fetchall()
+        cutoff = time.time() - _GUARD_PRUNE_AGE
+        pruned = False
+        for api, game_id, payload, updated_at in rows:
+            if updated_at is not None and updated_at < cutoff:
+                conn.execute(
+                    "DELETE FROM guard_state WHERE api = ? "
+                    "AND game_id = ?", (api, game_id))
+                pruned = True
+                continue
+            try:
+                live, clock, noclock, ever = _guard_decode(payload)
+            except Exception:
+                continue
+            key = (api, _guard_id_back(game_id))
+            with _LOCK:
+                if live is not None:
+                    _live_seen.setdefault(key, live)
+                if clock is not None:
+                    _clock_seen.setdefault(key, clock)
+                if noclock is not None:
+                    _noclock_seen.setdefault(key, noclock)
+                if ever:
+                    _clock_ever.add(key)
+        if pruned:
+            conn.commit()
+    except Exception as exc:
+        _guard_retry_at = time.time() + _GUARD_RETRY_SPAN
+        print(f"[aobe-stats] guard state load failed "
+              f"({exc.__class__.__name__}); continuing in-memory",
+              flush=True)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _guard_flush():
+    """Write through every tracker change since the last flush.
+    State is snapshotted under the lock; the DB I/O itself
+    happens outside it. A key whose combined state has emptied
+    loses its row. Failures are silent (in-memory behavior
+    continues) and start the retry cooldown."""
+    global _guard_retry_at
+    if not _guard_dirty and not _guard_forgotten:
+        return
+    with _LOCK:
+        forgotten = list(_guard_forgotten)
+        pending = {key: _guard_state_of(key) for key in _guard_dirty}
+        _guard_dirty.clear()
+        _guard_forgotten.clear()
+    if not _guard_store_configured() or time.time() < _guard_retry_at:
+        return
+    conn = None
+    try:
+        conn = _guard_connect()
+        if conn is None:
+            return
+        conn.execute(_GUARD_TABLE_DDL)
+        now = time.time()
+        for api, game_id in forgotten:
+            conn.execute(
+                "DELETE FROM guard_state WHERE api = ? "
+                "AND game_id = ?", (api, str(game_id)))
+        for (api, game_id), state in pending.items():
+            if state is None:
+                conn.execute(
+                    "DELETE FROM guard_state WHERE api = ? "
+                    "AND game_id = ?", (api, str(game_id)))
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO guard_state "
+                    "(api, game_id, payload, updated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (api, str(game_id), json.dumps(state), now))
+        conn.commit()
+    except Exception as exc:
+        _guard_retry_at = time.time() + _GUARD_RETRY_SPAN
+        print(f"[aobe-stats] guard state save failed "
+              f"({exc.__class__.__name__}); continuing in-memory",
+              flush=True)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _guard_mark(key):
+    _guard_dirty.add(key)
+
+
+def _reset_guard_state():
+    """Drop every in-memory tracker (persisted rows are kept),
+    so the next guard call rehydrates from the store. This is
+    exactly what a host restart does to the process; the test
+    suite uses it to prove the timers survive one."""
+    global _guard_loaded
+    with _LOCK:
+        _live_seen.clear()
+        _clock_seen.clear()
+        _noclock_seen.clear()
+        _clock_ever.clear()
+        _guard_dirty.clear()
+        _guard_forgotten.clear()
+    _guard_loaded = False
+
+
 def _stale_live(api, game_id, sport, start_ts, snapshot, now=None):
     """True when a feed-live game should be demoted to final.
     `now` is epoch seconds (injectable for tests)."""
+    _guard_hydrate()
     now = time.time() if now is None else now
     start = None
     if start_ts is not None:
@@ -633,26 +885,44 @@ def _stale_live(api, game_id, sport, start_ts, snapshot, now=None):
             start = float(start_ts)
         except (TypeError, ValueError):
             start = None
+    key = (api, game_id)
     if start is not None:
-        _live_seen.pop((api, game_id), None)
+        if _live_seen.pop(key, None) is not None:
+            _guard_mark(key)
+            _guard_flush()
         max_age = STALE_LIVE_MAX_AGE.get(sport)
         return max_age is not None and (now - start) > max_age
-    key = (api, game_id)
+    changed = False
     with _LOCK:
         seen = _live_seen.get(key)
         if seen is None or seen[0] != snapshot:
             _live_seen[key] = [snapshot, now]
-            return False
-        return (now - seen[1]) >= STALE_LIVE_FROZEN_SPAN
+            changed = True
+            result = False
+        else:
+            result = (now - seen[1]) >= STALE_LIVE_FROZEN_SPAN
+    if changed:
+        _guard_mark(key)
+        _guard_flush()
+    return result
 
 
 def _forget_live(api, game_id):
     """Drop frozen-snapshot tracking for a game the feed no longer
-    reports as live (finished or not started): nothing to guard."""
-    _live_seen.pop((api, game_id), None)
-    _clock_seen.pop((api, game_id), None)
-    _noclock_seen.pop((api, game_id), None)
-    _clock_ever.discard((api, game_id))
+    reports as live (finished or not started): nothing to guard.
+    The persisted row goes with it, so the table cannot grow."""
+    _guard_hydrate()
+    key = (api, game_id)
+    had = (key in _live_seen or key in _clock_seen
+           or key in _noclock_seen or key in _clock_ever)
+    _live_seen.pop(key, None)
+    _clock_seen.pop(key, None)
+    _noclock_seen.pop(key, None)
+    _clock_ever.discard(key)
+    if had:
+        _guard_dirty.discard(key)
+        _guard_forgotten.add(key)
+        _guard_flush()
 
 
 # Clock-keyed demotion: how long a (period, clock) pair may stay
@@ -686,19 +956,27 @@ def _clock_stale(api, game_id, sport, period, clock, now=None):
     clock the rule stays armed, so a pair like ("HT", None) — the
     feed blanks the timer at halftime — still demotes when frozen.
     `now` is epoch seconds (injectable for tests)."""
+    _guard_hydrate()
     now = time.time() if now is None else now
     pair = (period, clock)
     key = (api, game_id)
+    changed = False
     with _LOCK:
         seen = _clock_seen.get(key)
         armed = (seen[2] if seen else False) or clock is not None
         if seen is None or seen[0] != pair:
             _clock_seen[key] = [pair, now, armed]
-            return False
-        if not armed:
-            return False
-        span = STALE_CLOCK_FROZEN_SPAN.get(sport)
-        return span is not None and (now - seen[1]) >= span
+            changed = True
+            result = False
+        elif not armed:
+            result = False
+        else:
+            span = STALE_CLOCK_FROZEN_SPAN.get(sport)
+            result = span is not None and (now - seen[1]) >= span
+    if changed:
+        _guard_mark(key)
+        _guard_flush()
+    return result
 
 
 # No-clock demotion, for a game the feed has NEVER shown a clock
@@ -748,29 +1026,43 @@ def _noclock_stale(api, game_id, sport, period, clock, now=None):
     at any poll retires the rule for the game; a period change
     restarts the period timer. `now` is epoch seconds
     (injectable for tests)."""
+    _guard_hydrate()
     now = time.time() if now is None else now
     key = (api, game_id)
+    changed = False
     with _LOCK:
         if clock is not None:
+            if key not in _clock_ever or key in _noclock_seen:
+                changed = True
             _clock_ever.add(key)
             _noclock_seen.pop(key, None)
-            return False
-        if key in _clock_ever:
-            return False
-        seen = _noclock_seen.get(key)
-        if seen is None:
-            _noclock_seen[key] = [now, period, now]
-            return False
-        if period != seen[1]:
-            seen[1] = period
-            seen[2] = now
-        cap = STALE_NOCLOCK_MAX_LIVE.get(sport)
-        if cap is not None and (now - seen[0]) >= cap:
-            return True
-        if period in CLOSING_PERIODS:
-            return False
-        span = STALE_NOCLOCK_PERIOD_SPAN.get(sport)
-        return span is not None and (now - seen[2]) >= span
+            result = False
+        elif key in _clock_ever:
+            result = False
+        else:
+            seen = _noclock_seen.get(key)
+            if seen is None:
+                _noclock_seen[key] = [now, period, now]
+                changed = True
+                result = False
+            else:
+                if period != seen[1]:
+                    seen[1] = period
+                    seen[2] = now
+                    changed = True
+                cap = STALE_NOCLOCK_MAX_LIVE.get(sport)
+                if cap is not None and (now - seen[0]) >= cap:
+                    result = True
+                elif period in CLOSING_PERIODS:
+                    result = False
+                else:
+                    span = STALE_NOCLOCK_PERIOD_SPAN.get(sport)
+                    result = (span is not None
+                              and (now - seen[2]) >= span)
+    if changed:
+        _guard_mark(key)
+        _guard_flush()
+    return result
 
 
 # ---------------------------------------------------------------------------
