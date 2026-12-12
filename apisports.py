@@ -590,6 +590,18 @@ def _rate_label(value):
 #             detail/clock) snapshot has not changed across
 #             observations spanning 15+ minutes while the feed
 #             still says live.
+#   clock:    the (period, clock) pair has not changed for 45+
+#             minutes (football) / 35+ minutes (basketball) while
+#             the feed still says live — even if the score or other
+#             fields kept changing. Seen live Dec 11, 2026: Mercer
+#             @ Montana State sat at "Halftime" for ~an hour while
+#             the feed dribbled odds/score changes that kept
+#             resetting the snapshot fallback. A real halftime is
+#             ~20 minutes, so a clock frozen well past that means
+#             the feed lost the game. The rule only arms for a game
+#             the feed has shown a clock for at least once: a feed
+#             that never reports a clock is governed by the other
+#             two rules alone (a changing score there stays live).
 # A feed that later reports the game finished maps to the identical
 # "final" rendering, so a demotion is invisible downstream: the
 # board badge, the game page, live-player tracking and My Ticket
@@ -627,6 +639,53 @@ def _forget_live(api, game_id):
     """Drop frozen-snapshot tracking for a game the feed no longer
     reports as live (finished or not started): nothing to guard."""
     _live_seen.pop((api, game_id), None)
+    _clock_seen.pop((api, game_id), None)
+
+
+# Clock-keyed demotion: how long a (period, clock) pair may stay
+# frozen while the feed still claims live before the game is
+# demoted. Safely past a real halftime in each sport.
+STALE_CLOCK_FROZEN_SPAN = {"football": 45 * 60, "basketball": 35 * 60}
+
+_clock_seen = {}  # (api, game id) -> [pair, last_change_epoch, armed]
+
+
+def _clock_pair(status_obj):
+    """(period, clock) from a raw status object. Period is the short
+    status code ("Q3", "HT"); clock is the timer as a string, or
+    None when the feed reports no timer (missing/empty)."""
+    status = status_obj or {}
+    period = str(status.get("short") or "").upper() or None
+    timer = status.get("timer")
+    if timer is None or (isinstance(timer, str) and not timer.strip()):
+        clock = None
+    else:
+        clock = str(timer)
+    return period, clock
+
+
+def _clock_stale(api, game_id, sport, period, clock, now=None):
+    """True when a feed-live game's (period, clock) pair has been
+    frozen past the sport's span — regardless of score or any other
+    field changing meanwhile. Any change to period OR clock resets
+    the timer. A game the feed has never shown a clock for is never
+    demoted by this rule (armed stays False); once any poll shows a
+    clock the rule stays armed, so a pair like ("HT", None) — the
+    feed blanks the timer at halftime — still demotes when frozen.
+    `now` is epoch seconds (injectable for tests)."""
+    now = time.time() if now is None else now
+    pair = (period, clock)
+    key = (api, game_id)
+    with _LOCK:
+        seen = _clock_seen.get(key)
+        armed = (seen[2] if seen else False) or clock is not None
+        if seen is None or seen[0] != pair:
+            _clock_seen[key] = [pair, now, armed]
+            return False
+        if not armed:
+            return False
+        span = STALE_CLOCK_FROZEN_SPAN.get(sport)
+        return span is not None and (now - seen[1]) >= span
 
 
 # ---------------------------------------------------------------------------
@@ -674,9 +733,12 @@ def map_af_game(raw, league_name, now=None):
     if status == "live":
         snap = (_int((scores.get("home") or {}).get("total")),
                 _int((scores.get("away") or {}).get("total")), detail)
+        period, clock = _clock_pair(gobj.get("status"))
         if _stale_live("af", gobj.get("id"), "football",
                        (gobj.get("date") or {}).get("timestamp"),
-                       snap, now=now):
+                       snap, now=now) or _clock_stale(
+                           "af", gobj.get("id"), "football",
+                           period, clock, now=now):
             status, detail = "final", "Final"
     else:
         _forget_live("af", gobj.get("id"))
@@ -1216,8 +1278,11 @@ def map_bb_game(raw, league_name, code_table=None, now=None):
     if status == "live":
         snap = (_int((scores.get("home") or {}).get("total")),
                 _int((scores.get("away") or {}).get("total")), detail)
+        period, clock = _clock_pair(raw.get("status"))
         if _stale_live("bb", raw.get("id"), "basketball",
-                       raw.get("timestamp"), snap, now=now):
+                       raw.get("timestamp"), snap, now=now) or \
+                _clock_stale("bb", raw.get("id"), "basketball",
+                             period, clock, now=now):
             status, detail = "final", "Final"
     else:
         _forget_live("bb", raw.get("id"))
