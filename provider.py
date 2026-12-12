@@ -56,6 +56,7 @@ from apisports import (
     TTL_LIVE,
     TTL_LIVE_PLAYERS,
     TTL_ODDS,
+    TTL_ODDS_LIVE,
     TTL_PLAYERS,
     TTL_SLATE,
 )
@@ -1063,7 +1064,7 @@ class RealProviderMixin:
     def _fetch_stats(self, game, meta):
         return None
 
-    def _fetch_lines(self, game, meta):
+    def _fetch_lines(self, game, meta, ttl=TTL_ODDS):
         return None, None
 
     def _fetch_injuries(self, game, meta):
@@ -1148,9 +1149,13 @@ class RealProviderMixin:
             if stats:
                 g["stats"] = stats
             marks["stats"] = now
-        if now - marks.get("odds", 0) > TTL_ODDS:
+        # Live lines move fast: a live game's odds re-poll every
+        # TTL_ODDS_LIVE (60s) instead of the 5-minute pre-game
+        # cadence, so line snapshots land while the game is on.
+        odds_ttl = TTL_ODDS_LIVE if live else TTL_ODDS
+        if now - marks.get("odds", 0) > odds_ttl:
             try:
-                spread, total = self._fetch_lines(g, meta)
+                spread, total = self._fetch_lines(g, meta, ttl=odds_ttl)
             except Exception:
                 spread, total = None, None
             if spread is not None and total is not None:
@@ -1169,7 +1174,7 @@ class RealProviderMixin:
                 pass
             marks["inj"] = now
         # This game's own box-score lines (Live Player Stats). Live
-        # games refresh on the short player TTL so the 45-second page
+        # games refresh on the short player TTL so the 20-second page
         # reload shows movement; finals are static, so they check
         # rarely. A failed fetch leaves any earlier lines in place.
         if now - marks.get("players", 0) > (TTL_LIVE_PLAYERS if live
@@ -1335,8 +1340,8 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return apisports.map_af_team_stats(
             raw, meta["home_id"], meta["away_id"], minutes)
 
-    def _fetch_lines(self, game, meta):
-        raw = self._af().get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
+    def _fetch_lines(self, game, meta, ttl=TTL_ODDS):
+        raw = self._af().get("/odds", {"game": game["id"]}, ttl=ttl)
         if raw is None:
             return None, None
         return apisports.parse_soccer_style_lines(raw)
@@ -1772,12 +1777,12 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         return apisports.map_bb_team_stats(
             raw, meta["home_id"], meta["away_id"])
 
-    def _fetch_lines(self, game, meta):
+    def _fetch_lines(self, game, meta, ttl=TTL_ODDS):
         # Game ids ARE API-Basketball v1 ids now (both leagues), so
         # the v1 odds endpoint answers directly — no cross-product
         # team-name matching, and no call to the v2 host.
         raw = self._bb().get("/odds", {"game": game["id"]},
-                             ttl=TTL_ODDS)
+                             ttl=ttl)
         return apisports.parse_soccer_style_lines(raw) \
             if raw else (None, None)
 

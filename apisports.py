@@ -103,6 +103,13 @@ TTL_SLATE = 300        # a slate with nothing live (5 min)
 TTL_GAME_STATS = 60    # team statistics for one game
 TTL_LIVE_PLAYERS = 60  # one game's player box score while it is live
 TTL_ODDS = 300         # odds for one game (5 min) — the snapshot cadence
+TTL_ODDS_LIVE = 60     # odds for a LIVE game (1 min): lines move fast
+                       # in play, so live odds poll on the same 60s
+                       # cadence as live team stats and box scores.
+                       # Bounded cost: odds fetches are demand-driven
+                       # (only when a game page renders) and cached
+                       # per game, so one live game costs at most ~60
+                       # odds requests/hour however many people watch.
 TTL_INJURIES = 900     # injuries (15 min)
 TTL_PLAYERS = 900      # player logs / season stats (15 min)
 

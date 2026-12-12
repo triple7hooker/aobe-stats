@@ -689,13 +689,20 @@ def _esc(text):
             .replace(">", "&gt;"))
 
 
-def _svg_line_chart(values, fmt):
-    """Inline SVG sparkline of a line's recorded history — the
-    Kalshi signature: a gold line on the white card, the opening
-    point in blue and the current point in gold, each labeled with
-    its value. Hand-rolled SVG, no JS libraries. '' unless there
-    are 2+ usable points: a chart is drawn only from real recorded
-    snapshots, never interpolated or projected."""
+def _svg_line_chart(values, fmt, hero=False):
+    """Inline SVG chart of a line's recorded history — the Kalshi
+    signature: a gold line on the white card, the opening point in
+    blue and the current point in gold, each labeled with its value.
+    Hand-rolled SVG, no JS libraries. '' unless there are 2+ usable
+    points: a chart is drawn only from real recorded snapshots,
+    never interpolated or projected.
+
+    hero=True draws the hawk-eye cut for the game page's Line
+    movement cards (owner direction, Dec 11, 2026): a 640x168
+    canvas that renders ~150px tall at full card width, a 4px
+    stroke, and big end dots and labels — readable in one look.
+    The default cut is the prop chart, also enlarged: 480x118,
+    3px stroke."""
     pts = []
     for v in values or []:
         try:
@@ -704,8 +711,14 @@ def _svg_line_chart(values, fmt):
             continue
     if len(pts) < 2:
         return ""
-    w, h = 300, 92
-    pad_x, top, bottom = 12, 20, 16
+    if hero:
+        w, h = 640, 168
+        pad_x, top, bottom = 16, 36, 14
+        stroke, r_open, r_now, font, label_y = 4, 7, 8, 18, 24
+    else:
+        w, h = 480, 118
+        pad_x, top, bottom = 14, 28, 12
+        stroke, r_open, r_now, font, label_y = 3, 5.5, 6, 14, 18
     lo, hi = min(pts), max(pts)
     if hi == lo:
         hi = lo + 1.0
@@ -718,35 +731,75 @@ def _svg_line_chart(values, fmt):
         f'aria-label="Line movement chart" '
         f'style="width:100%;height:auto;display:block">'
         f'<polyline points="{coords}" fill="none" stroke="#e6a817" '
-        f'stroke-width="2.5" stroke-linejoin="round" '
+        f'stroke-width="{stroke}" stroke-linejoin="round" '
         f'stroke-linecap="round"/>'
-        f'<circle cx="{xs[0]:.1f}" cy="{ys[0]:.1f}" r="4.5" '
-        f'fill="#0a7cff" stroke="#ffffff" stroke-width="1.5"/>'
-        f'<circle cx="{xs[-1]:.1f}" cy="{ys[-1]:.1f}" r="5" '
-        f'fill="#ffc933" stroke="#b97e00" stroke-width="1.5"/>'
-        f'<text x="{xs[0]:.1f}" y="12" font-size="11" font-weight="700" '
+        f'<circle cx="{xs[0]:.1f}" cy="{ys[0]:.1f}" r="{r_open}" '
+        f'fill="#0a7cff" stroke="#ffffff" stroke-width="2"/>'
+        f'<circle cx="{xs[-1]:.1f}" cy="{ys[-1]:.1f}" r="{r_now}" '
+        f'fill="#ffc933" stroke="#b97e00" stroke-width="2"/>'
+        f'<text x="{xs[0]:.1f}" y="{label_y}" font-size="{font}" '
+        f'font-weight="800" '
         f'fill="#44586e">Opened {_esc(fmt(pts[0]))}</text>'
-        f'<text x="{xs[-1]:.1f}" y="12" font-size="11" font-weight="700" '
+        f'<text x="{xs[-1]:.1f}" y="{label_y}" font-size="{font}" '
+        f'font-weight="800" '
         f'fill="#44586e" text-anchor="end">Now {_esc(fmt(pts[-1]))}</text>'
         f'</svg>')
 
 
 def line_charts(g):
-    """Movement charts for the game page, drawn from the game's own
-    snapshot history (g['line_history']). Each series charts only
-    with 2+ recorded snapshots; with less, the page keeps the
-    Opened/Now meter and the 'was' text, and no chart is drawn."""
+    """Hero movement charts for the game page, drawn from the game's
+    own snapshot history (g['line_history']). Each series charts
+    only with 2+ recorded snapshots; with less, the page keeps the
+    big-number Opened/Now treatment and the 'was' text, and no
+    chart is drawn."""
     hist = g.get("line_history") or []
     if len(hist) < 2:
         return {"spread": "", "total": ""}
     return {
         "spread": _svg_line_chart(
             [s.get("spread") for s in hist],
-            lambda v: fmt_spread(g, v)),
+            lambda v: fmt_spread(g, v), hero=True),
         "total": _svg_line_chart(
             [s.get("total") for s in hist],
-            lambda v: f"O/U {v:g}"),
+            lambda v: f"O/U {v:g}", hero=True),
     }
+
+
+def latest_moves(g):
+    """The last 3 recorded changes per market from the game's own
+    snapshot history, newest first: [{when, text}] with Denver
+    times. A snapshot is appended when either market moves, so a
+    market's own changes are the points where ITS value differs
+    from the previous snapshot — only real recorded moves, never
+    interpolated. An empty list means that market has not moved in
+    the recorded history; the template says so plainly."""
+    hist = g.get("line_history") or []
+    out = {"spread": [], "total": []}
+    if len(hist) < 2:
+        return out
+    prev = hist[0]
+    for snap in hist[1:]:
+        try:
+            when = datetime.fromisoformat(
+                snap["ts"]).astimezone(DENVER).strftime("%-I:%M %p")
+        except Exception:
+            when = ""
+        s_prev, s_cur = prev.get("spread"), snap.get("spread")
+        if s_prev is not None and s_cur is not None and s_cur != s_prev:
+            out["spread"].append({
+                "when": when,
+                "text": f"{fmt_spread(g, s_prev)} → {fmt_spread(g, s_cur)}",
+            })
+        t_prev, t_cur = prev.get("total"), snap.get("total")
+        if t_prev is not None and t_cur is not None and t_cur != t_prev:
+            out["total"].append({
+                "when": when,
+                "text": f"{t_prev:g} → {t_cur:g}",
+            })
+        prev = snap
+    out["spread"] = out["spread"][-3:][::-1]
+    out["total"] = out["total"][-3:][::-1]
+    return out
 
 
 def _leg_current_line(game_id, leg, players_cache):
@@ -885,6 +938,7 @@ def movement(game):
             "open_pct": pct(s_open, -12, 12),
             "now_pct": pct(s_now, -12, 12),
             "text": s_text,
+            "delta": f"{abs(s_delta):g}",
             "arrow": "▲" if s_now > s_open else "▼" if s_now < s_open else "",
         },
         "total": {
@@ -893,6 +947,7 @@ def movement(game):
             "open_pct": pct(t_open, t_open - 10, t_open + 10),
             "now_pct": pct(t_now, t_open - 10, t_open + 10),
             "text": t_text,
+            "delta": f"{abs(t_delta):g}",
             "arrow": "▲" if t_now > t_open else "▼" if t_now < t_open else "",
         },
     }
@@ -1030,6 +1085,26 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
    leads, its movement since open rides beside it. */
 .chartbox { margin-top: 12px; border-top: 1px solid #eee7d3; padding-top: 10px; }
 .propchart { margin-top: 10px; border-top: 1px solid #eee7d3; padding-top: 8px; }
+
+/* Hawk-eye line movement (owner direction, Dec 11, 2026): the
+   current line as one big number over the full-width hero chart,
+   with the latest recorded moves listed under it — everything
+   readable in a single look, no squinting. */
+.bignow { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap;
+  margin-top: 8px; }
+.bignum { font-size: 34px; font-weight: 900; color:#16283f; line-height: 1.1; }
+.bigdelta { font-size: 18px; font-weight: 900; color:#b97e00; }
+.bigopen { font-size: 15px; font-weight: 700; color:#44586e; margin-top: 2px; }
+.moves { margin-top: 12px; border-top: 1px solid #eee7d3; padding-top: 10px; }
+.moveslab { font-size: 13px; font-weight: 900; letter-spacing:.12em;
+  text-transform: uppercase; color:#0a7cff; margin-bottom: 6px; }
+.moverow { display:flex; gap:12px; font-size: 16px; padding: 3px 0; }
+.movewhen { font-weight: 800; color:#44586e; min-width: 86px; }
+.movetext { font-weight: 800; color:#16283f; }
+.movesnone { font-size: 15px; font-weight: 700; color:#44586e; }
+.propnow { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap;
+  margin-bottom: 6px; }
+.propnownum { font-size: 26px; font-weight: 900; color:#16283f; }
 .linestrip { display:flex; gap:12px; margin-bottom: 14px; }
 .linecell { flex:1; background:#ffffff; border:1px solid #e3dcc8;
   border-top: 4px solid #ffc933; border-radius: 16px; padding: 12px 10px 10px;
@@ -1385,7 +1460,7 @@ GAME = """<!doctype html>
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ g.away }} vs {{ g.home }} — AOBE Stats</title>
-{% if g.status == 'live' %}<meta http-equiv="refresh" content="45">{% endif %}
+{% if g.status == 'live' %}<meta http-equiv="refresh" content="20">{% endif %}
 <style>""" + BASE_CSS + """</style></head>
 <body>
 """ + HEADER + """
@@ -1586,6 +1661,8 @@ GAME = """<!doctype html>
 <h3 class="block">Line movement</h3>
 <div class="move">
   <div class="ttl">Spread</div>
+  <div class="bignow"><span class="bignum">{{ mv.spread.now_label }}</span>{% if mv.spread.arrow %}<span class="bigdelta">{{ mv.spread.arrow }} {{ mv.spread.delta }} since open</span>{% endif %}</div>
+  <div class="bigopen">Opened {{ mv.spread.open_label }}</div>
   <div class="vals"><span>Opened <b>{{ mv.spread.open_label }}</b></span>
     <span>Now <b>{{ mv.spread.now_label }}</b></span></div>
   <div class="track"><div class="zero"></div>
@@ -1596,9 +1673,19 @@ GAME = """<!doctype html>
     <span><span class="dot g"></span>Current</span></div>
   <div class="note">{{ mv.spread.text }}</div>
   {% if charts and charts.spread %}<div class="chartbox">{{ charts.spread|safe }}</div>{% endif %}
+  <div class="moves">
+    {% if moves and moves.spread %}
+    <div class="moveslab">Latest moves</div>
+    {% for m in moves.spread %}<div class="moverow"><span class="movewhen">{{ m.when }}</span><span class="movetext">{{ m.text }}</span></div>{% endfor %}
+    {% else %}
+    <div class="movesnone">No movement since open</div>
+    {% endif %}
+  </div>
 </div>
 <div class="move">
   <div class="ttl">Total (Over/Under)</div>
+  <div class="bignow"><span class="bignum">{{ mv.total.now_label }}</span>{% if mv.total.arrow %}<span class="bigdelta">{{ mv.total.arrow }} {{ mv.total.delta }} since open</span>{% endif %}</div>
+  <div class="bigopen">Opened {{ mv.total.open_label }}</div>
   <div class="vals"><span>Opened <b>{{ mv.total.open_label }}</b></span>
     <span>Now <b>{{ mv.total.now_label }}</b></span></div>
   <div class="track"><div class="zero"></div>
@@ -1609,6 +1696,14 @@ GAME = """<!doctype html>
     <span><span class="dot g"></span>Current</span></div>
   <div class="note">{{ mv.total.text }}</div>
   {% if charts and charts.total %}<div class="chartbox">{{ charts.total|safe }}</div>{% endif %}
+  <div class="moves">
+    {% if moves and moves.total %}
+    <div class="moveslab">Latest moves</div>
+    {% for m in moves.total %}<div class="moverow"><span class="movewhen">{{ m.when }}</span><span class="movetext">{{ m.text }}</span></div>{% endfor %}
+    {% else %}
+    <div class="movesnone">No movement since open</div>
+    {% endif %}
+  </div>
 </div>
 
 <h3 class="block">Line movement history<span class="protag">PRO</span></h3>
@@ -1718,7 +1813,7 @@ PLAYER = """<!doctype html>
       <button class="betbtn under" type="submit">UNDER {{ prop.line }}</button>
     </form>
   </div>
-  {% if prop.chart %}<div class="propchart">{{ prop.chart|safe }}</div>{% endif %}
+  {% if prop.chart %}<div class="propchart"><div class="propnow"><span class="propnownum">O/U {{ prop.line }}</span>{% if prop.move_text %}<span class="wasline">{{ prop.move_text }}</span>{% endif %}</div>{{ prop.chart|safe }}</div>{% endif %}
 </div>
 {% endfor %}
 <p class="factnote">Hit rates are past results — facts from the last 10 games,
@@ -2161,7 +2256,7 @@ def game_page(game_id):
         GAME, g=g, mv=movement(g), stat_labels=labels,
         league_name=LEAGUE_NAMES.get(g["league"], g["league"]),
         prop_groups=prop_groups, hist=history_rows(g),
-        charts=line_charts(g), pregame=pregame,
+        charts=line_charts(g), moves=latest_moves(g), pregame=pregame,
     )
 
 
