@@ -602,6 +602,17 @@ def _rate_label(value):
 #             the feed has shown a clock for at least once: a feed
 #             that never reports a clock is governed by the other
 #             two rules alone (a changing score there stays live).
+#   noclock:  a game the feed has NEVER shown a clock for: its
+#             period label has not changed for 60+ minutes
+#             (basketball) / 75+ (football) — closing periods
+#             (Q4 / OT) exempt — or it has been live with no clock
+#             for 3h30m / 4h30m in total. Seen live Dec 12, 2026:
+#             George Washington vs Boston College and Georgia Tech
+#             vs Florida sat at "Q2" with no clock for an hour+
+#             while the feed kept dribbling score changes — the
+#             clock rule never arms without a clock, and every
+#             dribble reset the snapshot fallback, so neither older
+#             rule could fire. Details at _noclock_stale below.
 # A feed that later reports the game finished maps to the identical
 # "final" rendering, so a demotion is invisible downstream: the
 # board badge, the game page, live-player tracking and My Ticket
@@ -640,6 +651,8 @@ def _forget_live(api, game_id):
     reports as live (finished or not started): nothing to guard."""
     _live_seen.pop((api, game_id), None)
     _clock_seen.pop((api, game_id), None)
+    _noclock_seen.pop((api, game_id), None)
+    _clock_ever.discard((api, game_id))
 
 
 # Clock-keyed demotion: how long a (period, clock) pair may stay
@@ -686,6 +699,78 @@ def _clock_stale(api, game_id, sport, period, clock, now=None):
             return False
         span = STALE_CLOCK_FROZEN_SPAN.get(sport)
         return span is not None and (now - seen[1]) >= span
+
+
+# No-clock demotion, for a game the feed has NEVER shown a clock
+# for. The clock rule above can never arm there, and the snapshot
+# fallback resets on every dribbled score change, so a clock-less
+# zombie could sit "live" until the start-age rule finally fired
+# hours later (Dec 12, 2026: two college basketball games stuck at
+# "Q2", no clock, for an hour+ while their scores kept twitching).
+# Two prongs, both measured across OUR polls:
+#   period: the period label has not changed for the sport's span.
+#           No real non-closing period lasts that long — a
+#           basketball quarter runs ~30 minutes of wall time and
+#           halftime ~20 (span 60); a football quarter ~50 at the
+#           extreme (span 75). The closing periods (Q4 / OT) are
+#           exempt: on a clock-less feed a long fourth quarter
+#           with a moving score is indistinguishable from a real
+#           one, and the cap below still bounds it.
+#   cap:    the game has been continuously live with no clock
+#           since we first saw it for the sport's total cap —
+#           past the longest real game in each sport (basketball:
+#           ~2h30m regulation plus three overtimes ≈ 3h10m, cap
+#           3h30m; football: ~3h30m plus overtime ≈ 3h45m, cap
+#           4h30m), so a real game can never reach it no matter
+#           when we first saw it. (Games with a usable start time
+#           are usually caught sooner by the start-age rule; this
+#           cap is the backstop, and the only bound for a game
+#           whose start time is missing.)
+# A period change restarts the period timer (the score changing
+# does NOT — that is the whole point). A clock appearing at any
+# poll retires this rule for the game for good: the clock rule
+# owns it from then on, frozen blank-timer pairs included.
+STALE_NOCLOCK_PERIOD_SPAN = {"basketball": 60 * 60,
+                             "football": 75 * 60}
+STALE_NOCLOCK_MAX_LIVE = {"basketball": 3 * 3600 + 30 * 60,
+                          "football": 4 * 3600 + 30 * 60}
+CLOSING_PERIODS = {"Q4", "OT"}
+
+_noclock_seen = {}  # (api, game id) -> [first_live, period, period_since]
+_clock_ever = set()  # (api, game id) shown a clock while live
+
+
+def _noclock_stale(api, game_id, sport, period, clock, now=None):
+    """True when a feed-live game that has NEVER shown a clock
+    should be demoted to final: its period label has been frozen
+    past the sport's span (closing periods exempt), or it has
+    been live with no clock past the sport's total cap. A clock
+    at any poll retires the rule for the game; a period change
+    restarts the period timer. `now` is epoch seconds
+    (injectable for tests)."""
+    now = time.time() if now is None else now
+    key = (api, game_id)
+    with _LOCK:
+        if clock is not None:
+            _clock_ever.add(key)
+            _noclock_seen.pop(key, None)
+            return False
+        if key in _clock_ever:
+            return False
+        seen = _noclock_seen.get(key)
+        if seen is None:
+            _noclock_seen[key] = [now, period, now]
+            return False
+        if period != seen[1]:
+            seen[1] = period
+            seen[2] = now
+        cap = STALE_NOCLOCK_MAX_LIVE.get(sport)
+        if cap is not None and (now - seen[0]) >= cap:
+            return True
+        if period in CLOSING_PERIODS:
+            return False
+        span = STALE_NOCLOCK_PERIOD_SPAN.get(sport)
+        return span is not None and (now - seen[2]) >= span
 
 
 # ---------------------------------------------------------------------------
@@ -738,7 +823,9 @@ def map_af_game(raw, league_name, now=None):
                        (gobj.get("date") or {}).get("timestamp"),
                        snap, now=now) or _clock_stale(
                            "af", gobj.get("id"), "football",
-                           period, clock, now=now):
+                           period, clock, now=now) or _noclock_stale(
+                               "af", gobj.get("id"), "football",
+                               period, clock, now=now):
             status, detail = "final", "Final"
     else:
         _forget_live("af", gobj.get("id"))
@@ -1282,7 +1369,9 @@ def map_bb_game(raw, league_name, code_table=None, now=None):
         if _stale_live("bb", raw.get("id"), "basketball",
                        raw.get("timestamp"), snap, now=now) or \
                 _clock_stale("bb", raw.get("id"), "basketball",
-                             period, clock, now=now):
+                             period, clock, now=now) or \
+                _noclock_stale("bb", raw.get("id"), "basketball",
+                               period, clock, now=now):
             status, detail = "final", "Final"
     else:
         _forget_live("bb", raw.get("id"))
