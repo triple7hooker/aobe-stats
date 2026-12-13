@@ -31,6 +31,11 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import apisports
 from provider import get_provider
 
+# The serving app opts in to background warming of live games'
+# detail layers (provider._maybe_warm_live): a click on a live
+# game should be served from caches, not pay the cold build.
+os.environ.setdefault("AOBE_WARM_LIVE", "1")
+
 app = Flask(__name__)
 provider = get_provider()
 
@@ -1596,6 +1601,7 @@ HOME = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+{% if games | selectattr('status', 'equalto', 'live') | list %}<meta http-equiv="refresh" content="15">{% endif %}
 <title>AOBE Stats — Educated bets, not educated guesses.</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -1670,7 +1676,7 @@ UFC_PAGE = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="30">
+<meta http-equiv="refresh" content="15">
 <title>{{ event.name }} — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -1723,7 +1729,7 @@ GAME = """<!doctype html>
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ g.away }} vs {{ g.home }} — AOBE Stats</title>
-{% if g.status == 'live' %}<meta http-equiv="refresh" content="20">{% endif %}
+{% if g.status == 'live' %}<meta http-equiv="refresh" content="15">{% endif %}
 <style>""" + BASE_CSS + """</style></head>
 <body>
 """ + HEADER + """

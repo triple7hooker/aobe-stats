@@ -97,8 +97,14 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 SNAPSHOT_PATH = os.path.join(DATA_DIR, "line_snapshots.json")
 
 # Cache TTLs (seconds). Live slates refresh fast; everything else is
-# minutes-scale so the free tier's 100 requests/day per API survives.
-TTL_LIVE = 30          # games list / a slate containing live games
+# minutes-scale so the paid plans' 7,500 requests/day per API survive.
+TTL_LIVE = 15          # games list / a slate containing live games:
+                       # the fastest live cadence (one live league in
+                       # the API). See live_slate_ttl for the budget
+                       # guardrail that scales the cadence back as
+                       # more leagues go live at once, and
+                       # provider._league_ttl for the rule that only
+                       # leagues with a game in progress earn it.
 TTL_SLATE = 300        # a slate with nothing live (5 min)
 TTL_GAME_STATS = 60    # team statistics for one game
 TTL_LIVE_PLAYERS = 60  # one game's player box score while it is live
@@ -115,6 +121,23 @@ TTL_PLAYERS = 900      # player logs / season stats (15 min)
 
 DAILY_BUDGET = 7000    # Pro plan allows 7,500/day per API; keep a margin
 HTTP_TIMEOUT = 6       # seconds
+
+
+def live_slate_ttl(live_leagues):
+    """Adaptive live-slate cadence (seconds) for one API: TTL_LIVE
+    when a single league is live, scaled back linearly as more of
+    the API's leagues are live at once (2 live leagues -> 30s each,
+    3 -> 45s), so the total slate-call rate per API holds near one
+    call per TTL_LIVE however many leagues are in play. The math
+    that forces this: a flat 15s for two live basketball leagues
+    (NBA + NCAAB) across a 14-hour Saturday is ~6,700 /games calls
+    — the whole day's budget on slates alone, before a single
+    stats/odds/player call. Under this rule a full live day costs
+    ~3,400-3,900 slate calls per API, leaving headroom for the
+    per-game enrichment calls under the 7,000 cap. Only leagues
+    with a game actually in progress are ever fetched at this
+    cadence; the rest ride TTL_SLATE (provider._league_ttl)."""
+    return TTL_LIVE * max(1, int(live_leagues))
 
 _LOCK = threading.Lock()
 
@@ -211,6 +234,14 @@ class ApiSportsClient:
         self.daily_budget = daily_budget
         self._cache = {}   # (path, params-key) -> (expires_epoch, response)
         self._counts = {}  # "YYYY-MM-DD" (Denver) -> requests made
+        self._key_locks = {}  # cache key -> Lock serializing twin fetches
+
+    def _key_lock(self, key):
+        with _LOCK:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = self._key_locks[key] = threading.Lock()
+            return lock
 
     def requests_today(self):
         return self._counts.get(denver_today().isoformat(), 0)
@@ -225,45 +256,57 @@ class ApiSportsClient:
             hit = self._cache.get(key)
             if hit and hit[0] > now:
                 return hit[1]
-            today = denver_today().isoformat()
-            count = self._counts.get(today, 0)
-            if count >= self.daily_budget:
-                print(f"[aobe-stats] api-sports {self.name}: daily budget "
-                      f"reached ({count}/{self.daily_budget}); serving "
-                      f"stale cache or fallback for {path}", flush=True)
-                return hit[1] if hit else None
-            self._counts[today] = count + 1
-            count += 1
-        url = self.base + path
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        req = urllib.request.Request(
-            url, headers={"x-apisports-key": self.api_key,
-                          "Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:  # HTTP error, timeout, bad JSON, no net
+        # Serialize twin requests for the same key: parallel game-page
+        # builds ask for the same box scores at the same moment, and
+        # only the first should pay for the call — the rest read the
+        # cache entry it stores. Different keys still fetch in
+        # parallel; the budget count and cache stay under _LOCK.
+        with self._key_lock(key):
+            now = time.time()
+            with _LOCK:
+                hit = self._cache.get(key)
+                if hit and hit[0] > now:
+                    return hit[1]
+                today = denver_today().isoformat()
+                count = self._counts.get(today, 0)
+                if count >= self.daily_budget:
+                    print(f"[aobe-stats] api-sports {self.name}: daily budget "
+                          f"reached ({count}/{self.daily_budget}); serving "
+                          f"stale cache or fallback for {path}", flush=True)
+                    return hit[1] if hit else None
+                self._counts[today] = count + 1
+                count += 1
+            url = self.base + path
+            if params:
+                url += "?" + urllib.parse.urlencode(params)
+            req = urllib.request.Request(
+                url, headers={"x-apisports-key": self.api_key,
+                              "Accept": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:  # HTTP error, timeout, bad JSON, no net
+                print(f"[aobe-stats] api-sports {self.name}: GET {path} "
+                      f"failed ({exc.__class__.__name__}) — request "
+                      f"#{count} today", flush=True)
+                return None
+            errors = payload.get("errors") if isinstance(payload, dict) else None
+            if errors:
+                print(f"[aobe-stats] api-sports {self.name}: GET {path} "
+                      f"returned errors {errors!r} — request #{count} today",
+                      flush=True)
+                return None
+            response = payload.get("response") if isinstance(payload, dict) else None
+            if not isinstance(response, list):
+                print(f"[aobe-stats] api-sports {self.name}: GET {path} "
+                      f"malformed envelope — request #{count} today",
+                      flush=True)
+                return None
             print(f"[aobe-stats] api-sports {self.name}: GET {path} "
-                  f"failed ({exc.__class__.__name__}) — request "
-                  f"#{count} today", flush=True)
-            return None
-        errors = payload.get("errors") if isinstance(payload, dict) else None
-        if errors:
-            print(f"[aobe-stats] api-sports {self.name}: GET {path} "
-                  f"returned errors {errors!r} — request #{count} today",
-                  flush=True)
-            return None
-        response = payload.get("response") if isinstance(payload, dict) else None
-        if not isinstance(response, list):
-            print(f"[aobe-stats] api-sports {self.name}: GET {path} "
-                  f"malformed envelope — request #{count} today", flush=True)
-            return None
-        print(f"[aobe-stats] api-sports {self.name}: GET {path} "
-              f"{params or ''} — request #{count} today", flush=True)
-        with _LOCK:
-            self._cache[key] = (now + ttl, response)
-        return response
+                  f"{params or ''} — request #{count} today", flush=True)
+            with _LOCK:
+                self._cache[key] = (now + ttl, response)
+            return response
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +656,17 @@ def _rate_label(value):
 #             clock rule never arms without a clock, and every
 #             dribble reset the snapshot fallback, so neither older
 #             rule could fire. Details at _noclock_stale below.
+#   fast:     a prong of the noclock rule: a never-clocked game
+#             whose SCORE has not changed for 10 minutes while in
+#             a playing period demotes at 10 minutes, not 60+.
+#             Seen live Dec 12, 2026: the feed parked a run of
+#             college games at "Q2", no clock, score frozen
+#             (Norfolk State, Youngstown State, Yale) and never
+#             advanced them again — under the period prong alone
+#             each sat fake-live for up to an hour. Halftime
+#             ("HT") is exempt: a real halftime runs 15-20
+#             minutes with a legitimately frozen score and no
+#             clock. Details at _noclock_stale below.
 # A feed that later reports the game finished maps to the identical
 # "final" rendering, so a demotion is invisible downstream: the
 # board badge, the game page, live-player tracking and My Ticket
@@ -649,8 +703,12 @@ _live_seen = {}  # (api, game id) -> [snapshot, first_seen_epoch]
 # the key's combined tracker state:
 #   {"live": [snapshot, first_seen] | null,
 #    "clock": [[period, clock], last_change, armed] | null,
-#    "noclock": [first_live, period, period_since] | null,
+#    "noclock": [first_live, period, period_since,
+#                score, score_since] | null,
 #    "ever": bool}
+# (Rows persisted before the fast prong existed carry only the
+# first three noclock fields; decode pads score/score_since with
+# None and the next poll re-observes the score.)
 # Writes happen only when a tracked value actually changes
 # (first sighting, a snapshot/pair/period change, a clock first
 # seen, a forget) — a steady poll writes nothing. Rows are
@@ -730,7 +788,12 @@ def _guard_decode(payload):
         clock = [tuple(clock[0]), clock[1], bool(clock[2])]
     noclock = state.get("noclock")
     if noclock is not None:
-        noclock = [noclock[0], noclock[1], noclock[2]]
+        score = noclock[3] if len(noclock) > 3 else None
+        if score is not None:
+            score = tuple(score)
+        score_since = noclock[4] if len(noclock) > 4 else None
+        noclock = [noclock[0], noclock[1], noclock[2], score,
+                   score_since]
     return live, clock, noclock, bool(state.get("ever"))
 
 
@@ -1008,24 +1071,56 @@ def _clock_stale(api, game_id, sport, period, clock, now=None):
 # does NOT — that is the whole point). A clock appearing at any
 # poll retires this rule for the game for good: the clock rule
 # owns it from then on, frozen blank-timer pairs included.
+#
+# Fast prong (added Dec 12, 2026, after a second wave of zombies
+# the period prong cleared too slowly): the feed parked college
+# games at "Q2", no clock, score FROZEN — Norfolk State vs
+# Hampton, Youngstown State, Yale vs UC Santa Barbara — and never
+# advanced them; each sat fake-live up to an hour until the
+# period prong fired. So a third prong: while the game sits in a
+# playing period, a score that has not changed for 10 minutes
+# demotes it. The zombie signature is BOTH stuck — period and
+# score — so a period change restarts the score timer too (the
+# feed demonstrably advanced the game; a real halftime's frozen
+# score must not carry into the next period either), and any
+# score change restarts it as well. Halftime is exempt: both
+# feeds mark it with the distinct short code "HT", a real
+# halftime runs 15-20 minutes, and its score is legitimately
+# frozen with the timer blank — demoting at 10 minutes would
+# kill every real halftime on a clock-less feed. (The basketball
+# feed's "BT" break-time status is NOT exempt: a between-quarters
+# break runs ~2 minutes, so 10 frozen minutes at "BT" is itself
+# the zombie signature, and the period prong remains its backstop
+# either way.) Closing periods are NOT exempt from this prong —
+# a real fourth quarter does not go 10 minutes without either
+# team scoring; the cap below still bounds everything.
 STALE_NOCLOCK_PERIOD_SPAN = {"basketball": 60 * 60,
                              "football": 75 * 60}
 STALE_NOCLOCK_MAX_LIVE = {"basketball": 3 * 3600 + 30 * 60,
                           "football": 4 * 3600 + 30 * 60}
+STALE_NOCLOCK_FROZEN_SCORE_SPAN = {"basketball": 10 * 60,
+                                   "football": 10 * 60}
 CLOSING_PERIODS = {"Q4", "OT"}
+HALFTIME_PERIODS = {"HT"}
 
-_noclock_seen = {}  # (api, game id) -> [first_live, period, period_since]
+_noclock_seen = {}  # (api, game id) -> [first_live, period, period_since,
+                    #                     score, score_since]
 _clock_ever = set()  # (api, game id) shown a clock while live
 
 
-def _noclock_stale(api, game_id, sport, period, clock, now=None):
+def _noclock_stale(api, game_id, sport, period, clock, now=None,
+                   score=None):
     """True when a feed-live game that has NEVER shown a clock
-    should be demoted to final: its period label has been frozen
-    past the sport's span (closing periods exempt), or it has
-    been live with no clock past the sport's total cap. A clock
-    at any poll retires the rule for the game; a period change
-    restarts the period timer. `now` is epoch seconds
-    (injectable for tests)."""
+    should be demoted to final: its score has been frozen for the
+    fast span (10 minutes) in a playing period (halftime exempt),
+    its period label has been frozen past the sport's span
+    (closing periods exempt), or it has been live with no clock
+    past the sport's total cap. A clock at any poll retires the
+    rule for the game; a period change restarts both the period
+    timer and the score timer, and a score change restarts the
+    score timer. `score` is the (home, away) totals tuple when
+    the caller has one; without it the fast prong cannot arm.
+    `now` is epoch seconds (injectable for tests)."""
     _guard_hydrate()
     now = time.time() if now is None else now
     key = (api, game_id)
@@ -1042,16 +1137,31 @@ def _noclock_stale(api, game_id, sport, period, clock, now=None):
         else:
             seen = _noclock_seen.get(key)
             if seen is None:
-                _noclock_seen[key] = [now, period, now]
+                _noclock_seen[key] = [now, period, now, score, now]
                 changed = True
                 result = False
             else:
+                while len(seen) < 5:  # rows from before the fast prong
+                    seen.append(None)
                 if period != seen[1]:
                     seen[1] = period
                     seen[2] = now
+                    seen[4] = now  # score stretch restarts too (above)
+                    changed = True
+                if score is not None and seen[3] != score:
+                    seen[3] = score
+                    seen[4] = now
                     changed = True
                 cap = STALE_NOCLOCK_MAX_LIVE.get(sport)
+                fast = STALE_NOCLOCK_FROZEN_SCORE_SPAN.get(sport)
                 if cap is not None and (now - seen[0]) >= cap:
+                    result = True
+                elif (fast is not None and score is not None
+                        and period is not None
+                        and period not in HALFTIME_PERIODS
+                        and seen[3] is not None
+                        and seen[4] is not None
+                        and (now - seen[4]) >= fast):
                     result = True
                 elif period in CLOSING_PERIODS:
                     result = False
@@ -1117,7 +1227,8 @@ def map_af_game(raw, league_name, now=None):
                            "af", gobj.get("id"), "football",
                            period, clock, now=now) or _noclock_stale(
                                "af", gobj.get("id"), "football",
-                               period, clock, now=now):
+                               period, clock, now=now,
+                               score=(snap[0], snap[1])):
             status, detail = "final", "Final"
     else:
         _forget_live("af", gobj.get("id"))
@@ -1663,7 +1774,8 @@ def map_bb_game(raw, league_name, code_table=None, now=None):
                 _clock_stale("bb", raw.get("id"), "basketball",
                              period, clock, now=now) or \
                 _noclock_stale("bb", raw.get("id"), "basketball",
-                               period, clock, now=now):
+                               period, clock, now=now,
+                               score=(snap[0], snap[1])):
             status, detail = "final", "Final"
     else:
         _forget_live("bb", raw.get("id"))

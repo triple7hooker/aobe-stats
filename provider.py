@@ -46,7 +46,9 @@ Normalized player dict (what app.py consumes for the props layer):
 """
 
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import apisports
@@ -1029,6 +1031,31 @@ def _player_dict(slug, name, team, abbr, sport, league, position, game,
     }
 
 
+# Shared fetch pool for the game page's independent upstream calls.
+# A cold game page used to run them one after another on the
+# request thread — per-player history chains, per-team form
+# crawls, box-score crawls — and added up to 20-30 seconds
+# (Dec 12, 2026). They are independent, so they run here instead;
+# results come back in input order and exceptions propagate
+# exactly as the serial code's did. Pool tasks never wait on
+# other pool tasks beyond one level (a build waiting on its
+# box-score fetches, whose fetches wait on nothing), and the
+# client's per-key locks keep twin requests for the same call
+# from paying twice.
+_FETCH_POOL = ThreadPoolExecutor(max_workers=8,
+                                 thread_name_prefix="aobe-fetch")
+
+
+def _parallel_map(fn, items):
+    """fn over items on the shared fetch pool, results in input
+    order. One item runs inline — no pool hop for the common
+    single-fetch case."""
+    items = list(items)
+    if len(items) <= 1:
+        return [fn(item) for item in items]
+    return list(_FETCH_POOL.map(fn, items))
+
+
 class RealProviderMixin:
     """Real-feed behavior shared by the launch providers.
 
@@ -1050,6 +1077,9 @@ class RealProviderMixin:
         self._player_cache = {}
         self._player_registry = {}
         self._pregame_cache = {}
+        self._warm_seen = {}    # game id -> epoch of last warm build
+        self._warm_busy = False
+        self._warm_lock = threading.Lock()
 
     def _client(self, name, base):
         if name not in self._clients:
@@ -1078,8 +1108,35 @@ class RealProviderMixin:
 
     # -- slate ---------------------------------------------------------
     def _slate_ttl(self):
-        if self._slate and any(g["status"] == "live" for g in self._slate):
+        if self._slate:
+            live = {g["league"] for g in self._slate
+                    if g["status"] == "live"}
+            if live:
+                return apisports.live_slate_ttl(len(live))
+        return TTL_SLATE
+
+    def _prev_live_leagues(self):
+        """Leagues with a game in progress in the slate being
+        replaced, or None before the first build. _fetch_slate
+        runs while self._slate still holds the previous slate."""
+        if self._slate is None:
+            return None
+        return {g["league"] for g in self._slate
+                if g["status"] == "live"}
+
+    def _league_ttl(self, league_name):
+        """Upstream cache TTL for one league's /games fetch. Only
+        a league with a game actually in progress earns the fast
+        adaptive live cadence (apisports.live_slate_ttl); a league
+        with nothing live rides TTL_SLATE, so idle leagues are
+        never polled at live speed. The first build of a process
+        has no previous slate to judge by and uses the base live
+        TTL once."""
+        prev = self._prev_live_leagues()
+        if prev is None:
             return TTL_LIVE
+        if league_name in prev:
+            return apisports.live_slate_ttl(len(prev))
         return TTL_SLATE
 
     def _ensure_slate(self):
@@ -1108,6 +1165,51 @@ class RealProviderMixin:
             for g in self._slate:
                 self._apply_snapshots(g)
         self._slate_at = now
+        self._maybe_warm_live()
+
+    # -- live-game detail warmer ------------------------------------
+    def _maybe_warm_live(self):
+        """Build the game-page detail layers (enrichment, props,
+        pre-game windows) for live games on a background thread, so
+        a click on a live game is served from the caches instead of
+        paying the cold build on the request thread. Bounded: one
+        worker per provider, each live game rewarmed at most once
+        per TTL_PLAYERS window (the lifetime of the caches the
+        build fills), and the build is the very one the first
+        click would have paid — the client's daily-budget guard
+        still caps the day. Enabled only in the serving app
+        (AOBE_WARM_LIVE, set by app.py) so tests and tooling that
+        import providers never spawn threads."""
+        if not self.api_key or _allow_mock():
+            return
+        if os.environ.get("AOBE_WARM_LIVE") != "1":
+            return
+        now = time.time()
+        due = [g["id"] for g in (self._slate or [])
+               if g["status"] == "live"
+               and now - self._warm_seen.get(g["id"], 0) >= TTL_PLAYERS]
+        if not due:
+            return
+        with self._warm_lock:
+            if self._warm_busy:
+                return
+            self._warm_busy = True
+        threading.Thread(target=self._warm_worker, args=(due,),
+                         daemon=True, name="aobe-warm").start()
+
+    def _warm_worker(self, game_ids):
+        try:
+            for gid in game_ids:
+                try:
+                    self.game(gid)
+                    self.players_for_game(gid)
+                    self.pregame(gid)
+                except Exception:
+                    pass
+                self._warm_seen[gid] = time.time()
+        finally:
+            with self._warm_lock:
+                self._warm_busy = False
 
     def _apply_snapshots(self, g):
         opened = apisports.line_open_now(g["id"])
@@ -1141,9 +1243,28 @@ class RealProviderMixin:
         now = time.time()
         marks = self._enrich_at.setdefault(g["id"], {})
         live = g["status"] == "live"
+        # The four enrichment parts are independent upstream calls.
+        # The due ones fetch in parallel on the shared pool and the
+        # results are applied here, serially, with the same marks
+        # semantics as always — fetching them one after another on
+        # the request thread was part of the cold game page's wait
+        # (Dec 12, 2026).
+        odds_ttl = TTL_ODDS_LIVE if live else TTL_ODDS
+        futs = {}
         if now - marks.get("stats", 0) > (TTL_GAME_STATS if live else 900):
+            futs["stats"] = _FETCH_POOL.submit(self._fetch_stats, g, meta)
+        if now - marks.get("odds", 0) > odds_ttl:
+            futs["odds"] = _FETCH_POOL.submit(self._fetch_lines, g, meta,
+                                              odds_ttl)
+        if now - marks.get("inj", 0) > TTL_INJURIES:
+            futs["inj"] = _FETCH_POOL.submit(self._fetch_injuries, g, meta)
+        if now - marks.get("players", 0) > (TTL_LIVE_PLAYERS if live
+                                            else TTL_PLAYERS):
+            futs["players"] = _FETCH_POOL.submit(self._fetch_live_players,
+                                                  g, meta)
+        if "stats" in futs:
             try:
-                stats = self._fetch_stats(g, meta)
+                stats = futs["stats"].result()
             except Exception:
                 stats = None
             if stats:
@@ -1152,10 +1273,9 @@ class RealProviderMixin:
         # Live lines move fast: a live game's odds re-poll every
         # TTL_ODDS_LIVE (60s) instead of the 5-minute pre-game
         # cadence, so line snapshots land while the game is on.
-        odds_ttl = TTL_ODDS_LIVE if live else TTL_ODDS
-        if now - marks.get("odds", 0) > odds_ttl:
+        if "odds" in futs:
             try:
-                spread, total = self._fetch_lines(g, meta, ttl=odds_ttl)
+                spread, total = futs["odds"].result()
             except Exception:
                 spread, total = None, None
             if spread is not None and total is not None:
@@ -1167,20 +1287,19 @@ class RealProviderMixin:
             if total is not None:
                 g["total_now"] = total
             marks["odds"] = now
-        if now - marks.get("inj", 0) > TTL_INJURIES:
+        if "inj" in futs:
             try:
-                g["injuries"] = self._fetch_injuries(g, meta) or []
+                g["injuries"] = futs["inj"].result() or []
             except Exception:
                 pass
             marks["inj"] = now
         # This game's own box-score lines (Live Player Stats). Live
-        # games refresh on the short player TTL so the 20-second page
+        # games refresh on the short player TTL so the 15-second page
         # reload shows movement; finals are static, so they check
         # rarely. A failed fetch leaves any earlier lines in place.
-        if now - marks.get("players", 0) > (TTL_LIVE_PLAYERS if live
-                                            else TTL_PLAYERS):
+        if "players" in futs:
             try:
-                lp = self._fetch_live_players(g, meta)
+                lp = futs["players"].result()
             except Exception:
                 lp = None
             if lp:
@@ -1297,7 +1416,7 @@ class FootballProvider(RealProviderMixin, SportProvider):
                 raw = client.get("/games", {
                     "league": league_id, "season": season,
                     "date": today, "timezone": "America/Denver",
-                }, ttl=TTL_LIVE)
+                }, ttl=self._league_ttl(league_name))
                 if raw:
                     break
             if raw is None:
@@ -1428,19 +1547,23 @@ class FootballProvider(RealProviderMixin, SportProvider):
                 continue
             tid = (entry.get("team") or {}).get("id")
             by_team.setdefault(tid, []).append((entry, line))
-        players = []
+        jobs = []
         for side, tid in (("away", meta["away_id"]),
                           ("home", meta["home_id"])):
             ranked = sorted(by_team.get(tid, []),
                             key=lambda el: _af_rank(el[1]),
                             reverse=True)[:3]
             for rank, (entry, line) in enumerate(ranked):
-                p = self._build_af_player(entry, line, game, meta, side,
-                                          tid, prop_lines,
-                                          featured=(rank == 0))
-                if p:
-                    players.append(p)
-        return players
+                jobs.append((entry, line, side, tid, rank == 0))
+
+        def build(job):
+            entry, line, side, tid, featured = job
+            return self._build_af_player(entry, line, game, meta, side,
+                                         tid, prop_lines,
+                                         featured=featured)
+
+        # Independent history chains, in parallel (order preserved).
+        return [p for p in _parallel_map(build, jobs) if p]
 
     def _build_af_player(self, entry, line, game, meta, side, team_id,
                          prop_lines, featured):
@@ -1516,10 +1639,12 @@ class FootballProvider(RealProviderMixin, SportProvider):
                     cands.append(r)
             cands.sort(key=lambda r: (r.get("game") or {}).get("id") or 0,
                        reverse=True)
-            for r in cands[:10]:
-                gid = (r.get("game") or {}).get("id")
-                box = apisports.af_game_player_entries(
-                    self._af_box_score(gid, TTL_PLAYERS))
+            top = cands[:10]
+            boxes = _parallel_map(
+                lambda r: self._af_box_score(
+                    (r.get("game") or {}).get("id"), TTL_PLAYERS), top)
+            for r, raw_box in zip(top, boxes):
+                box = apisports.af_game_player_entries(raw_box)
                 for e in box:
                     if (e.get("player") or {}).get("id") == pid:
                         st = apisports.af_player_statline(e)
@@ -1578,12 +1703,13 @@ class FootballProvider(RealProviderMixin, SportProvider):
             elif (teams_r.get("away") or {}).get("id") == team_id:
                 results.append((away_total, home_total))
         logs = {}
-        for r in finals[:10]:
-            gid = (r.get("game") or {}).get("id")
-            if not gid:
-                continue
-            entries = apisports.af_game_player_entries(
-                self._af_box_score(gid, TTL_PLAYERS))
+        top = [r for r in finals[:10]
+               if (r.get("game") or {}).get("id")]
+        boxes = _parallel_map(
+            lambda r: self._af_box_score(
+                (r.get("game") or {}).get("id"), TTL_PLAYERS), top)
+        for r, raw_box in zip(top, boxes):
+            entries = apisports.af_game_player_entries(raw_box)
             for e in entries:
                 if (e.get("team") or {}).get("id") != team_id:
                     continue
@@ -1626,8 +1752,7 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return [{"stats": _with_td(st)} for _gid, st in per_game]
 
     def _fetch_pregame(self, game, meta):
-        teams = []
-        for side in ("away", "home"):
+        def build_team(side):
             tid = meta[f"{side}_id"]
             results, logs = (self._af_team_form(tid, meta)
                              if tid is not None else ([], {}))
@@ -1638,10 +1763,12 @@ class FootballProvider(RealProviderMixin, SportProvider):
                         for e in slot["entries"]]
                 return sum(vals) / len(vals) if vals else 0.0
 
+            ranked = sorted(logs.values(), key=rank, reverse=True)[:4]
+            season_logs = _parallel_map(
+                lambda slot: self._af_season_log(slot["pid"], meta),
+                ranked)
             leaders = []
-            ranked = sorted(logs.values(), key=rank, reverse=True)
-            for slot in ranked[:4]:
-                season_log = self._af_season_log(slot["pid"], meta)
+            for slot, season_log in zip(ranked, season_logs):
                 windows = player_windows(slot["entries"], season_log,
                                          FB_LEADER_LABELS)
                 leaders.append({
@@ -1651,10 +1778,13 @@ class FootballProvider(RealProviderMixin, SportProvider):
                     "windows": windows,
                     "window_rows": window_rows(windows),
                 })
-            teams.append({"side": side, "team": game[side],
-                          "abbr": game[f"{side}_abbr"],
-                          "leaders": leaders,
-                          "team_windows": team_windows(results)})
+            return {"side": side, "team": game[side],
+                    "abbr": game[f"{side}_abbr"],
+                    "leaders": leaders,
+                    "team_windows": team_windows(results)}
+
+        # Independent team chains — in parallel, not in sequence.
+        teams = _parallel_map(build_team, ("away", "home"))
         return _pregame_shell(game, "football", teams)
 
 
@@ -1726,7 +1856,7 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                 raw = self._bb().get("/games", {
                     "league": league_id, "season": season,
                     "date": today, "timezone": "America/Denver",
-                }, ttl=TTL_LIVE)
+                }, ttl=self._league_ttl(league_name))
                 if raw:
                     break
             if raw is None:
@@ -1824,7 +1954,7 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         independent of the props layer (no history or odds
         required), so a game in progress shows its leaders from the
         first quarter on. The mixin refreshes live games on
-        TTL_LIVE_PLAYERS, so the lines move with the 45-second page
+        TTL_LIVE_PLAYERS, so the lines move with the 15-second page
         reload."""
         if game["status"] not in ("live", "final"):
             return None
@@ -1874,19 +2004,24 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             if line:
                 tid = (entry.get("team") or {}).get("id")
                 by_team.setdefault(tid, []).append((entry, line))
-        players = []
+        jobs = []
         for side, tid in (("away", meta["away_id"]),
                           ("home", meta["home_id"])):
             ranked = sorted(by_team.get(tid, []),
                             key=lambda el: el[1].get("Pts", 0),
                             reverse=True)[:3]
             for rank, (entry, _line) in enumerate(ranked):
-                p = self._build_bb_player(entry, game, meta, side, tid,
-                                          prop_lines,
-                                          featured=(rank == 0))
-                if p:
-                    players.append(p)
-        return players
+                jobs.append((entry, side, tid, rank == 0))
+
+        def build(job):
+            entry, side, tid, featured = job
+            return self._build_bb_player(entry, game, meta, side, tid,
+                                         prop_lines, featured=featured)
+
+        # Each build is its own chain of history calls; the chains
+        # are independent, so they run in parallel — input order,
+        # and with it the featured flags, is preserved.
+        return [p for p in _parallel_map(build, jobs) if p]
 
     def _build_bb_player(self, entry, game, meta, side, team_id,
                          prop_lines, featured):
@@ -1999,9 +2134,12 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                 if short in apisports.BB_FINAL:
                     cands.append(r)
             cands.sort(key=lambda r: r.get("id") or 0, reverse=True)
-            for r in cands[:10]:
-                box = apisports.bb_game_player_entries(
-                    self._bb_box_score(r.get("id"), TTL_PLAYERS))
+            top = cands[:10]
+            boxes = _parallel_map(
+                lambda r: self._bb_box_score(r.get("id"), TTL_PLAYERS),
+                top)
+            for r, raw_box in zip(top, boxes):
+                box = apisports.bb_game_player_entries(raw_box)
                 for e in box:
                     if (e.get("player") or {}).get("id") == pid:
                         st = apisports.bb_player_statline(e)
@@ -2051,12 +2189,11 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             elif (teams_r.get("away") or {}).get("id") == team_id:
                 results.append((away_total, home_total))
         logs = {}
-        for r in finals[:10]:
-            gid = r.get("id")
-            if not gid:
-                continue
-            entries = apisports.bb_game_player_entries(
-                self._bb_box_score(gid, TTL_PLAYERS))
+        top = [r for r in finals[:10] if r.get("id")]
+        boxes = _parallel_map(
+            lambda r: self._bb_box_score(r.get("id"), TTL_PLAYERS), top)
+        for r, raw_box in zip(top, boxes):
+            entries = apisports.bb_game_player_entries(raw_box)
             for e in entries:
                 if (e.get("team") or {}).get("id") != team_id:
                     continue
@@ -2114,8 +2251,7 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         return None
 
     def _fetch_pregame(self, game, meta):
-        teams = []
-        for side in ("away", "home"):
+        def build_team(side):
             tid = meta[f"{side}_id"]
             results, logs = (self._bb_team_form(tid, meta)
                              if tid is not None else ([], {}))
@@ -2127,10 +2263,12 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                         for e in slot["entries"]]
                 return sum(vals) / len(vals) if vals else 0.0
 
+            ranked = sorted(logs.values(), key=rank, reverse=True)[:4]
+            season_logs = _parallel_map(
+                lambda slot: self._bb_season_log(slot["pid"], meta),
+                ranked)
             leaders = []
-            ranked = sorted(logs.values(), key=rank, reverse=True)
-            for slot in ranked[:4]:
-                season_log = self._bb_season_log(slot["pid"], meta)
+            for slot, season_log in zip(ranked, season_logs):
                 windows = player_windows(slot["entries"], season_log,
                                          BB_LEADER_LABELS)
                 leaders.append({
@@ -2138,10 +2276,14 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                     "windows": windows,
                     "window_rows": window_rows(windows),
                 })
-            teams.append({"side": side, "team": game[side],
-                          "abbr": game[f"{side}_abbr"],
-                          "leaders": leaders,
-                          "team_windows": team_windows(results)})
+            return {"side": side, "team": game[side],
+                    "abbr": game[f"{side}_abbr"],
+                    "leaders": leaders,
+                    "team_windows": team_windows(results)}
+
+        # The two teams' forms and their leaders' season logs are
+        # independent chains — in parallel, not in sequence.
+        teams = _parallel_map(build_team, ("away", "home"))
         return _pregame_shell(game, "basketball", teams)
 
 
