@@ -1749,14 +1749,15 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
 .vscard li::before { content: "✓"; position: absolute; left: 2px;
   color:#0a7cff; font-weight: 900; }
 .vscard li.no::before { content: "—"; color:#b9ac7f; }
-.founding { background: linear-gradient(180deg,#fff6d8 0%,#ffffff 70%);
+.founding { background: linear-gradient(180deg,#00a0f0 0%,#0070f0 100%);
   border: 4px solid #ffc933; border-radius:16px;
   padding: 20px 18px; margin-bottom: 16px; text-align:center;
-  box-shadow: 0 4px 18px rgba(245,163,0,.40); }
+  box-shadow: 0 4px 18px rgba(0,128,240,.45); }
 .founding h3 { font-size: 23px; font-weight: 900; letter-spacing:.02em;
-  color:#16283f; margin-bottom: 8px; }
-.founding p { font-size: 17px; color:#16283f; line-height: 1.5; }
-.founding .spots { font-size: 14px; color:#44586e; font-weight: 700;
+  color:#ffd34d; margin-bottom: 8px; }
+.founding p { font-size: 17px; color:#ffffff; line-height: 1.5; }
+.founding b { color:#ffd34d; }
+.founding .spots { font-size: 14px; color:#d6e9ff; font-weight: 700;
   margin-top: 12px; }
 .steps { background:#ffffff; border:1px solid #e3dcc8; border-radius:16px;
   padding: 16px 18px; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
