@@ -1068,6 +1068,13 @@ class RealProviderMixin:
     enforces the daily request budget.
     """
 
+    # A page never waits longer than this for a data layer: whatever
+    # is not ready in time is served stale (or empty) while the fetch
+    # finishes behind the scenes and fills the caches (Dec 13, 2026 —
+    # game pages hung 25s+ when the feeds answered slowly).
+    ENRICH_WAIT_S = 2.0
+    LAYER_WAIT_S = 2.0
+
     def _init_real(self):
         self._clients = {}
         self._slate = None
@@ -1080,6 +1087,11 @@ class RealProviderMixin:
         self._warm_seen = {}    # game id -> epoch of last warm build
         self._warm_busy = False
         self._warm_lock = threading.Lock()
+        self._enrich_inflight = set()   # (game id, part) fetches out
+        self._players_inflight = set()  # game ids, props build out
+        self._pregame_inflight = set()  # game ids, pregame build out
+        self._slate_building = False
+        self._slate_lock = threading.Lock()
 
     def _client(self, name, base):
         if name not in self._clients:
@@ -1141,8 +1153,34 @@ class RealProviderMixin:
 
     def _ensure_slate(self):
         now = time.time()
-        if self._slate is not None and now - self._slate_at < self._slate_ttl():
+        if self._slate is not None:
+            if now - self._slate_at < self._slate_ttl():
+                return
+            # Stale but present: serve the stale slate and rebuild
+            # behind the scenes. A click never pays for a rebuild —
+            # the serial rebuild chain on the request thread was
+            # part of the 25s+ game-page hangs (Dec 13, 2026).
+            self._rebuild_slate_async()
             return
+        self._build_slate(now)
+
+    def _rebuild_slate_async(self):
+        with self._slate_lock:
+            if self._slate_building:
+                return
+            self._slate_building = True
+
+        def work():
+            try:
+                self._build_slate(time.time())
+            finally:
+                with self._slate_lock:
+                    self._slate_building = False
+
+        threading.Thread(target=work, daemon=True,
+                         name="aobe-slate").start()
+
+    def _build_slate(self, now):
         built = None
         try:
             built = self._fetch_slate()
@@ -1188,6 +1226,15 @@ class RealProviderMixin:
         due = [g["id"] for g in (self._slate or [])
                if g["status"] == "live"
                and now - self._warm_seen.get(g["id"], 0) >= TTL_PLAYERS]
+        # Upcoming games too (Dec 13, 2026): a first tap on a
+        # pre-game page was the coldest click on the site — it is
+        # the click a passenger gets shown. Bounded: at most 6
+        # upcoming per cycle on a slower cadence, live games first,
+        # so the client's daily budget stays in charge.
+        upcoming = [g["id"] for g in (self._slate or [])
+                    if g["status"] == "upcoming"
+                    and now - self._warm_seen.get(g["id"], 0) >= 1800]
+        due = (due + upcoming[:6])[:12]
         if not due:
             return
         with self._warm_lock:
@@ -1248,36 +1295,65 @@ class RealProviderMixin:
         # results are applied here, serially, with the same marks
         # semantics as always — fetching them one after another on
         # the request thread was part of the cold game page's wait
-        # (Dec 12, 2026).
+        # (Dec 12, 2026). The collection is BOUNDED (Dec 13, 2026):
+        # the page waits at most ENRICH_WAIT_S for the whole set. A
+        # part that has not landed by the deadline keeps its
+        # last-known data and its mark stays old, so the next view
+        # retries — by then the finished fetch has usually filled
+        # the client cache, so the retry is cheap. A part already
+        # being fetched is never submitted twice.
         odds_ttl = TTL_ODDS_LIVE if live else TTL_ODDS
+        gid = g["id"]
         futs = {}
+
+        def submit(part, fn, *args):
+            key = (gid, part)
+            if key in self._enrich_inflight:
+                return
+            fut = _FETCH_POOL.submit(fn, *args)
+            self._enrich_inflight.add(key)
+            fut.add_done_callback(
+                lambda f, k=key: self._enrich_inflight.discard(k))
+            futs[part] = fut
+
         if now - marks.get("stats", 0) > (TTL_GAME_STATS if live else 900):
-            futs["stats"] = _FETCH_POOL.submit(self._fetch_stats, g, meta)
+            submit("stats", self._fetch_stats, g, meta)
         if now - marks.get("odds", 0) > odds_ttl:
-            futs["odds"] = _FETCH_POOL.submit(self._fetch_lines, g, meta,
-                                              odds_ttl)
+            submit("odds", self._fetch_lines, g, meta, odds_ttl)
         if now - marks.get("inj", 0) > TTL_INJURIES:
-            futs["inj"] = _FETCH_POOL.submit(self._fetch_injuries, g, meta)
+            submit("inj", self._fetch_injuries, g, meta)
         if now - marks.get("players", 0) > (TTL_LIVE_PLAYERS if live
                                             else TTL_PLAYERS):
-            futs["players"] = _FETCH_POOL.submit(self._fetch_live_players,
-                                                  g, meta)
-        if "stats" in futs:
+            submit("players", self._fetch_live_players, g, meta)
+
+        deadline = time.time() + self.ENRICH_WAIT_S
+
+        def collect(part):
+            """(landed, value) for one part. landed=False means the
+            fetch is still running at the deadline: apply nothing,
+            mark nothing."""
+            fut = futs.get(part)
+            if fut is None:
+                return False, None
             try:
-                stats = futs["stats"].result()
+                return True, fut.result(
+                    timeout=max(0.0, deadline - time.time()))
+            except TimeoutError:
+                return False, None
             except Exception:
-                stats = None
+                return True, None
+
+        landed, stats = collect("stats")
+        if landed:
             if stats:
                 g["stats"] = stats
             marks["stats"] = now
         # Live lines move fast: a live game's odds re-poll every
         # TTL_ODDS_LIVE (60s) instead of the 5-minute pre-game
         # cadence, so line snapshots land while the game is on.
-        if "odds" in futs:
-            try:
-                spread, total = futs["odds"].result()
-            except Exception:
-                spread, total = None, None
+        landed, lines = collect("odds")
+        if landed:
+            spread, total = lines if lines else (None, None)
             if spread is not None and total is not None:
                 apisports.record_line_snapshot(
                     g["id"], g["league"], spread, total)
@@ -1287,21 +1363,17 @@ class RealProviderMixin:
             if total is not None:
                 g["total_now"] = total
             marks["odds"] = now
-        if "inj" in futs:
-            try:
-                g["injuries"] = futs["inj"].result() or []
-            except Exception:
-                pass
+        landed, injuries = collect("inj")
+        if landed:
+            if injuries is not None:
+                g["injuries"] = injuries or []
             marks["inj"] = now
         # This game's own box-score lines (Live Player Stats). Live
         # games refresh on the short player TTL so the 15-second page
         # reload shows movement; finals are static, so they check
         # rarely. A failed fetch leaves any earlier lines in place.
-        if "players" in futs:
-            try:
-                lp = futs["players"].result()
-            except Exception:
-                lp = None
+        landed, lp = collect("players")
+        if landed:
             if lp:
                 g["live_players"] = lp
             marks["players"] = now
@@ -1321,18 +1393,39 @@ class RealProviderMixin:
         cached = self._player_cache.get(game_id)
         if cached and now - cached[0] < TTL_PLAYERS:
             return cached[1]
+        if game_id in self._players_inflight:
+            # A build is already running and will store its result
+            # in the cache when it lands: serve what we have.
+            return cached[1] if cached else []
         g = next((x for x in self._slate if x["id"] == game_id), None)
+        fut = _FETCH_POOL.submit(self._fetch_players, g, meta)
+        self._players_inflight.add(game_id)
+
+        def _land(f, gid=game_id):
+            self._players_inflight.discard(gid)
+            try:
+                built = f.result() or []
+            except Exception:
+                built = []
+            self._register_players(gid, built)
+
+        fut.add_done_callback(_land)
         try:
-            players = self._fetch_players(g, meta) or []
+            return fut.result(timeout=self.LAYER_WAIT_S) or []
+        except TimeoutError:
+            # Too slow today: serve the stale list (or empty) now;
+            # _land fills the cache when the build finishes.
+            return cached[1] if cached else []
         except Exception:
-            players = []
+            return []
+
+    def _register_players(self, game_id, players):
         for p in players:
             existing = self._player_registry.get(p["slug"])
             if existing is not None and existing["name"] != p["name"]:
                 p["slug"] = f"{p['slug']}-{p['team_abbr'].lower()}"
             self._player_registry[p["slug"]] = p
-        self._player_cache[game_id] = (now, players)
-        return players
+        self._player_cache[game_id] = (time.time(), players)
 
     def player(self, slug):
         if self.api_key and slug in self._player_registry:
@@ -1361,17 +1454,33 @@ class RealProviderMixin:
         cached = self._pregame_cache.get(game_id)
         if cached and now - cached[0] < TTL_PLAYERS:
             return cached[1]
+        if game_id in self._pregame_inflight:
+            return cached[1] if cached else None
         g = next((x for x in self._slate if x["id"] == game_id), None)
         if g is None:
             return None
+        fut = _FETCH_POOL.submit(self._fetch_pregame, g, meta)
+        self._pregame_inflight.add(game_id)
+
+        def _land(f, gid=game_id):
+            self._pregame_inflight.discard(gid)
+            try:
+                built = f.result()
+            except Exception as exc:  # never break the page on a bug
+                print(f"[aobe-stats] {self.sport} pregame fetch failed: "
+                      f"{exc}", flush=True)
+                built = None
+            self._pregame_cache[gid] = (time.time(), built)
+
+        fut.add_done_callback(_land)
         try:
-            built = self._fetch_pregame(g, meta)
+            return fut.result(timeout=self.LAYER_WAIT_S)
+        except TimeoutError:
+            return cached[1] if cached else None
         except Exception as exc:  # never break the page on a fetch bug
             print(f"[aobe-stats] {self.sport} pregame fetch failed: "
                   f"{exc}", flush=True)
-            built = None
-        self._pregame_cache[game_id] = (now, built)
-        return built
+            return None
 
     def featured_props(self):
         if not self.api_key:
