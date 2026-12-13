@@ -2079,9 +2079,9 @@ def bb_game_player_entries(response):
 #
 # These mappers are deliberately strict: a row that does not carry the
 # documented identity fields maps to None and is dropped by the caller.
-# The UFC page overlays feed data only on an exact fighter-pair match
-# against its verified card, so an unexpected shape can never invent a
-# bout, a winner, or a statistic.
+# The UFC page overlays feed data only on a confident fighter-pair
+# match against its verified card (see mma_pair_tier), so an
+# unexpected shape can never invent a bout, a winner, or a statistic.
 # ---------------------------------------------------------------------------
 
 def mma_name_key(name):
@@ -2090,6 +2090,65 @@ def mma_name_key(name):
     text = unicodedata.normalize("NFKD", str(name or ""))
     text = "".join(c for c in text if not unicodedata.combining(c))
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+# Name variants the poster and the feed disagree on. The card is
+# verified from the event poster; a feed fighter record can carry an
+# older name for the same man. Keys are mma_name_key outputs; the
+# value is the canonical key both sides fold to.
+#   Bobby Green -> King Green: he fought most of his career as Bobby
+#   Green and later legally changed his name to King Green — the
+#   name on the UFC 335 card. A feed record that still says Bobby
+#   Green is the same fighter, and on Dec 12, 2026 the exact-pair
+#   overlay discarded his finished bout for exactly this reason.
+MMA_NAME_ALIASES = {
+    "bobby green": "king green",
+}
+
+
+def mma_match_key(name):
+    """Canonical matching key: the name key folded through aliases."""
+    key = mma_name_key(name)
+    return MMA_NAME_ALIASES.get(key, key)
+
+
+def _mma_surname_compatible(key_a, key_b):
+    """Same surname (last token) AND compatible first names.
+
+    Compatible means equal, or one a prefix of the other with at
+    least 3 letters (chris / christopher). Different first names
+    that merely share a surname — justin tafa vs junior tafa,
+    brothers — are NOT compatible.
+    """
+    a, b = key_a.split(), key_b.split()
+    if not a or not b or a[-1] != b[-1]:
+        return False
+    fa, fb = a[0], b[0]
+    if fa == fb:
+        return True
+    short, long_ = (fa, fb) if len(fa) <= len(fb) else (fb, fa)
+    return len(short) >= 3 and long_.startswith(short)
+
+
+def mma_pair_tier(bout_a, bout_b, feed_first, feed_second):
+    """How surely a feed fight is a card bout: 2, 1, or 0.
+
+    Tier 2 — both fighters match by canonical key (exact name or a
+    known alias), in either corner order.
+    Tier 1 — one fighter matches by canonical key AND the other
+    matches by surname with a compatible first name. A surname-only
+    match on BOTH sides is never a match (tier 0): two shared
+    surnames prove nothing about which fight this is.
+    """
+    bout = (mma_match_key(bout_a), mma_match_key(bout_b))
+    feed = (mma_match_key(feed_first), mma_match_key(feed_second))
+    for order in ((0, 1), (1, 0)):
+        if bout[0] == feed[order[0]] and bout[1] == feed[order[1]]:
+            return 2
+        if (bout[0] == feed[order[0]]
+                and _mma_surname_compatible(bout[1], feed[order[1]])):
+            return 1
+    return 0
 
 
 def mma_fight_view(raw):

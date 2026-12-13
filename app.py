@@ -29,6 +29,7 @@ from flask import (Flask, abort, jsonify, make_response, redirect,
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import apisports
+import ufc_profiles
 from provider import get_provider
 
 # The serving app opts in to background warming of live games'
@@ -907,7 +908,8 @@ SOON_OVERRIDES = {}
 # MST. The four early-prelim results are UFC.com's official finals.
 # Nothing here is invented: no odds, records, or stats are shown
 # unless the API-MMA feed delivers them and they match a bout below
-# by exact fighter pair (see ufc_event_view). UFC stays OUT of
+# by a confident fighter-pair match (see ufc_event_view and
+# apisports.mma_pair_tier). UFC stays OUT of
 # DATA_LEAGUES — a fight card is not a team-game slate, and the
 # board must never present it as one.
 # ---------------------------------------------------------------------------
@@ -967,26 +969,154 @@ UFC_EVENT = {
 }
 
 
+def _section_slug(title):
+    return apisports.slugify(title)
+
+
+def _record_line(rec):
+    """'36-10-0' (+ ' · 1 NC') from a profile record dict."""
+    if not rec:
+        return ""
+    line = f"{rec['wins']}-{rec['losses']}-{rec.get('draws', 0)}"
+    if rec.get("nc"):
+        line += f" · {rec['nc']} NC"
+    return line
+
+
+def _record_detail(rec):
+    """Fight-page record line: W-L-D plus the KO/submission win
+    counts the curated profile actually carries — absent when the
+    profile doesn't state them."""
+    line = _record_line(rec)
+    if not line:
+        return ""
+    parts = []
+    if rec.get("ko_wins") is not None:
+        parts.append(f"{rec['ko_wins']} KO wins")
+    if rec.get("sub_wins") is not None:
+        parts.append(f"{rec['sub_wins']} submission wins")
+    if parts:
+        line += " · " + " · ".join(parts)
+    return line
+
+
+def _title_line(title, current):
+    if current:
+        return (f"Reigning {title['promotion']} {title['division']} "
+                f"Champion")
+    return (f"Former {title['promotion']} {title['division']} "
+            f"Champion")
+
+
+def _key_entries(entries):
+    """Normalize curated key wins/losses to {opponent, method} dicts;
+    a plain-string entry is a name with no method stated."""
+    out = []
+    for e in entries or []:
+        if isinstance(e, str):
+            out.append({"opponent": e, "method": ""})
+        elif e.get("opponent"):
+            out.append({"opponent": e["opponent"],
+                        "method": e.get("method") or ""})
+    return out
+
+
+def _profile_compact(profile):
+    """The card's one-line tale of the tape: record, age, height,
+    reach — only the fields the profile actually carries."""
+    if not profile:
+        return ""
+    parts = []
+    rec = _record_line(profile.get("record"))
+    if rec:
+        parts.append(rec)
+    if profile.get("age") is not None:
+        parts.append(f"Age {profile['age']}")
+    if profile.get("height"):
+        parts.append(profile["height"])
+    if profile.get("reach"):
+        parts.append(f"Reach {profile['reach']}")
+    return " · ".join(parts)
+
+
+def _profile_side(name, profile):
+    """One fighter's fight-page block: record detail, championship
+    lines, key wins/losses — every line built only from fields the
+    curated profile carries."""
+    side = {"name": name, "profile": profile,
+            "record": _record_detail((profile or {}).get("record")),
+            "current_titles": [], "past_titles": [],
+            "key_wins": [], "key_losses": []}
+    if profile:
+        if profile.get("current_title"):
+            side["current_titles"].append(
+                _title_line(profile["current_title"], True))
+        for t in profile.get("past_titles") or []:
+            side["past_titles"].append(_title_line(t, False))
+        side["key_wins"] = _key_entries(profile.get("key_wins"))
+        side["key_losses"] = _key_entries(profile.get("key_losses"))
+    return side
+
+
+def _tape_rows(pa, pb):
+    """Tale-of-the-tape rows (Age/Height/Weight/Reach/Record): a row
+    exists only when at least one man has the value; a missing side
+    is an empty cell — absent, never a placeholder."""
+    rows = []
+
+    def add(label, va, vb):
+        if va or vb:
+            rows.append({"label": label, "a": va or "", "b": vb or ""})
+
+    pa, pb = pa or {}, pb or {}
+    add("Age",
+        str(pa["age"]) if pa.get("age") is not None else "",
+        str(pb["age"]) if pb.get("age") is not None else "")
+    add("Height", pa.get("height"), pb.get("height"))
+    add("Weight", pa.get("weight"), pb.get("weight"))
+    add("Reach", pa.get("reach"), pb.get("reach"))
+    add("Record", _record_line(pa.get("record")),
+        _record_line(pb.get("record")))
+    return rows
+
+
 def ufc_event_view():
     """The UFC 335 page model: verified card + honest feed overlay.
 
     Stage A is the card itself and never depends on the feed. Stage B
-    overlays API-MMA data ONLY where a feed fight matches a card bout
-    by exact fighter pair (either corner order) and its event names
-    UFC 335: status, winner/result line, and per-fighter stat lines
-    the feed actually sent. No match, no claim — the coverage line
-    says plainly whether the live feed is connected.
+    overlays API-MMA data ONLY where a feed fight confidently matches
+    a card bout (apisports.mma_pair_tier: both fighters by canonical
+    name key — exact or known alias — or one exact plus the other by
+    surname with a compatible first name, and only when that claim is
+    unambiguous) and its event names UFC 335: status, winner/result
+    line, and per-fighter stat lines the feed actually sent. No
+    match, no claim — the coverage line says plainly whether the
+    live feed is connected.
     """
     event = json.loads(json.dumps(UFC_EVENT))  # deep copy; never mutate
     for section in event["sections"]:
-        for bout in section["bouts"]:
+        for bi, bout in enumerate(section["bouts"]):
             bout.setdefault("status", "scheduled")
             bout.setdefault("result", "")
             bout["stats"] = []
+            # Every bout is clickable: its fight page lives at
+            # /fight/<section-slug>-<index within the section>.
+            bout["url"] = (f"/fight/"
+                           f"{_section_slug(section['title'])}-{bi}")
+            # Curated public-record profiles (ufc_profiles), attached
+            # by exact card name. A fighter with no profile — or a
+            # field the profile doesn't carry — renders exactly as
+            # before: absent, never filled in.
+            bout["profile_a"] = ufc_profiles.profile_for(
+                event["name"], bout["a"])
+            bout["profile_b"] = ufc_profiles.profile_for(
+                event["name"], bout["b"])
+            bout["compact_a"] = _profile_compact(bout["profile_a"])
+            bout["compact_b"] = _profile_compact(bout["profile_b"])
     event["feed_connected"] = False
     event["coverage"] = (
-        "The full card is up now. Live round-by-round stats land "
-        "here as the feed delivers them — Pro members get the full "
+        "The full card is up now. Results and fighter stats post "
+        "here as the feed reports them — Pro members get the full "
         "UFC coverage.")
     try:
         feed = provider.ufc_feed(event["feed_date"])
@@ -994,65 +1124,144 @@ def ufc_event_view():
         feed = None
     if not feed or not feed.get("fights"):
         return event
-    by_pair = {}
+    # Event gate first: only this event's fights can ever paint, and
+    # duplicate rows for one fight id collapse to the first row.
+    feed_fights, seen_ids = [], set()
     for fight in feed["fights"]:
         if "ufc 335" not in apisports.mma_name_key(fight.get("event")):
             continue
-        pair = frozenset((apisports.mma_name_key(fight["first"]["name"]),
-                          apisports.mma_name_key(fight["second"]["name"])))
-        if len(pair) == 2:
-            by_pair[pair] = fight
-    matched = 0
-    for section in event["sections"]:
-        for bout in section["bouts"]:
-            pair = frozenset((apisports.mma_name_key(bout["a"]),
-                              apisports.mma_name_key(bout["b"])))
-            fight = by_pair.get(pair)
-            if not fight:
+        fid = fight.get("id")
+        if fid is not None:
+            if fid in seen_ids:
                 continue
-            matched += 1
-            short = fight.get("status_short") or ""
-            long = (fight.get("status_long") or "").lower()
-            if short == "FT" or "finish" in long:
-                bout["status"] = "final"
-            elif short in ("", "NS") or "not started" in long:
-                pass  # scheduled; a curated final is never downgraded
-                if bout["status"] == "final":
-                    pass
-                else:
-                    bout["status"] = "scheduled"
-            elif bout["status"] != "final":
-                # A verified official final is never downgraded by a
-                # lagging feed status.
-                bout["status"] = "live"
-                bout["status_label"] = fight.get("status_long") or "Live"
-            winner = None
-            for corner in ("first", "second"):
-                if fight[corner].get("winner") is True:
-                    winner = fight[corner]["name"]
-            result_text = feed.get("results", {}).get(fight.get("id"), "")
-            if winner and result_text:
-                bout["result"] = f"{winner} def. " + (
-                    bout["b"] if apisports.mma_name_key(winner)
-                    == apisports.mma_name_key(bout["a"]) else bout["a"]
-                ) + f" · {result_text}"
-                bout["status"] = "final"
-            elif winner and bout["status"] == "final" and not bout["result"]:
-                bout["result"] = f"Winner: {winner}"
-            stats = feed.get("stats", {})
-            for corner in ("first", "second"):
-                fighter = fight[corner]
-                line = stats.get((fight.get("id"), fighter.get("id")))
-                if line:
-                    bout["stats"].append(
-                        {"name": fighter["name"], "line": line})
+            seen_ids.add(fid)
+        feed_fights.append(fight)
+    bouts = [bout for section in event["sections"]
+             for bout in section["bouts"]]
+    # Confident claims first (tier 2: both fighters by canonical
+    # key), then tier 1 (one exact + surname with a compatible first
+    # name). A feed fight paints at most one bout; a tier-1 claim
+    # stands only when it is the bout's only candidate AND no other
+    # bout wants the same fight. Anything less sure paints nothing.
+    claims, claimed = {}, set()
+    for tier in (2, 1):
+        candidates = {}
+        for bout in bouts:
+            if id(bout) in claims:
+                continue
+            found = [f for f in feed_fights
+                     if id(f) not in claimed
+                     and apisports.mma_pair_tier(
+                         bout["a"], bout["b"], f["first"]["name"],
+                         f["second"]["name"]) == tier]
+            if found:
+                candidates[id(bout)] = (bout, found)
+        if tier == 2:
+            for bout_id, (bout, found) in candidates.items():
+                if len(found) == 1:
+                    claims[bout_id] = found[0]
+                    claimed.add(id(found[0]))
+        else:
+            wanted = {}
+            for bout_id, (bout, found) in candidates.items():
+                for f in found:
+                    wanted.setdefault(id(f), []).append(bout_id)
+            for bout_id, (bout, found) in candidates.items():
+                if len(found) == 1 and len(wanted[id(found[0])]) == 1:
+                    claims[bout_id] = found[0]
+                    claimed.add(id(found[0]))
+    matched = 0
+    for bout in bouts:
+        fight = claims.get(id(bout))
+        if not fight:
+            continue
+        matched += 1
+        short = fight.get("status_short") or ""
+        long = (fight.get("status_long") or "").lower()
+        if short == "FT" or "finish" in long:
+            bout["status"] = "final"
+        elif short in ("", "NS") or "not started" in long:
+            # Scheduled; a curated final is never downgraded.
+            if bout["status"] != "final":
+                bout["status"] = "scheduled"
+        elif bout["status"] != "final":
+            # A verified official final is never downgraded by a
+            # lagging feed status.
+            bout["status"] = "live"
+            bout["status_label"] = fight.get("status_long") or "Live"
+        winner = None
+        for corner in ("first", "second"):
+            if fight[corner].get("winner") is True:
+                winner = fight[corner]["name"]
+        # The result line uses the card's own spellings; the feed
+        # asserts only WHO won (by canonical key) and HOW.
+        winner_card = loser_card = None
+        if winner:
+            if apisports.mma_match_key(winner) \
+                    == apisports.mma_match_key(bout["a"]):
+                winner_card, loser_card = bout["a"], bout["b"]
+            else:
+                winner_card, loser_card = bout["b"], bout["a"]
+        result_text = feed.get("results", {}).get(fight.get("id"), "")
+        if winner_card and result_text:
+            bout["result"] = (f"{winner_card} def. {loser_card}"
+                              f" · {result_text}")
+            bout["status"] = "final"
+        elif winner_card and bout["status"] == "final" \
+                and not bout["result"]:
+            bout["result"] = f"Winner: {winner_card}"
+        elif result_text and bout["status"] == "final" \
+                and not bout["result"]:
+            # The feed sent the method but no winner flag: show the
+            # method it sent, never a guessed winner.
+            bout["result"] = result_text
+        stats = feed.get("stats", {})
+        for corner in ("first", "second"):
+            fighter = fight[corner]
+            line = stats.get((fight.get("id"), fighter.get("id")))
+            if line:
+                label = (bout["a"] if apisports.mma_match_key(
+                    fighter["name"]) == apisports.mma_match_key(bout["a"])
+                    else bout["b"])
+                bout["stats"].append({"name": label, "line": line})
     if matched:
         event["feed_connected"] = True
         event["coverage"] = (
             "Live feed connected — statuses, results, and fighter "
-            "stats update here as the feed delivers them. Pro "
+            "stats update here as the feed reports them. Pro "
             "members get the full UFC coverage.")
     return event
+
+
+def ufc_fight_view(slug):
+    """One bout's fight-page model, addressed /fight/<section>-<index>
+    (e.g. /fight/main-card-3). Returns None for a malformed slug, an
+    unknown section, or an out-of-range index — the route 404s.
+
+    The bout carries the same honest overlay as the card (status,
+    result, feed stat lines) plus both fighters' curated profiles
+    shaped for the page: a tale-of-the-tape table and per-fighter
+    blocks with records, championship lines, and key wins/losses.
+    """
+    m = re.match(r"^(.+)-(\d+)$", slug or "")
+    if not m:
+        return None
+    section_slug, index = m.group(1), int(m.group(2))
+    event = ufc_event_view()
+    for section in event["sections"]:
+        if _section_slug(section["title"]) != section_slug:
+            continue
+        if not 0 <= index < len(section["bouts"]):
+            return None
+        bout = section["bouts"][index]
+        return {
+            "event": event, "section": section, "bout": bout,
+            "tape": _tape_rows(bout.get("profile_a"),
+                               bout.get("profile_b")),
+            "sides": [_profile_side(bout["a"], bout.get("profile_a")),
+                      _profile_side(bout["b"], bout.get("profile_b"))],
+        }
+    return None
 
 # ---------------------------------------------------------------------------
 # Small formatting helpers
@@ -1355,6 +1564,34 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
   padding-top:9px; color:#33475e; font-size:15px; font-weight:700; }
 .fight-stats div + div { margin-top:5px; }
 .fight-stats b { color:#16283f; }
+
+/* Clickable fight cards + the fight page (tale of the tape). */
+.fightlink { display:block; color:inherit; text-decoration:none; }
+.fight-prof { margin-top:6px; color:#44586e; font-size:15px;
+  font-weight:700; }
+.fight-prof b { color:#16283f; }
+.fightsec { background:#ffffff; border:1px solid #e3dcc8;
+  border-top:4px solid #ffc933; border-radius:16px;
+  padding:16px 18px; margin-top:12px;
+  box-shadow:0 2px 8px rgba(22,40,63,.07); }
+.fightsec h3 { font-size:21px; font-weight:900; margin:0; color:#16283f; }
+.tape { width:100%; border-collapse:collapse; margin-top:10px; }
+.tape th, .tape td { padding:8px 6px; text-align:center; }
+.tape .tname { font-size:18px; font-weight:900; color:#16283f; }
+.tape .tval { font-size:19px; font-weight:900; color:#16283f; }
+.tape .tlab { color:#0a7cff; font-size:12px; font-weight:900;
+  letter-spacing:.1em; text-transform:uppercase; }
+.tape tr.rowline td, .tape tr.rowline th { border-top:1px solid #eee7d3; }
+.champ-now { margin-top:10px; background:#fff6d8;
+  border:2px solid #ffc933; border-radius:12px; padding:9px 12px;
+  font-weight:900; color:#7a5200; font-size:16px; }
+.champ-past { margin-top:8px; color:#44586e; font-weight:800;
+  font-size:15px; }
+.keylist { margin-top:12px; }
+.keylist .klab { color:#0a7cff; font-size:13px; font-weight:900;
+  letter-spacing:.1em; text-transform:uppercase; }
+.keylist .krow { font-size:16px; font-weight:700; color:#33475e;
+  margin-top:3px; }
 
 /* Player props — game-page cards, one per player, whole card taps through
    to the player page. Hit bars are 10 segments: filled = overs. */
@@ -1698,8 +1935,11 @@ UFC_PAGE = """<!doctype html>
 <h2 class="league">{{ section.title }} · {{ section.time }}</h2>
 {% for bout in section.bouts %}
 <article class="fightcard {{ 'live' if bout.status == 'live' else '' }}">
+ <a class="fightlink" href="{{ bout.url }}">
   <div class="fight-div">{{ bout.division }}</div>
   <div class="fight-names">{{ bout.a }} <span class="vs">VS</span> {{ bout.b }}</div>
+  {% if bout.compact_a %}<div class="fight-prof"><b>{{ bout.a }}:</b> {{ bout.compact_a }}</div>{% endif %}
+  {% if bout.compact_b %}<div class="fight-prof"><b>{{ bout.b }}:</b> {{ bout.compact_b }}</div>{% endif %}
   <div class="fight-meta">
     {% if bout.status == 'live' %}
       <span class="live-dot">● LIVE{% if bout.status_label %} · {{ bout.status_label }}{% endif %}</span>
@@ -1715,9 +1955,83 @@ UFC_PAGE = """<!doctype html>
     {% for s in bout.stats %}<div><b>{{ s.name }}:</b> {{ s.line }}</div>{% endfor %}
   </div>
   {% endif %}
+  <div class="tapmore">Tale of the tape &amp; fighter profiles →</div>
+ </a>
 </article>
 {% endfor %}
 {% endfor %}
+""" + FOOTER + """
+</div></body></html>
+"""
+
+FIGHT_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
+<meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{% if fight.bout.status == 'live' %}<meta http-equiv="refresh" content="15">{% endif %}
+<title>{{ fight.bout.a }} vs {{ fight.bout.b }} — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<div class="gamenav">
+  <a class="back" href="{{ url_for('home') }}?sport=mma">← Full card: {{ fight.event.name }}</a>
+</div>
+<section class="ufc-hero">
+  <div class="ufc-kicker">{{ fight.event.name }} · {{ fight.section.title }}</div>
+  <div class="ufc-name">{{ fight.bout.a }} vs {{ fight.bout.b }}</div>
+  <div class="ufc-venue">{{ fight.bout.division }} · {{ fight.section.time }} · {{ fight.event.date_label }}</div>
+</section>
+<div class="fightsec">
+  <div class="fight-meta">
+    {% if fight.bout.status == 'live' %}
+      <span class="live-dot">● LIVE{% if fight.bout.status_label %} · {{ fight.bout.status_label }}{% endif %}</span>
+    {% elif fight.bout.status == 'final' %}
+      <span class="fight-final">FINAL</span>
+    {% else %}
+      <span>{{ fight.event.venue }}</span>
+    {% endif %}
+  </div>
+  {% if fight.bout.result %}<div class="fight-result">{{ fight.bout.result }}</div>{% endif %}
+  {% if fight.tape %}
+  <table class="tape">
+    <tr><th class="tname">{{ fight.bout.a }}</th><th></th><th class="tname">{{ fight.bout.b }}</th></tr>
+    {% for row in fight.tape %}
+    <tr class="rowline"><td class="tval">{{ row.a }}</td><td class="tlab">{{ row.label }}</td><td class="tval">{{ row.b }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>
+{% for side in fight.sides %}
+{% if side.profile %}
+<div class="fightsec">
+  <h3>{{ side.name }}</h3>
+  {% if side.record %}<div class="fight-result">Record: {{ side.record }}</div>{% endif %}
+  {% for t in side.current_titles %}<div class="champ-now">{{ t }}</div>{% endfor %}
+  {% for t in side.past_titles %}<div class="champ-past">{{ t }}</div>{% endfor %}
+  {% if side.key_wins %}
+  <div class="keylist"><div class="klab">Key wins</div>
+    {% for k in side.key_wins %}<div class="krow">{{ k.opponent }}{% if k.method %} · {{ k.method }}{% endif %}</div>{% endfor %}
+  </div>
+  {% endif %}
+  {% if side.key_losses %}
+  <div class="keylist"><div class="klab">Key losses</div>
+    {% for k in side.key_losses %}<div class="krow">{{ k.opponent }}{% if k.method %} · {{ k.method }}{% endif %}</div>{% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+{% endfor %}
+{% if fight.bout.stats %}
+<div class="fightsec">
+  <h3>Fight stats — as the feed reported them</h3>
+  <div class="fight-stats">
+    {% for s in fight.bout.stats %}<div><b>{{ s.name }}:</b> {{ s.line }}</div>{% endfor %}
+  </div>
+</div>
+{% endif %}
 """ + FOOTER + """
 </div></body></html>
 """
@@ -2549,6 +2863,14 @@ def game_page(game_id):
         prop_groups=prop_groups, hist=history_rows(g),
         charts=line_charts(g), moves=latest_moves(g), pregame=pregame,
     )
+
+
+@app.route("/fight/<slug>")
+def fight_page(slug):
+    view = ufc_fight_view(slug)
+    if view is None:
+        abort(404)
+    return render_template_string(FIGHT_PAGE, fight=view)
 
 
 @app.route("/player/<slug>")
