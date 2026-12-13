@@ -2205,6 +2205,80 @@ def _bb_opp(raw_game, team_id, code_table=None):
     return ""
 
 
+class MMAProvider:
+    """API-MMA feed for the UFC event page (added Dec 12, 2026).
+
+    Not a games provider: a fight card is not a slate of team games,
+    so this deliberately stays out of PROVIDER_SPORT_ORDER and the
+    board. It fetches one day's fights plus that day's results and
+    fighter statistics through the shared ApiSportsClient (same
+    x-apisports-key header, TTL cache, and daily-budget guard as the
+    launch families) and returns normalized rows. ANY failure — no
+    key, HTTP error, envelope errors, unexpected shape — returns
+    empty lists, and the UFC page falls back to its verified card
+    with no feed claims. Feed rows are only ever overlaid onto
+    exact fighter-pair matches by the caller.
+    """
+
+    sport = "mma"
+    api_base = "https://v1.mma.api-sports.io"  # API-MMA
+
+    def __init__(self, api_key):
+        self.api_key = api_key
+        self._client = None
+
+    def _mma_client(self):
+        if self._client is None:
+            self._client = apisports.ApiSportsClient(
+                "mma", self.api_base, self.api_key)
+        return self._client
+
+    def fights_for_date(self, date_iso):
+        """{'fights': [...], 'results': {fight_id: text},
+        'stats': {(fight_id, fighter_id): line}} for one Denver date.
+        Empty structures on any failure; never raises."""
+        empty = {"fights": [], "results": {}, "stats": {}}
+        if not self.api_key:
+            return empty
+        try:
+            client = self._mma_client()
+            raw_fights = client.get(
+                "/fights",
+                {"date": date_iso, "timezone": "America/Denver"},
+                ttl=TTL_LIVE)
+            if not raw_fights:
+                return empty
+            fights = [v for v in (apisports.mma_fight_view(r)
+                                  for r in raw_fights) if v]
+            if not fights:
+                return empty
+            results = {}
+            raw_results = client.get(
+                "/fights/results", {"date": date_iso}, ttl=TTL_LIVE)
+            for row in raw_results or []:
+                if isinstance(row, dict) and row.get("fight_id") is not None:
+                    text = apisports.mma_result_text(row)
+                    if text:
+                        results[row["fight_id"]] = text
+            stats = {}
+            raw_stats = client.get(
+                "/fights/statistics/fighters", {"date": date_iso},
+                ttl=TTL_LIVE)
+            for row in raw_stats or []:
+                if not isinstance(row, dict):
+                    continue
+                fid, fighter = row.get("fight_id"), row.get("fighter_id")
+                if fid is None or fighter is None:
+                    continue
+                line = apisports.mma_stat_line(row)
+                if line:
+                    stats[(fid, fighter)] = line
+            return {"fights": fights, "results": results, "stats": stats}
+        except Exception as exc:  # never break the page on a feed bug
+            print(f"[aobe-stats] mma feed failed: {exc}", flush=True)
+            return empty
+
+
 class HockeyProvider(SportProvider):
     sport = "hockey"
     api_base = "https://v1.hockey.api-sports.io"  # API-Hockey
@@ -2259,6 +2333,12 @@ class AllSportsProvider:
                 SPORT_MOCK_PLAYERS.get(sport, []))
             for sport in PROVIDER_SPORT_ORDER
         }
+        # MMA rides along for the UFC event page only; it is not a
+        # board sport and never contributes games to the slate.
+        self.mma = MMAProvider(api_key)
+
+    def ufc_feed(self, date_iso):
+        return self.mma.fights_for_date(date_iso)
 
     def sport_provider(self, sport):
         return self.providers.get(sport)

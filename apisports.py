@@ -1950,3 +1950,117 @@ def bb_game_player_entries(response):
                 flat["type"] = slot["type"]
             out.append(flat)
     return out
+
+
+# ---------------------------------------------------------------------------
+# API-MMA mapping (added Dec 12, 2026 for UFC 335).
+#
+# Documented fight shape (API-MMA reference mirrors read Dec 12):
+#   {id, date, time, timestamp, timezone, event, category, main_card,
+#    status: {long, short},
+#    fighters: {first: {id, name, photo, winner},
+#               second: {id, name, photo, winner}}}
+# Results rows carry {fight_id, won_type, round, minute, ko_type,
+# sub_type, scores}; fighter-stat rows carry {fight_id, fighter_id,
+# strikes{total{head,body,legs}, power{...}}, takedowns{landed,
+# attempts}, submissions, control_time, knockdowns}.
+#
+# These mappers are deliberately strict: a row that does not carry the
+# documented identity fields maps to None and is dropped by the caller.
+# The UFC page overlays feed data only on an exact fighter-pair match
+# against its verified card, so an unexpected shape can never invent a
+# bout, a winner, or a statistic.
+# ---------------------------------------------------------------------------
+
+def mma_name_key(name):
+    """Accent/case/punctuation-insensitive fighter-name key."""
+    import unicodedata
+    text = unicodedata.normalize("NFKD", str(name or ""))
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def mma_fight_view(raw):
+    """One documented API-MMA fight row -> normalized dict, or None."""
+    if not isinstance(raw, dict):
+        return None
+    fighters = raw.get("fighters") or {}
+    first = fighters.get("first") or {}
+    second = fighters.get("second") or {}
+    if not first.get("name") or not second.get("name"):
+        return None
+    status = raw.get("status") or {}
+    return {
+        "id": raw.get("id"),
+        "event": str(raw.get("event") or ""),
+        "category": str(raw.get("category") or ""),
+        "date": str(raw.get("date") or ""),
+        "time": str(raw.get("time") or ""),
+        "timestamp": raw.get("timestamp"),
+        "main_card": bool(raw.get("main_card")),
+        "status_short": str(status.get("short") or "").upper(),
+        "status_long": str(status.get("long") or ""),
+        "first": {"id": first.get("id"), "name": str(first["name"]),
+                  "winner": first.get("winner")},
+        "second": {"id": second.get("id"), "name": str(second["name"]),
+                   "winner": second.get("winner")},
+    }
+
+
+def mma_result_text(raw):
+    """Documented result row -> plain result line, or '' if unusable.
+
+    Only fields the feed actually sent are named; an unrecognized
+    won_type is shown verbatim rather than translated by guesswork.
+    """
+    if not isinstance(raw, dict):
+        return ""
+    won = str(raw.get("won_type") or "").strip()
+    if not won:
+        return ""
+    method = {"KO": "KO", "TKO": "TKO", "SUB": "Submission",
+              "POINTS": "Decision", "DEC": "Decision"}.get(
+                  won.upper(), won)
+    detail = raw.get("sub_type") or raw.get("ko_type")
+    if detail:
+        method = f"{method} ({detail})"
+    parts = [method]
+    rnd = _int(raw.get("round"))
+    minute = str(raw.get("minute") or "").strip()
+    if rnd is not None:
+        parts.append(f"Round {rnd}" + (f", {minute}" if minute else ""))
+    scores = raw.get("scores")
+    if isinstance(scores, list) and scores:
+        clean = [str(s) for s in scores if str(s).strip()]
+        if clean:
+            parts.append(", ".join(clean))
+    return " · ".join(parts)
+
+
+def mma_stat_line(raw):
+    """Documented fighter-stat row -> glanceable stat line, or ''."""
+    if not isinstance(raw, dict):
+        return ""
+    parts = []
+    strikes = raw.get("strikes") or {}
+    total = strikes.get("total") or {}
+    landed = [_int(total.get(k)) for k in ("head", "body", "legs")]
+    if all(v is not None for v in landed):
+        parts.append(f"Strikes {sum(landed)} "
+                     f"(head {landed[0]} · body {landed[1]} · "
+                     f"legs {landed[2]})")
+    takedowns = raw.get("takedowns") or {}
+    td_landed, td_att = _int(takedowns.get("landed")), _int(
+        takedowns.get("attempts"))
+    if td_landed is not None and td_att is not None:
+        parts.append(f"Takedowns {td_landed}/{td_att}")
+    subs = _int(raw.get("submissions"))
+    if subs is not None:
+        parts.append(f"Sub attempts {subs}")
+    knockdowns = _int(raw.get("knockdowns"))
+    if knockdowns is not None:
+        parts.append(f"Knockdowns {knockdowns}")
+    control = str(raw.get("control_time") or "").strip()
+    if control:
+        parts.append(f"Control {control}")
+    return " · ".join(parts)

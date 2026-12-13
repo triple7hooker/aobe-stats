@@ -891,17 +891,163 @@ MORE_SPORTS = ["Rugby", "Volleyball", "Handball", "Cricket", "Esports"]
 # until its real feed is live — the override announces coverage, it
 # never presents the league as a live-data league, and it never names
 # a fight or fighter the feed has not delivered yet.
-SOON_OVERRIDES = {
-    "UFC": {
-        "title": "UFC",
-        "big": "Live coverage starts tonight — Saturday, Dec 12.",
-        "line": "Full fight cards, the odds on every fight, and live "
-                "round-by-round stats arrive with tonight's event. "
-                "Pro members get the full UFC coverage as it rolls "
-                "out tonight.",
-        "pro": True,
-    },
+SOON_OVERRIDES = {}
+
+# ---------------------------------------------------------------------------
+# UFC 335 event page (Dec 12, 2026).
+#
+# The card below is the verified UFC.com card, checked at build time
+# on fight day: UFC 335: Oliveira vs Lopes, T-Mobile Arena, Las Vegas.
+# Early prelims 3:00 PM MST, prelims 5:00 PM MST, main card 7:00 PM
+# MST. The four early-prelim results are UFC.com's official finals.
+# Nothing here is invented: no odds, records, or stats are shown
+# unless the API-MMA feed delivers them and they match a bout below
+# by exact fighter pair (see ufc_event_view). UFC stays OUT of
+# DATA_LEAGUES — a fight card is not a team-game slate, and the
+# board must never present it as one.
+# ---------------------------------------------------------------------------
+
+UFC_EVENT = {
+    "name": "UFC 335: Oliveira vs Lopes",
+    "venue": "T-Mobile Arena · Las Vegas, Nevada",
+    "date_label": "Saturday, Dec 12, 2026",
+    "feed_date": "2026-12-12",
+    "sections": [
+        {"title": "Main Card", "time": "7:00 PM MST", "bouts": [
+            {"division": "BMF Championship · Lightweight · 5 rounds",
+             "a": "Charles Oliveira", "b": "Diego Lopes"},
+            {"division": "Heavyweight · 5 rounds",
+             "a": "Alex Pereira", "b": "Sergei Pavlovich"},
+            {"division": "Flyweight",
+             "a": "Brandon Moreno", "b": "Charles Johnson"},
+            {"division": "Catchweight (165)",
+             "a": "King Green", "b": "Jared Gordon"},
+            {"division": "Light Heavyweight",
+             "a": "Damian Pinas", "b": "Chris Ewert"},
+        ]},
+        {"title": "Prelims", "time": "5:00 PM MST", "bouts": [
+            {"division": "Bantamweight",
+             "a": "Kyler Phillips", "b": "Ethyn Ewing"},
+            {"division": "Lightweight",
+             "a": "Chase Hooper", "b": "Chris Padilla"},
+            {"division": "Bantamweight",
+             "a": "Chris Gutierrez", "b": "Cody Haddon"},
+            {"division": "Catchweight (222)",
+             "a": "Quentin Pasley", "b": "Junior Tafa"},
+        ]},
+        {"title": "Early Prelims", "time": "3:00 PM MST", "bouts": [
+            {"division": "Women's Bantamweight",
+             "a": "Jacqueline Cavalcanti", "b": "Michelle Montague",
+             "status": "final",
+             "result": "Michelle Montague def. Jacqueline Cavalcanti "
+                       "· Technical submission (kimura) · "
+                       "Round 2, 2:20"},
+            {"division": "Featherweight",
+             "a": "Malcolm Wellmaker", "b": "John Yannis",
+             "status": "final",
+             "result": "John Yannis def. Malcolm Wellmaker · "
+                       "Split decision (29-28, 28-29, 29-28)"},
+            {"division": "Women's Strawweight",
+             "a": "Angela Hill", "b": "Shanelle Dyer",
+             "status": "final",
+             "result": "Angela Hill def. Shanelle Dyer · "
+                       "Unanimous decision (29-28, 29-28, 29-28)"},
+            {"division": "Flyweight",
+             "a": "Roque Conceicao", "b": "Nilson Rojas",
+             "status": "final",
+             "result": "Roque Conceicao def. Nilson Rojas · "
+                       "Unanimous decision (30-27, 29-27, 29-27)"},
+        ]},
+    ],
 }
+
+
+def ufc_event_view():
+    """The UFC 335 page model: verified card + honest feed overlay.
+
+    Stage A is the card itself and never depends on the feed. Stage B
+    overlays API-MMA data ONLY where a feed fight matches a card bout
+    by exact fighter pair (either corner order) and its event names
+    UFC 335: status, winner/result line, and per-fighter stat lines
+    the feed actually sent. No match, no claim — the coverage line
+    says plainly whether the live feed is connected.
+    """
+    event = json.loads(json.dumps(UFC_EVENT))  # deep copy; never mutate
+    for section in event["sections"]:
+        for bout in section["bouts"]:
+            bout.setdefault("status", "scheduled")
+            bout.setdefault("result", "")
+            bout["stats"] = []
+    event["feed_connected"] = False
+    event["coverage"] = (
+        "The full card is up now. Live round-by-round stats land "
+        "here as the feed delivers them — Pro members get the full "
+        "UFC coverage.")
+    try:
+        feed = provider.ufc_feed(event["feed_date"])
+    except Exception:
+        feed = None
+    if not feed or not feed.get("fights"):
+        return event
+    by_pair = {}
+    for fight in feed["fights"]:
+        if "ufc 335" not in apisports.mma_name_key(fight.get("event")):
+            continue
+        pair = frozenset((apisports.mma_name_key(fight["first"]["name"]),
+                          apisports.mma_name_key(fight["second"]["name"])))
+        if len(pair) == 2:
+            by_pair[pair] = fight
+    matched = 0
+    for section in event["sections"]:
+        for bout in section["bouts"]:
+            pair = frozenset((apisports.mma_name_key(bout["a"]),
+                              apisports.mma_name_key(bout["b"])))
+            fight = by_pair.get(pair)
+            if not fight:
+                continue
+            matched += 1
+            short = fight.get("status_short") or ""
+            long = (fight.get("status_long") or "").lower()
+            if short == "FT" or "finish" in long:
+                bout["status"] = "final"
+            elif short in ("", "NS") or "not started" in long:
+                pass  # scheduled; a curated final is never downgraded
+                if bout["status"] == "final":
+                    pass
+                else:
+                    bout["status"] = "scheduled"
+            elif bout["status"] != "final":
+                # A verified official final is never downgraded by a
+                # lagging feed status.
+                bout["status"] = "live"
+                bout["status_label"] = fight.get("status_long") or "Live"
+            winner = None
+            for corner in ("first", "second"):
+                if fight[corner].get("winner") is True:
+                    winner = fight[corner]["name"]
+            result_text = feed.get("results", {}).get(fight.get("id"), "")
+            if winner and result_text:
+                bout["result"] = f"{winner} def. " + (
+                    bout["b"] if apisports.mma_name_key(winner)
+                    == apisports.mma_name_key(bout["a"]) else bout["a"]
+                ) + f" · {result_text}"
+                bout["status"] = "final"
+            elif winner and bout["status"] == "final" and not bout["result"]:
+                bout["result"] = f"Winner: {winner}"
+            stats = feed.get("stats", {})
+            for corner in ("first", "second"):
+                fighter = fight[corner]
+                line = stats.get((fight.get("id"), fighter.get("id")))
+                if line:
+                    bout["stats"].append(
+                        {"name": fighter["name"], "line": line})
+    if matched:
+        event["feed_connected"] = True
+        event["coverage"] = (
+            "Live feed connected — statuses, results, and fighter "
+            "stats update here as the feed delivers them. Pro "
+            "members get the full UFC coverage.")
+    return event
 
 # ---------------------------------------------------------------------------
 # Small formatting helpers
@@ -1167,6 +1313,43 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
   margin-top: 18px; }
 .chip { border:2px solid #16283f; border-radius:999px; padding: 8px 16px;
   font-weight:800; font-size: 15px; background:#ffffff; }
+
+/* UFC event page — one glance: event, start times, every bout. */
+.ufc-hero { text-align:center; background:#05070c; color:#ffffff;
+  border-radius:16px; padding:24px 16px 20px; margin-top:18px;
+  border-bottom:4px solid #ffc933; box-shadow:0 4px 18px rgba(22,40,63,.18); }
+.ufc-kicker { color:#ffc933; font-size:14px; font-weight:900;
+  letter-spacing:.18em; text-transform:uppercase; }
+.ufc-name { font-size:clamp(28px,7vw,40px); font-weight:900; line-height:1.08;
+  margin-top:6px; }
+.ufc-venue { color:#b9d2ee; font-size:16px; font-weight:700; margin-top:8px; }
+.ufc-times { display:flex; justify-content:center; gap:8px; flex-wrap:wrap;
+  margin-top:16px; }
+.ufc-times span { border:2px solid #ffc933; border-radius:999px;
+  padding:7px 13px; font-size:14px; font-weight:900; color:#ffffff; }
+.ufc-cover { background:#ffffff; border:1px solid #e3dcc8;
+  border-left:5px solid #0a7cff; border-radius:14px; padding:14px 16px;
+  margin-top:14px; font-size:16px; font-weight:700; color:#33475e; }
+.ufc-cover a { color:#0a7cff; font-weight:900; }
+.fightcard { background:#ffffff; border:1px solid #e3dcc8;
+  border-top:4px solid #ffc933; border-radius:16px; padding:16px 18px;
+  margin-bottom:12px; box-shadow:0 2px 8px rgba(22,40,63,.07); }
+.fightcard.live { border-top-color:#d92c2c; }
+.fight-div { color:#0a7cff; font-size:13px; font-weight:900;
+  letter-spacing:.1em; text-transform:uppercase; }
+.fight-names { font-size:clamp(20px,5.4vw,25px); font-weight:900;
+  line-height:1.2; margin-top:5px; }
+.fight-names .vs { color:#b97e00; font-size:.72em; letter-spacing:.08em; }
+.fight-meta { display:flex; justify-content:space-between; gap:10px;
+  flex-wrap:wrap; margin-top:10px; color:#44586e; font-size:15px;
+  font-weight:800; }
+.fight-final { color:#14532d; }
+.fight-result { margin-top:9px; color:#16283f; font-size:16px;
+  font-weight:800; }
+.fight-stats { margin-top:10px; border-top:1px solid #eee7d3;
+  padding-top:9px; color:#33475e; font-size:15px; font-weight:700; }
+.fight-stats div + div { margin-top:5px; }
+.fight-stats b { color:#16283f; }
 
 /* Player props — game-page cards, one per player, whole card taps through
    to the player page. Hit bars are 10 segments: filled = overs. */
@@ -1477,6 +1660,58 @@ SOON = """<!doctype html>
   <p class="soonsub">Each one joins the board in its turn.</p>
   {% endif %}
 </div>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+UFC_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
+<meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>{{ event.name }} — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + SPORT_NAV + LEAGUE_NAV + """
+<div class="wrap">
+<section class="ufc-hero">
+  <div class="ufc-kicker">UFC · Tonight</div>
+  <div class="ufc-name">{{ event.name }}</div>
+  <div class="ufc-venue">{{ event.date_label }} · {{ event.venue }}</div>
+  <div class="ufc-times">
+    <span>Early Prelims 3:00 PM MST</span>
+    <span>Prelims 5:00 PM MST</span>
+    <span>Main Card 7:00 PM MST</span>
+  </div>
+</section>
+<div class="ufc-cover">{{ event.coverage }}
+  <a href="{{ url_for('pro_page') }}">See AOBE Stats Pro →</a></div>
+{% for section in event.sections %}
+<h2 class="league">{{ section.title }} · {{ section.time }}</h2>
+{% for bout in section.bouts %}
+<article class="fightcard {{ 'live' if bout.status == 'live' else '' }}">
+  <div class="fight-div">{{ bout.division }}</div>
+  <div class="fight-names">{{ bout.a }} <span class="vs">VS</span> {{ bout.b }}</div>
+  <div class="fight-meta">
+    {% if bout.status == 'live' %}
+      <span class="live-dot">● LIVE{% if bout.status_label %} · {{ bout.status_label }}{% endif %}</span>
+    {% elif bout.status == 'final' %}
+      <span class="fight-final">FINAL</span>
+    {% else %}
+      <span>{{ section.title }} · {{ section.time }}</span>
+    {% endif %}
+  </div>
+  {% if bout.result %}<div class="fight-result">{{ bout.result }}</div>{% endif %}
+  {% if bout.stats %}
+  <div class="fight-stats">
+    {% for s in bout.stats %}<div><b>{{ s.name }}:</b> {{ s.line }}</div>{% endfor %}
+  </div>
+  {% endif %}
+</article>
+{% endfor %}
+{% endfor %}
 """ + FOOTER + """
 </div></body></html>
 """
@@ -2212,6 +2447,14 @@ def home():
                 "url": f"{base}?sport={sport}&league={lg}",
                 "on": league == lg,
             })
+
+    # UFC 335 event page: the MMA tab and the UFC league tab both land
+    # on tonight's verified card (feed overlay inside ufc_event_view).
+    if league == "UFC" or sport == "mma":
+        return render_template_string(
+            UFC_PAGE, event=ufc_event_view(),
+            sport_items=sport_items, league_items=league_items,
+        )
 
     # Coming soon: a sport with no live-data league on the board yet
     # (no leagues at all, like MMA — or leagues whose feeds have not lit
