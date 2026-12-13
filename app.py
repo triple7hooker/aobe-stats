@@ -77,6 +77,42 @@ STRIPE_FOUNDING_YEARLY = os.environ.get(
     "AOBE_STRIPE_FOUNDING_YEARLY", "https://buy.stripe.com/9B66oH0jA41c2Su8pg0gw0a")
 SUPPORT_EMAIL = "thestandardgloryshop@gmail.com"
 
+# Free Pro Sunday — Sun Dec 13, 2026: every Pro section is open to
+# every visitor until midnight Denver tonight. Self-closing: when the
+# clock passes, the gates come back on their own — no second deploy.
+FREE_PRO_END = datetime(2026, 12, 14, 0, 0, tzinfo=DENVER)
+
+
+def _free_pro_open():
+    return datetime.now(DENVER) < FREE_PRO_END
+
+
+# Founding spots: the first 10 PAID Pro members. The house accounts
+# below are comped, never counted. A short cache keeps the count off
+# the per-render path.
+COMPED_EMAILS = {"triple7hooker@gmail.com", "rowdypayne19@gmail.com",
+                 "jessi.1957.willox@gmail.com"}
+_founding_cache = {"left": 10, "at": 0.0}
+
+
+def _founding_left():
+    import time as _time
+    now = _time.time()
+    if now - _founding_cache["at"] < 300:
+        return _founding_cache["left"]
+    try:
+        conn = _db()
+        rows = conn.execute(
+            "SELECT email FROM users WHERE pro = 1").fetchall()
+        conn.close()
+        paid = sum(1 for r in rows
+                   if (r["email"] or "").lower() not in COMPED_EMAILS)
+        left = max(0, 10 - paid)
+    except Exception:
+        left = _founding_cache["left"]
+    _founding_cache.update(left=left, at=now)
+    return left
+
 # --- Durable database (Turso) -------------------------------------------
 # Render's free disk is ephemeral: every restart wipes the local SQLite
 # file, taking user accounts with it. When TURSO_DATABASE_URL is set,
@@ -233,13 +269,19 @@ def current_user():
 
 @app.context_processor
 def inject_user():
-    return {"user": current_user(),
+    u = current_user()
+    free_open = _free_pro_open()
+    return {"user": u,
             "stripe_monthly": STRIPE_PRO_MONTHLY,
             "stripe_yearly": STRIPE_PRO_YEARLY,
             "stripe_founding_monthly": STRIPE_FOUNDING_MONTHLY,
             "stripe_founding_yearly": STRIPE_FOUNDING_YEARLY,
+            "free_sunday": free_open,
+            "viewer_pro": bool(u and (u["pro"] or free_open)),
+            "founding_left": _founding_left(),
             "founding_open": bool(STRIPE_FOUNDING_MONTHLY
-                                  and STRIPE_FOUNDING_YEARLY)}
+                                  and STRIPE_FOUNDING_YEARLY)
+            and _founding_left() > 0}
 
 
 def _start_session(resp, user_id):
@@ -1789,7 +1831,7 @@ HEADER = """
 <div class="acctbar">
   {% if user %}
     <span>{{ user.email }}{% if user.pro %} · <b style="color:#b97e00">PRO</b>{% endif %}</span>
-    {% if user.pro %}<a href="{{ url_for('slip_page') }}">My Ticket</a>{% else %}<a href="{{ url_for('pro_page') }}">My Ticket 🔒</a>{% endif %}
+    {% if viewer_pro %}<a href="{{ url_for('slip_page') }}">My Ticket</a>{% else %}<a href="{{ url_for('pro_page') }}">My Ticket 🔒</a>{% endif %}
     {% if not user.pro %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% endif %}
     <a href="{{ url_for('logout') }}">Sign out</a>
   {% else %}
@@ -1799,6 +1841,17 @@ HEADER = """
     <a href="{{ url_for('signup') }}">Create free account</a>
   {% endif %}
 </div>
+{% if free_sunday and not (user and user.pro) %}
+<div style="background:linear-gradient(90deg,#b97e00,#e6ac1e);color:#16283f;padding:10px 14px;text-align:center;font-weight:800;font-size:16px;line-height:1.45">
+{% if user %}
+🏈 PRO IS FREE TODAY — every Pro stat is open till midnight.
+<a href="{{ url_for('pro_page') }}" style="color:#16283f;text-decoration:underline">Want it tomorrow too? First 10 lock $4.99/mo for life →</a>
+{% else %}
+🏈 PRO IS FREE TODAY — every Pro stat opens till midnight with a free account.
+<a href="{{ url_for('signup') }}" style="color:#16283f;text-decoration:underline">Create free account →</a>
+{% endif %}
+</div>
+{% endif %}
 """
 
 SPORT_NAV = """
@@ -2290,7 +2343,7 @@ GAME = """<!doctype html>
 </div>
 
 <h3 class="block">Line movement history<span class="protag">PRO</span></h3>
-{% if user and user.pro %}
+{% if viewer_pro %}
   {% if hist %}
   <div class="logwrap">
   <table class="log">
@@ -2312,6 +2365,11 @@ GAME = """<!doctype html>
   <p>Pro members see the full history — every spread and total change,
   from the first snapshot to right now.{% if hist %} This line has already
   moved {{ hist|length }} time{{ 's' if hist|length != 1 }}.{% endif %}</p>
+  {% if free_sunday %}
+  <p><b>🏈 Today only:</b> Pro is free till midnight — a free account
+  opens this, no card.</p>
+  <a class="probtn big" href="{{ url_for('signup') }}">Create free account — free</a>
+  {% endif %}
   <a class="probtn big" href="{{ url_for('pro_page') }}">Unlock with Pro — $9.99/mo</a>
   <p style="margin-top:10px">Already paid? <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a></p>
 </div>
@@ -2430,17 +2488,23 @@ PRO = """<!doctype html>
 """ + HEADER + """
 <div class="wrap">
 <h3 class="block">AOBE Stats Pro</h3>
+{% if free_sunday and not (user and user.pro) %}
+<div class="founding" style="margin-bottom:14px">
+  <h3>🏈 TODAY IS FREE</h3>
+  <p>Every Pro stat is open till midnight tonight — free with a free
+  account, no card. Subscribe today, and it's still yours tomorrow.</p>
+</div>
+{% endif %}
 {% if founding_open %}
 <div class="founding">
   <h3>⭐ FOUNDING MEMBERS — FIRST 10 ONLY</h3>
-  <p>This site is brand new, and it's getting better every single day.
-  The first 10 Pro members lock in <b>$4.99/month or $49/year</b> — and
-  that rate never goes up for as long as you stay a member. When the 10
-  spots are gone, Pro is $9.99/month or $79/year for everyone.</p>
+  <p>The first 10 members lock <b>$4.99/month or $49/year</b> — for
+  life. Once you're in, that price never goes up. After the 10 are
+  gone, Pro is $9.99/month or $79/year.</p>
   <a class="probtn big" href="{{ stripe_founding_monthly }}">GO PRO — FOUNDING $4.99/mo</a>
   <a class="probtn big" href="{{ stripe_founding_yearly }}">GO PRO — FOUNDING $49/yr</a>
-  <p class="spots">Founding spots are counted from paid signups, in
-  order. When all 10 are taken, these buttons come down.</p>
+  <p class="spots">Spots left: {{ founding_left }} of 10 — counted
+  from paid signups, in order.</p>
 </div>
 {% endif %}
 {% if request.args.get('slip') %}
@@ -2468,38 +2532,31 @@ PRO = """<!doctype html>
   <div class="vscard pro">
     <h4>Pro — $9.99/mo or $79/yr</h4>
     <ul>
-      <li>Line movement history on every game page — live now</li>
-      <li>My Ticket — tap OVER or UNDER on any player prop to build your parlay ticket across games — live now</li>
-      <li>Deep stat sheet — rolling out to Pro members next</li>
-      <li>Trends &amp; head-to-head — rolling out to Pro members next</li>
-      <li>Injury alerts — rolling out to Pro members next</li>
-      <li>Founding price, locked in — it never goes up for you</li>
+      <li>Line movement history — every move, on every game page</li>
+      <li>My Ticket — tap OVER or UNDER, build your parlay across games</li>
+      <li>Deep stats, trends, injury alerts — coming next, same price</li>
+      <li>Founding price locked for life — it never goes up for you</li>
     </ul>
   </div>
 </div>
 
 <div class="move" style="margin-top:14px">
   <div class="ttl">Straight talk</div>
-  <div class="note">Pro today is line-movement history — every move a line
-  has made, on every game page — plus My Ticket, the planning ticket
-  where you tap OVER or UNDER on any player prop and build your parlay
-  across as many games as you like. Both live right now. The deep stat sheet,
-  trends &amp; head-to-head, and injury alerts roll out to Pro members
-  next, at this same locked founding price. We will never sell you a
-  feature that is not built yet as if it were already here.</div>
+  <div class="note">Pro today is line history plus My Ticket — both
+  live now. Deep stats, trends and injury alerts come next, at the
+  same price. We never sell you a feature that isn't built yet.</div>
 </div>
 
 <h3 class="block">What happens after you pay</h3>
 <div class="steps">
   <ol>
-    <li>Pick a plan — monthly or yearly — and you go to Stripe's secure checkout.</li>
-    <li>Pay — Stripe emails your receipt.</li>
-    <li>Create a free account here with the <b>same email</b> you paid with.</li>
-    <li>We match your payment to your account and switch Pro on — usually
-    within the hour, always within one business day. Your confirmation
-    email comes from thestandardgloryshop@gmail.com.</li>
-    <li>Sign in and the Pro sections open. Cancel anytime in Stripe —
-    Pro stays on until the end of the period you paid for.</li>
+    <li>Pick a plan. Pay at Stripe's secure checkout.</li>
+    <li>Make a free account here with the <b>same email</b> you paid with.</li>
+    <li>We match your payment and switch Pro on — usually within the
+    hour, always the same day. Confirmation comes from
+    thestandardgloryshop@gmail.com.</li>
+    <li>Sign in — Pro is open. Cancel anytime in Stripe; Pro runs to
+    the end of what you paid for.</li>
   </ol>
 </div>
 
@@ -2509,8 +2566,8 @@ PRO = """<!doctype html>
   open on your account.</div>
 </div>
 {% else %}
-<a class="probtn big" href="{{ stripe_monthly }}">Go Pro — $9.99/month</a>
-<a class="probtn big" href="{{ stripe_yearly }}">Go Pro — $79/year · Save $40</a>
+<a class="probtn big" href="{{ stripe_monthly }}">Go Pro — Regular $9.99/month</a>
+<a class="probtn big" href="{{ stripe_yearly }}">Go Pro — Regular $79/year · Save $40</a>
 {% if user %}
 <p class="factnote" style="margin-top:10px">Signed in as {{ user.email }} —
 pay with this same email and step 4 is automatic to match.</p>
@@ -2523,10 +2580,8 @@ your free account</a> with the email you paid with.</p>
 {% endif %}
 
 <div class="move" style="margin-top:14px">
-  <div class="note">And the free board stays free forever — live scores,
-  glance stat cards, and the current line on every game, no card, ever.
-  Pro pays for the history and the deep tools; it never takes the free
-  board away.</div>
+  <div class="note">The free board stays free forever. Pro pays for
+  the deep tools — it never takes the free board away.</div>
 </div>
 """ + FOOTER + """
 </div></body></html>
@@ -2547,17 +2602,22 @@ SLIP = """<!doctype html>
 <p class="factnote" style="margin-bottom:14px">My Ticket — your planning
 ticket. AOBE Stats doesn't take bets; build your parlay here, then copy
 it into your sportsbook app.</p>
-{% if user and user.pro %}
+{% if viewer_pro %}
 <p class="factnote" style="margin-bottom:14px">Tap <b>OVER</b> or
 <b>UNDER</b> on any player to add a leg. This ticket is for planning —
 it doesn't place a bet.</p>
 {% endif %}
-{% if not user or not user.pro %}
+{% if not viewer_pro %}
 <div class="locked">
   <div class="big">🔒 My Ticket is a Pro feature</div>
   <p>Tap <b>OVER</b> or <b>UNDER</b> on any player's prop and the leg
   lands here — one ticket for your whole parlay, across every game,
   that you can copy and take with you.</p>
+  {% if free_sunday %}
+  <p><b>🏈 Today only:</b> Pro is free till midnight — a free account
+  opens this, no card.</p>
+  <a class="probtn big" href="{{ url_for('signup') }}">Create free account — free</a>
+  {% endif %}
   <a class="probtn big" href="{{ url_for('pro_page') }}">Unlock with Pro — $9.99/mo</a>
   {% if not user %}<p style="margin-top:10px">Already paid? <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a></p>{% endif %}
 </div>
@@ -2907,7 +2967,7 @@ def slip_page():
     user = current_user()
     groups, ticket_text = [], ""
     leg_count = 0
-    if user and user["pro"]:
+    if user and (user["pro"] or _free_pro_open()):
         conn = _db()
         rows = conn.execute(
             "SELECT * FROM slip_items WHERE user_id = ? ORDER BY id",
@@ -2997,7 +3057,7 @@ def ticket_page():
 @app.route("/slip/add", methods=["POST"])
 def slip_add():
     user = current_user()
-    if not user or not user["pro"]:
+    if not user or not (user["pro"] or _free_pro_open()):
         return redirect(url_for("pro_page") + "?slip=1")
     label = (request.form.get("label") or "").strip()[:120]
     if not label:
@@ -3048,7 +3108,7 @@ def slip_add():
 @app.route("/slip/remove", methods=["POST"])
 def slip_remove():
     user = current_user()
-    if not user or not user["pro"]:
+    if not user or not (user["pro"] or _free_pro_open()):
         return redirect(url_for("pro_page") + "?slip=1")
     try:
         item_id = int(request.form.get("item_id") or 0)
@@ -3065,7 +3125,7 @@ def slip_remove():
 @app.route("/slip/clear", methods=["POST"])
 def slip_clear():
     user = current_user()
-    if not user or not user["pro"]:
+    if not user or not (user["pro"] or _free_pro_open()):
         return redirect(url_for("pro_page") + "?slip=1")
     conn = _db()
     conn.execute("DELETE FROM slip_items WHERE user_id = ?", (user["id"],))
