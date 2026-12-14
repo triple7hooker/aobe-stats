@@ -77,6 +77,26 @@ STRIPE_FOUNDING_YEARLY = os.environ.get(
     "AOBE_STRIPE_FOUNDING_YEARLY", "https://buy.stripe.com/9B66oH0jA41c2Su8pg0gw0a")
 SUPPORT_EMAIL = "thestandardgloryshop@gmail.com"
 
+# 7-day free Pro trial (Randy's terms, Dec 13, 2026): card up front,
+# converts on day 8 unless cancelled, plain terms on /pro BEFORE the
+# card, a reminder email on day 6, and a cancel button on /account.
+# The trial payment links are created in the Stripe dashboard (the
+# connector's Stripe writes fail, so links are dashboard-only) and
+# land here through the environment; empty until then, and the /pro
+# trial section renders ONLY when both links are set — the same
+# pattern as the founding links. A trial signup is recorded on the
+# user row (trial_end / trial_plan / trial_reminded) by the order
+# watch via /admin/member or trial_reminders.py --mark-trial, which
+# is also what the day-6 reminder job reads. STRIPE_PORTAL_URL is
+# the Stripe customer-portal link for the one-click cancel button;
+# empty falls back to a "email us to cancel" button (the support
+# inbox is watched every 30 minutes).
+STRIPE_TRIAL_MONTHLY = os.environ.get("AOBE_STRIPE_TRIAL_MONTHLY", "")
+STRIPE_TRIAL_YEARLY = os.environ.get("AOBE_STRIPE_TRIAL_YEARLY", "")
+STRIPE_PORTAL_URL = os.environ.get("AOBE_STRIPE_PORTAL_URL", "")
+TRIAL_DAYS = 7
+TRIAL_PRICES = {"monthly": "$9.99/month", "yearly": "$79/year"}
+
 # Free Pro Sunday — Sun Dec 13, 2026: every Pro section is open to
 # every visitor until midnight Denver tonight. Self-closing: when the
 # clock passes, the gates come back on their own — no second deploy.
@@ -237,7 +257,24 @@ def _db():
         if name not in existing:
             conn.execute(
                 f"ALTER TABLE slip_items ADD COLUMN {name} {decl}")
+    # Trial tracking on the user row (Dec 13, 2026): when the
+    # member's free week ends, which plan it converts to, and
+    # whether the day-6 reminder has gone out. Same guarded
+    # migration; existing members keep NULL/0 — no trial.
+    user_cols = {r["name"] for r in
+                 conn.execute("PRAGMA table_info(users)")}
+    for name, decl in _USER_ADDED_COLUMNS:
+        if name not in user_cols:
+            conn.execute(
+                f"ALTER TABLE users ADD COLUMN {name} {decl}")
     return conn
+
+
+_USER_ADDED_COLUMNS = (
+    ("trial_end", "TEXT"),
+    ("trial_plan", "TEXT NOT NULL DEFAULT ''"),
+    ("trial_reminded", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 _SLIP_ADDED_COLUMNS = (
@@ -260,11 +297,36 @@ def current_user():
         return None
     conn = _db()
     row = conn.execute(
-        "SELECT u.id, u.email, u.pro FROM sessions s "
+        "SELECT u.id, u.email, u.pro, u.trial_end, u.trial_plan, "
+        "u.trial_reminded FROM sessions s "
         "JOIN users u ON u.id = s.user_id WHERE s.token = ?",
         (token,)).fetchone()
     conn.close()
     return dict(row) if row else None
+
+
+def _trial_state(user):
+    """The signed-in member's trial facts for /account and /pro:
+    None when the member has no trial on record; otherwise the
+    end date, the plan it converts to, its price, and whether the
+    free week is still running. Dates are Denver, plain words."""
+    if not user or not user.get("trial_end"):
+        return None
+    try:
+        end = datetime.fromisoformat(user["trial_end"])
+    except (TypeError, ValueError):
+        return None
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    end_denver = end.astimezone(DENVER)
+    plan = user.get("trial_plan") or "monthly"
+    return {
+        "end": end,
+        "end_label": end_denver.strftime("%A, %B %-d"),
+        "active": datetime.now(timezone.utc) < end,
+        "plan": plan,
+        "price": TRIAL_PRICES.get(plan, TRIAL_PRICES["monthly"]),
+    }
 
 
 @app.context_processor
@@ -276,6 +338,13 @@ def inject_user():
             "stripe_yearly": STRIPE_PRO_YEARLY,
             "stripe_founding_monthly": STRIPE_FOUNDING_MONTHLY,
             "stripe_founding_yearly": STRIPE_FOUNDING_YEARLY,
+            "stripe_trial_monthly": STRIPE_TRIAL_MONTHLY,
+            "stripe_trial_yearly": STRIPE_TRIAL_YEARLY,
+            "stripe_portal_url": STRIPE_PORTAL_URL,
+            "trial_open": bool(STRIPE_TRIAL_MONTHLY
+                               and STRIPE_TRIAL_YEARLY),
+            "trial_state": _trial_state(u),
+            "support_email": SUPPORT_EMAIL,
             "free_sunday": free_open,
             "viewer_pro": bool(u and (u["pro"] or free_open)),
             "founding_left": _founding_left(),
@@ -324,9 +393,12 @@ def admin_restore():
     conn = _db()
     for r in data.get("users", []):
         conn.execute(
-            "INSERT OR IGNORE INTO users (id, email, pw_hash, pro, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (r["id"], r["email"], r["pw_hash"], r.get("pro", 0), r["created_at"]))
+            "INSERT OR IGNORE INTO users (id, email, pw_hash, pro, "
+            "created_at, trial_end, trial_plan, trial_reminded) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (r["id"], r["email"], r["pw_hash"], r.get("pro", 0),
+             r["created_at"], r.get("trial_end"),
+             r.get("trial_plan", ""), r.get("trial_reminded", 0)))
     for r in data.get("sessions", []):
         conn.execute(
             "INSERT OR IGNORE INTO sessions (token, user_id, created_at) "
@@ -362,10 +434,28 @@ def admin_member():
     pro = 1 if payload.get("pro") else 0
     conn = _db()
     cur = conn.execute("UPDATE users SET pro = ? WHERE email = ?", (pro, email))
-    conn.commit()
     found = cur.rowcount > 0
+    # Trial recording rides the same call (Dec 13, 2026): when the
+    # order watch confirms a Stripe trial checkout for this email,
+    # it passes trial_end (ISO) + trial_plan ("monthly"/"yearly")
+    # and the row gains the free-week facts the day-6 reminder job
+    # and the /account page read. A fresh trial resets the
+    # reminder flag.
+    trial = None
+    if found and payload.get("trial_end"):
+        plan = payload.get("trial_plan") or "monthly"
+        if plan not in TRIAL_PRICES:
+            plan = "monthly"
+        conn.execute(
+            "UPDATE users SET trial_end = ?, trial_plan = ?, "
+            "trial_reminded = 0 WHERE email = ?",
+            (str(payload["trial_end"]), plan, email))
+        trial = {"trial_end": str(payload["trial_end"]),
+                 "trial_plan": plan}
+    conn.commit()
     conn.close()
-    return jsonify({"ok": found, "email": email, "pro": pro})
+    return jsonify({"ok": found, "email": email, "pro": pro,
+                    "trial": trial})
 
 
 # ---------------------------------------------------------------------------
@@ -378,8 +468,10 @@ def admin_member():
 # ---------------------------------------------------------------------------
 
 _PAGE_BUCKETS = {"home": "home", "game_page": "game",
-                 "player_page": "player", "pro_page": "pro"}
-_VISIT_PAGES = ["home", "game", "player", "pro"]
+                 "player_page": "player", "pro_page": "pro",
+                 "props_board": "props", "props_team": "props",
+                 "hawks_edge": "edge"}
+_VISIT_PAGES = ["home", "game", "player", "pro", "props", "edge"]
 
 
 @app.after_request
@@ -504,6 +596,76 @@ def _leg_tracking(status, value, line, side, market):
         return (f"Finished: {v} {market} — under the line ✓" if not went_over
                 else f"Finished: {v} {market} — over the line ✗")
     return ""
+
+
+def _leg_grade(status, value, line, side):
+    """One word for where a bet leg stands: won / lost / push for
+    a finished game, hitting / losing / level for a live one,
+    None when there is nothing honest to grade (no value yet, or
+    not a bet leg). A fact about the number, never a prediction."""
+    if value is None or line is None or side not in ("Over", "Under"):
+        return None
+    if status == "final":
+        if value == line:
+            return "push"
+        went_over = value > line
+        if side == "Over":
+            return "won" if went_over else "lost"
+        return "lost" if went_over else "won"
+    if status == "live":
+        if value == line:
+            return "level"
+        over = value > line
+        if side == "Over":
+            return "hitting" if over else "losing"
+        return "losing" if over else "hitting"
+    return None
+
+
+def _ticket_summary(legs):
+    """The whole ticket graded at a glance (build 1-5, item 5):
+    counts per grade plus one verdict line. Built from the same
+    live values the per-leg tracking text uses — the summary can
+    never say more than the legs themselves say. None when the
+    ticket holds no bet legs at all (legacy items don't grade)."""
+    counts = {"won": 0, "lost": 0, "push": 0, "hitting": 0,
+              "losing": 0, "level": 0, "waiting": 0}
+    bet_legs = 0
+    for leg in legs:
+        if not leg.get("bet_text"):
+            continue
+        bet_legs += 1
+        grade = _leg_grade(leg.get("_gstatus"), leg.get("_value"),
+                           leg.get("line"), leg.get("side") or "")
+        counts[grade if grade else "waiting"] += 1
+    if not bet_legs:
+        return None
+    if counts["lost"]:
+        verdict, cls = ("❌ Busted — a finished leg missed its line.",
+                        "bust")
+    elif counts["losing"]:
+        verdict, cls = ("🔴 Behind right now — a live leg is under "
+                        "its line.", "behind")
+    elif (counts["won"] and not counts["hitting"]
+          and not counts["level"] and not counts["waiting"]):
+        verdict, cls = ("✅ Winner — every leg hit.", "win")
+    elif counts["hitting"]:
+        verdict, cls = ("🟢 Winning so far — every live leg is on "
+                        "its number.", "win")
+    elif counts["won"]:
+        verdict, cls = ("🟢 On track — every finished leg hit.",
+                        "win")
+    else:
+        verdict, cls = ("⏳ Nothing decided yet — grades land as "
+                        "the games play.", "")
+    labels = (("won", "won"), ("hitting", "hitting now"),
+              ("level", "on the line"), ("losing", "behind now"),
+              ("lost", "missed"), ("push", "pushed"),
+              ("waiting", "waiting on games"))
+    line = " · ".join(f"{counts[k]} {lab}" for k, lab in labels
+                      if counts[k])
+    return {"verdict": verdict, "cls": cls, "counts": line,
+            "grades": counts}
 
 
 def _leg_live_value(game, leg):
@@ -739,8 +901,9 @@ def _esc(text):
 
 def _svg_line_chart(values, fmt, hero=False):
     """Inline SVG chart of a line's recorded history — the Kalshi
-    signature: a gold line on the white card, the opening point in
-    blue and the current point in gold, each labeled with its value.
+    signature: an electric-blue line on the white card, the opening
+    point muted and the current point in gold (the accent), each
+    labeled with its value.
     Hand-rolled SVG, no JS libraries. '' unless there are 2+ usable
     points: a chart is drawn only from real recorded snapshots,
     never interpolated or projected.
@@ -778,11 +941,11 @@ def _svg_line_chart(values, fmt, hero=False):
         f'<svg viewBox="0 0 {w} {h}" role="img" '
         f'aria-label="Line movement chart" '
         f'style="width:100%;height:auto;display:block">'
-        f'<polyline points="{coords}" fill="none" stroke="#e6a817" '
+        f'<polyline points="{coords}" fill="none" stroke="#0a7cff" '
         f'stroke-width="{stroke}" stroke-linejoin="round" '
         f'stroke-linecap="round"/>'
         f'<circle cx="{xs[0]:.1f}" cy="{ys[0]:.1f}" r="{r_open}" '
-        f'fill="#0a7cff" stroke="#ffffff" stroke-width="2"/>'
+        f'fill="#9db4cc" stroke="#ffffff" stroke-width="2"/>'
         f'<circle cx="{xs[-1]:.1f}" cy="{ys[-1]:.1f}" r="{r_now}" '
         f'fill="#ffc933" stroke="#b97e00" stroke-width="2"/>'
         f'<text x="{xs[0]:.1f}" y="{label_y}" font-size="{font}" '
@@ -1385,6 +1548,11 @@ def card_line(game):
 # off-white page, dark readable text, electric blue + gold accents from
 # the logo. The logo art has a black background baked in, so it sits in a
 # dark header band. Big type, big tap targets, stats readable at a glance.
+# Palette pass (owner direction, Dec 13 2026): electric hawk blue
+# (#0090f0 family) is the PRIMARY color — buttons, section headers,
+# links, banners, card tops. Gold is an ACCENT ONLY: the logo band,
+# founding prices, and thin highlights (the current-point dot on a
+# chart, the PRO tag). "Don't make everything just yellow."
 # ---------------------------------------------------------------------------
 
 BASE_CSS = """
@@ -1400,6 +1568,11 @@ a { color: inherit; text-decoration: none; }
 .brandband { background:#05070c; text-align:center; padding: 20px 12px 16px;
   border-bottom: 4px solid; border-image: linear-gradient(90deg,#b97e00,#ffc933,#fff0a8,#ffc933,#b97e00) 1; }
 .brandband img { width: min(340px, 84vw); height: auto; }
+/* Small gold logo on every page (owner direction, Dec 13 2026): not big
+   or flashy — the same mark, in the same place, on every page. */
+.footlogo { text-align: left; margin-bottom: 12px; }
+.footlogo img { width: 110px; height: auto; display: block;
+  background: #05070c; border-radius: 10px; padding: 6px 8px; }
 .tagline { font-weight:800; letter-spacing:.12em;
   text-transform:uppercase; font-size: clamp(14px, 3.8vw, 17px); margin-top: 4px;
   background: linear-gradient(180deg,#fff3ae 0%,#ffc933 48%,#f5a300 55%,#ffd94d 100%);
@@ -1414,15 +1587,15 @@ a { color: inherit; text-decoration: none; }
   min-height: 50px; padding: 10px 18px; border-radius: 999px;
   background:#ffffff; border: 2px solid #16283f; color:#16283f;
   font-size: 16px; font-weight: 800; white-space: nowrap; }
-.leaguenav .tab.on { background: linear-gradient(180deg,#ffe066 0%,#ffc933 45%,#f5a300 100%);
-  border-color:#d98f00; color:#16283f; box-shadow: 0 2px 8px rgba(245,163,0,.45); }
+.leaguenav .tab.on { background: linear-gradient(180deg,#00a0f0 0%,#0090f0 45%,#0070f0 100%);
+  border-color:#0070f0; color:#ffffff; box-shadow: 0 2px 8px rgba(0,112,240,.4); }
 
 h2.league { color:#16283f; font-size: 21px; font-weight: 900;
   letter-spacing:.06em; text-transform: uppercase; margin: 26px 2px 12px;
-  border-bottom: 3px solid; border-image: linear-gradient(90deg,#f5a300,#ffe066,#ffc933) 1;
+  border-bottom: 3px solid; border-image: linear-gradient(90deg,#0070f0,#4da3ff,#00a0f0) 1;
   padding-bottom: 6px; }
 .card { display:block; background:#ffffff; border:1px solid #e3dcc8;
-  border-top: 4px solid #ffc933;
+  border-top: 4px solid #0a7cff;
   border-radius: 16px; padding: 16px 18px; margin-bottom: 14px;
   box-shadow: 0 2px 8px rgba(22,40,63,.07); }
 .card:active { border-color:#0a7cff; }
@@ -1460,7 +1633,7 @@ footer.disclaimer { margin-top: 34px; border-top: 2px solid #e7dfca;
 
 h3.block { color:#16283f; font-size: 19px; font-weight: 900;
   letter-spacing:.1em; text-transform: uppercase; margin: 28px 2px 12px;
-  border-bottom: 3px solid; border-image: linear-gradient(90deg,#f5a300,#ffe066,#ffc933) 1;
+  border-bottom: 3px solid; border-image: linear-gradient(90deg,#0070f0,#4da3ff,#00a0f0) 1;
   padding-bottom: 6px; }
 
 /* Glanceable stat cards: one big number per team, one short label. */
@@ -1499,7 +1672,7 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
 .dot { display:inline-block; width:10px; height:10px; border-radius:50%;
   margin-right:6px; vertical-align: 0; }
 .dot.b { background:#0a7cff; } .dot.g { background:#ffc933; }
-.move .note { color:#a86e00; font-size: 16px; font-weight: 800; margin-top: 10px; }
+.move .note { color:#33475e; font-size: 16px; font-weight: 800; margin-top: 10px; }
 
 /* Line-movement chart (Kalshi-style sparkline) inside a .move card,
    and the big-number line strip under the game hero: the live number
@@ -1528,7 +1701,7 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
 .propnownum { font-size: 26px; font-weight: 900; color:#16283f; }
 .linestrip { display:flex; gap:12px; margin-bottom: 14px; }
 .linecell { flex:1; background:#ffffff; border:1px solid #e3dcc8;
-  border-top: 4px solid #ffc933; border-radius: 16px; padding: 12px 10px 10px;
+  border-top: 4px solid #0a7cff; border-radius: 16px; padding: 12px 10px 10px;
   text-align:center; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
 .linecell-lab { font-size: 13px; font-weight: 900; letter-spacing:.12em;
   color:#0a7cff; text-transform: uppercase; }
@@ -1555,7 +1728,7 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
 
 /* Coming-soon card for sports / leagues not on the board yet. */
 .soon { text-align:center; background:#ffffff; border:1px solid #e3dcc8;
-  border-top: 4px solid #ffc933; border-radius: 16px;
+  border-top: 4px solid #0a7cff; border-radius: 16px;
   padding: 30px 18px 26px; margin-top: 22px;
   box-shadow: 0 2px 8px rgba(22,40,63,.07); }
 .soonlogo { display:inline-block; background:#05070c; border-radius:14px;
@@ -1588,7 +1761,7 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
   margin-top:14px; font-size:16px; font-weight:700; color:#33475e; }
 .ufc-cover a { color:#0a7cff; font-weight:900; }
 .fightcard { background:#ffffff; border:1px solid #e3dcc8;
-  border-top:4px solid #ffc933; border-radius:16px; padding:16px 18px;
+  border-top:4px solid #0a7cff; border-radius:16px; padding:16px 18px;
   margin-bottom:12px; box-shadow:0 2px 8px rgba(22,40,63,.07); }
 .fightcard.live { border-top-color:#d92c2c; }
 .fight-div { color:#0a7cff; font-size:13px; font-weight:900;
@@ -1613,7 +1786,7 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
   font-weight:700; }
 .fight-prof b { color:#16283f; }
 .fightsec { background:#ffffff; border:1px solid #e3dcc8;
-  border-top:4px solid #ffc933; border-radius:16px;
+  border-top:4px solid #0a7cff; border-radius:16px;
   padding:16px 18px; margin-top:12px;
   box-shadow:0 2px 8px rgba(22,40,63,.07); }
 .fightsec h3 { font-size:21px; font-weight:900; margin:0; color:#16283f; }
@@ -1640,7 +1813,7 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
 .propteam { font-size: 17px; font-weight: 900; letter-spacing:.05em;
   margin: 20px 2px 10px; color:#16283f; }
 .propcard { display:block; background:#ffffff; border:1px solid #e3dcc8;
-  border-left: 5px solid #ffc933; border-radius: 16px;
+  border-left: 5px solid #0a7cff; border-radius: 16px;
   padding: 14px 16px; margin-bottom: 12px;
   box-shadow: 0 2px 8px rgba(22,40,63,.07); }
 .propcard:active { border-color:#0a7cff; }
@@ -1660,7 +1833,7 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
 .hitbar .seg.on { background: linear-gradient(180deg,#4da3ff,#0a7cff 60%,#0063d6);
   box-shadow: inset 0 0 0 1px rgba(0,80,180,.35); }
 .hitbar.lg .seg { height: 16px; }
-.hittext { margin-top: 6px; font-size: 15px; font-weight: 800; color:#a86e00; }
+.hittext { margin-top: 6px; font-size: 15px; font-weight: 800; color:#0070f0; }
 .tapmore { margin-top: 12px; font-size: 14px; font-weight: 800; color:#0a7cff;
   letter-spacing:.04em; }
 .factnote { color:#44586e; font-size: 15px; margin-top: 4px; }
@@ -1688,7 +1861,7 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
 
 /* Player page. */
 .phead { text-align:center; background:#ffffff; border:1px solid #e3dcc8;
-  border-top: 4px solid #ffc933; border-radius: 16px;
+  border-top: 4px solid #0a7cff; border-radius: 16px;
   padding: 20px 14px 16px; margin-top: 14px;
   box-shadow: 0 2px 8px rgba(22,40,63,.07); }
 .phead .pmeta { color:#0a7cff; letter-spacing:.18em; font-size: 14px;
@@ -1725,7 +1898,12 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   font-weight: 700; color:#44586e; text-align:center; }
 .acctbar a { color:#0a7cff; font-weight: 800; }
 .probtn { display:inline-block; padding: 9px 18px; border-radius: 999px;
-  font-weight: 900; letter-spacing:.04em; color:#16283f !important;
+  font-weight: 900; letter-spacing:.04em; color:#ffffff !important;
+  background: linear-gradient(180deg,#00a0f0 0%,#0090f0 45%,#0070f0 100%);
+  box-shadow: 0 2px 8px rgba(0,112,240,.4); }
+/* Inside the founding box the buttons stay gold: gold is the
+   founding accent (and a blue button would vanish on blue). */
+.founding .probtn { color:#16283f !important;
   background: linear-gradient(180deg,#ffe066 0%,#ffc933 45%,#f5a300 100%);
   box-shadow: 0 2px 8px rgba(245,163,0,.45); }
 .probtn.big { display:block; text-align:center; font-size: 19px;
@@ -1742,7 +1920,7 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
 @media (max-width: 560px) { .vsgrid { grid-template-columns: 1fr; } }
 .vscard { background:#ffffff; border:1px solid #e3dcc8; border-radius:16px;
   padding: 16px; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
-.vscard.pro { border: 3px solid #ffc933; }
+.vscard.pro { border: 3px solid #0a7cff; }
 .vscard h4 { font-size: 18px; font-weight: 900; margin-bottom: 8px; }
 .vscard ul { list-style: none; }
 .vscard li { padding: 5px 0 5px 24px; position: relative; font-size: 16px; }
@@ -1791,7 +1969,7 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
 .betbtn.under { background: #ffffff; border: 2px solid #16283f;
   color: #16283f; }
 .betbtn:active { filter: brightness(.93); }
-.legnum { color: #b97e00; font-weight: 900; }
+.legnum { color: #0070f0; font-weight: 900; }
 .slipitem .track { color: #14532d; }
 .wasline { color: #b97e00; font-weight: 800; font-size: 14px;
   margin-left: 8px; white-space: nowrap; }
@@ -1800,8 +1978,8 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   background:#ffffff; border: 2px solid #0a7cff; color:#0a7cff;
   font-size: 15px; font-weight: 900; letter-spacing:.03em; }
 .slipbtn:active { background:#eaf3ff; }
-.slipbtn.gold { border-color:#d98f00; color:#16283f;
-  background: linear-gradient(180deg,#ffe066 0%,#ffc933 45%,#f5a300 100%); }
+.slipbtn.gold { border-color:#0070f0; color:#ffffff;
+  background: linear-gradient(180deg,#00a0f0 0%,#0090f0 45%,#0070f0 100%); }
 .slipok { background:#e9f7ee; border:1px solid #9fd3ae; color:#14532d;
   border-radius: 12px; padding: 12px 14px; font-weight: 800;
   margin-top: 14px; text-align:center; }
@@ -1819,6 +1997,50 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
 #sliptext { width:100%; font-size: 15px; line-height: 1.5; padding: 12px;
   border: 2px solid #d8cfae; border-radius: 10px; background:#fffdf7;
   color:#16283f; font-family: inherit; }
+
+/* Build 1-5 (Dec 13, 2026): props board, Hawk's Edge, trial,
+   account, ticket summary. Same palette law: blue leads, gold
+   only accents. */
+.boardlink { display:block; text-align:center; font-weight:900;
+  color:#0070f0; font-size:16px; padding: 4px 0 14px; }
+.ranknum { display:inline-block; min-width: 34px; text-align:center;
+  background: linear-gradient(180deg,#00a0f0,#0070f0); color:#ffffff;
+  border-radius: 10px; font-weight: 900; font-size: 17px;
+  padding: 3px 0; margin-right: 8px; vertical-align: middle; }
+.edgerow { display:flex; gap:12px; align-items:center; }
+.edgepct { flex: 0 0 auto; text-align:center; min-width: 86px; }
+.edgepct .n { font-size: 30px; font-weight: 900; color:#0070f0;
+  line-height: 1.05; }
+.edgepct .d { font-size: 13px; font-weight: 900; letter-spacing:.08em;
+  text-transform: uppercase; color:#44586e; }
+.edgefacts { flex: 1; min-width: 0; }
+.edgefacts .t { font-size: 19px; font-weight: 900; }
+.edgefacts .s { color:#33475e; font-size: 15px; font-weight: 700;
+  margin-top: 2px; }
+.trialbox { background:#ffffff; border:1px solid #e3dcc8;
+  border-top: 4px solid #0a7cff; border-radius:16px;
+  padding: 18px 16px; margin-top: 16px;
+  box-shadow: 0 2px 8px rgba(22,40,63,.07); }
+.trialbox h3 { font-size: 22px; font-weight: 900; }
+.trialbox ul { list-style: none; margin-top: 10px; }
+.trialbox li { padding: 5px 0 5px 24px; position: relative;
+  font-size: 16px; }
+.trialbox li::before { content: "✓"; position: absolute; left: 2px;
+  color:#0a7cff; font-weight: 900; }
+.ticksum { border-radius: 16px; padding: 14px 16px; margin-bottom: 14px;
+  background:#ffffff; border:1px solid #e3dcc8;
+  border-left: 6px solid #0a7cff;
+  box-shadow: 0 2px 8px rgba(22,40,63,.07); }
+.ticksum .v { font-size: 20px; font-weight: 900; }
+.ticksum .c { color:#44586e; font-weight: 700; font-size: 15px;
+  margin-top: 3px; }
+.ticksum.win { border-left-color: #2e7d4f; }
+.ticksum.bust { border-left-color: #c62828; }
+.ticksum.behind { border-left-color: #e07b00; }
+.edgehero { margin-top: 14px; border-radius: 16px; overflow: hidden;
+  border: 1px solid #e3dcc8; box-shadow: 0 4px 18px rgba(22,40,63,.14);
+  line-height: 0; }
+.edgehero img { width: 100%; height: auto; display: block; }
 """
 
 HEADER = """
@@ -1830,10 +2052,13 @@ HEADER = """
   <div class="sub">Live football and basketball stats — baseball, hockey, soccer and more coming soon</div>
 </div>
 <div class="acctbar">
+  <a href="{{ url_for('props_board') }}">Props</a>
+  <a href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
   {% if user %}
-    <span>{{ user.email }}{% if user.pro %} · <b style="color:#b97e00">PRO</b>{% endif %}</span>
+    <span>{{ user.email }}{% if user.pro %} · <b style="color:#0070f0">PRO</b>{% endif %}</span>
     {% if viewer_pro %}<a href="{{ url_for('slip_page') }}">My Ticket</a>{% else %}<a href="{{ url_for('pro_page') }}">My Ticket 🔒</a>{% endif %}
     {% if not user.pro %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% endif %}
+    <a href="{{ url_for('account_page') }}">Account</a>
     <a href="{{ url_for('logout') }}">Sign out</a>
   {% else %}
     <a href="{{ url_for('login') }}">Sign in</a>
@@ -1843,13 +2068,13 @@ HEADER = """
   {% endif %}
 </div>
 {% if free_sunday and not (user and user.pro) %}
-<div style="background:linear-gradient(90deg,#b97e00,#e6ac1e);color:#16283f;padding:10px 14px;text-align:center;font-weight:800;font-size:16px;line-height:1.45">
+<div style="background:linear-gradient(90deg,#00a0f0,#0070f0);color:#ffffff;padding:10px 14px;text-align:center;font-weight:800;font-size:16px;line-height:1.45">
 {% if user %}
 🏈 PRO IS FREE TODAY — every Pro stat is open till midnight.
-<a href="{{ url_for('pro_page') }}" style="color:#16283f;text-decoration:underline">Want it tomorrow too? First 10 lock $4.99/mo for life →</a>
+<a href="{{ url_for('pro_page') }}" style="color:#ffffff;text-decoration:underline">Want it tomorrow too? First 10 lock $4.99/mo for life →</a>
 {% else %}
 🏈 PRO IS FREE TODAY — every Pro stat opens till midnight with a free account.
-<a href="{{ url_for('signup') }}" style="color:#16283f;text-decoration:underline">Create free account →</a>
+<a href="{{ url_for('signup') }}" style="color:#ffffff;text-decoration:underline">Create free account →</a>
 {% endif %}
 </div>
 {% endif %}
@@ -1875,12 +2100,19 @@ LEAGUE_NAV = """
 
 FOOTER = """
 <footer class="disclaimer">
+  <div class="footlogo"><img src="{{ url_for('static', filename='logo.png') }}" alt="AOBE Stats"></div>
+  <div style="background:linear-gradient(180deg,#00a0f0 0%,#0070f0 100%); border:2px solid #ffc933; border-radius:14px; padding:16px; text-align:center; margin-bottom:16px;">
+    <p style="font-size:19px; font-weight:900; color:#ffffff; margin:0 0 6px;">Questions? Need to cancel?</p>
+    <p style="font-size:16px; color:#ffffff; margin:0;">Email us at</p>
+    <p style="margin:2px 0 6px;"><a href="mailto:thestandardgloryshop@gmail.com" style="color:#ffd34d; font-weight:800; font-size:20px;">thestandardgloryshop@gmail.com</a></p>
+    <p style="font-size:17px; color:#ffffff; margin:0;">We take care of it fast.</p>
+  </div>
   <p style="text-align:center; font-weight:800; letter-spacing:.08em; color:#0a7cff; margin-bottom:10px;">HAWKS DON'T GUESS. THEY SEE.</p>
   <p><b>For information only.</b> The statistics shown here are facts about
   games already played or in progress, published for information and
   entertainment. No statistic, line, or trend on this site is a guarantee
   of any betting outcome, and nothing here is gambling advice.</p>
-  <p style="margin-top:8px">AOBE Stats is not a sportsbook and takes no
+  <p style="margin-top:8px">AOBE™ Stats is not a sportsbook and takes no
   wagers. If gambling stops being fun, help is free and confidential:
   call or text 1-800-GAMBLER.</p>
 </footer>
@@ -1911,6 +2143,7 @@ HOME = """<!doctype html>
   </a>
   {% endfor %}
   </div>
+  <a class="boardlink" href="{{ url_for('props_board') }}">See the full props board — every player ranked →</a>
 {% endif %}
 {% for league in leagues %}
   <h2 class="league">{{ league_names[league] }}</h2>
@@ -2203,7 +2436,7 @@ GAME = """<!doctype html>
   {% for p in t.leaders %}
   {% for w in p.window_rows %}
   <tr>
-    {% if loop.first %}<td rowspan="{{ p.window_rows | length }}">{{ p.name }}{% if p.position %} <span class="lppos">{{ p.position }}</span>{% endif %}</td>{% endif %}
+    {% if loop.first %}<td rowspan="{{ p.window_rows | length }}">{% if p.slug %}<a href="{{ url_for('player_page', slug=p.slug) }}" style="color:#0a7cff">{{ p.name }}</a>{% else %}{{ p.name }}{% endif %}{% if p.position %} <span class="lppos">{{ p.position }}</span>{% endif %}</td>{% endif %}
     <td class="winlab">{{ w.label }}</td>
     {% for label, _header in pregame.columns %}<td>{% if w.avgs[label] is not none %}<span class="lpnum">{{ w.avgs[label] }}</span>{% else %}—{% endif %}</td>{% endfor %}
     <td>{{ w.gp if w.gp is not none else '—' }}</td>
@@ -2477,6 +2710,230 @@ not a prediction of the next one.</p>
 """
 
 
+PROPS = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
+<meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Player Props Board — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Props</h3>
+<h3 class="block" style="margin-top:18px">Hottest props today</h3>
+<p class="factnote" style="margin-bottom:14px">Every player prop on
+today's board, ranked by how often the player has beaten the line in
+his last 10 games. Past results — facts, not a prediction.</p>
+{% if entries %}
+{% for e in entries %}
+<div class="propcard">
+  <div class="proprow"><span><span class="ranknum">{{ loop.index }}</span><a class="pname" href="{{ url_for('player_page', slug=e.slug) }}">{{ e.name }}</a></span>
+    <span class="ppos">{{ e.league }} · {{ e.team_abbr }}</span></div>
+  <div class="propblock">
+    <div class="propmain"><span class="pline">O/U {{ e.line }} {{ e.stat }}</span>
+      <span class="pl10">L10 avg {{ e.l10_avg }}</span></div>
+    <div class="hitbar">{% for i in range(e.of) %}<span class="seg {{ 'on' if i < e.hits }}"></span>{% endfor %}</div>
+    <div class="hittext">Hit the over in {{ e.hits }} of last {{ e.of }}</div>
+    <div class="factnote">{{ e.matchup }} · <a href="{{ url_for('game_page', game_id=e.game_id) }}" style="color:#0a7cff; font-weight:800">Game page →</a></div>
+  </div>
+  <div class="tapmore"><a href="{{ url_for('player_page', slug=e.slug) }}" style="color:#0a7cff">Tap for full player page →</a></div>
+</div>
+{% endfor %}
+{% if locked_count %}
+<div class="locked">
+  <div class="big">🔒 {{ locked_count }} more props on the board</div>
+  <p>Pro members see the whole board — every player, every prop,
+  ranked. The free board shows the top 10.</p>
+  <a class="probtn big" href="{{ url_for('pro_page') }}">Unlock with Pro — $9.99/mo</a>
+</div>
+{% endif %}
+{% else %}
+<div class="locked">
+  <div class="big">No player props on the board yet today</div>
+  <p>The board fills in as today's games get their lines and player
+  stats. Check back closer to game time — nothing here is ever
+  made up to fill the page.</p>
+  <a class="probtn big" href="{{ url_for('home') }}">See today's games</a>
+</div>
+{% endif %}
+{% if teams %}
+<h3 class="block">Pick your team</h3>
+<p class="factnote" style="margin-bottom:14px">Pick a team, then a
+player — his hit rates, last-10 log, and tonight's matchup.</p>
+{% for league, tlist in teams|groupby('league') %}
+<div class="propteam">{{ league }}</div>
+{% for t in tlist %}
+<a class="card" href="{{ url_for('props_team', league=t.league, abbr=t.team_abbr) }}">
+  <div class="row"><span class="team">{{ t.team }}</span>
+    <span class="line">{{ t.players|length }} player{{ 's' if t.players|length != 1 }}</span></div>
+  <div class="meta"><span>{{ t.matchup }}</span><span>See the players →</span></div>
+</a>
+{% endfor %}
+{% endfor %}
+{% endif %}
+""" + FOOTER + """
+</div></body></html>
+"""
+
+PROPS_TEAM = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
+<meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ grp.team }} props — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<div class="gamenav">
+  <a class="back" href="{{ url_for('props_board') }}">← All props</a>
+  <a class="back" href="{{ url_for('game_page', game_id=grp.game_id) }}">{{ grp.matchup }} game page →</a>
+</div>
+<h3 class="block">{{ grp.team }} — Player Props</h3>
+<p class="factnote" style="margin-bottom:14px">{{ grp.league }} ·
+{{ grp.matchup }} tonight. Pick a player for his full page — hit
+rates, last-10 log, and the matchup.</p>
+{% for p in grp.players %}
+<div class="propcard">
+  <div class="proprow"><a class="pname" href="{{ url_for('player_page', slug=p.slug) }}">{{ p.name }}</a>
+    <span class="ppos">{{ p.position }} · {{ p.team_abbr }}</span></div>
+  {% for prop in p.props %}
+  <div class="propblock">
+    <div class="propmain"><span class="pline">O/U {{ prop.line }} {{ prop.stat }}</span>
+      <span class="pl10">L10 avg {{ prop.l10_avg }}</span></div>
+    <div class="hitbar">{% for i in range(prop.of) %}<span class="seg {{ 'on' if i < prop.hits }}"></span>{% endfor %}</div>
+    <div class="hittext">Hit the over in {{ prop.hits }} of last {{ prop.of }}</div>
+  </div>
+  {% else %}
+  <p class="factnote" style="margin-top:8px">No prop lines for this
+  player today — his page still carries his season numbers and
+  game log.</p>
+  {% endfor %}
+  <div class="tapmore"><a href="{{ url_for('player_page', slug=p.slug) }}" style="color:#0a7cff">Tap for full player page →</a></div>
+</div>
+{% endfor %}
+""" + FOOTER + """
+</div></body></html>
+"""
+
+EDGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
+<meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{% if rows | selectattr('status', 'equalto', 'live') | list %}<meta http-equiv="refresh" content="30">{% endif %}
+<title>Hawk's Edge — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<div class="edgehero"><img src="{{ url_for('static', filename='hawks-edge-hero.webp') }}" alt="The AOBE hawk — Hawk's Edge"></div>
+<h3 class="block">Hawk's Edge — Today's Mismatches</h3>
+<p class="factnote" style="margin-bottom:14px">Today's biggest gaps
+between a team's number and its league's average — the same numbers
+on the game pages, ranked. Facts about games and season rates,
+not picks and not a promise.</p>
+{% if rows %}
+{% for r in rows %}
+<a class="card" href="{{ url_for('game_page', game_id=r.game_id) }}">
+  <div class="edgerow">
+    <div class="edgepct"><div class="n">{{ r.gap }}%</div>
+      <div class="d">{{ r.dir }} avg</div></div>
+    <div class="edgefacts">
+      <div class="t">{{ r.team }} · {{ r.label }}</div>
+      <div class="s">{{ r.value }} — league average today: {{ r.avg }}</div>
+      <div class="s">{{ r.league }} · {{ r.matchup }}{% if r.status == 'live' %} · <span class="live-dot">● LIVE</span>{% elif r.detail %} · {{ r.detail }}{% endif %}</div>
+    </div>
+  </div>
+</a>
+{% endfor %}
+{% if locked_count %}
+<div class="locked">
+  <div class="big">🔒 {{ locked_count }} more mismatches today</div>
+  <p>Pro members see the full board. The free board shows the
+  top 3 — the biggest gaps of the day.</p>
+  <a class="probtn big" href="{{ url_for('pro_page') }}">Unlock with Pro — $9.99/mo</a>
+</div>
+{% endif %}
+{% else %}
+<div class="locked">
+  <div class="big">No mismatches on the board yet today</div>
+  <p>The board needs a full slate of games with their numbers in.
+  It builds itself as today's games load — check back closer to
+  game time.</p>
+  <a class="probtn big" href="{{ url_for('home') }}">See today's games</a>
+</div>
+{% endif %}
+""" + FOOTER + """
+</div></body></html>
+"""
+
+ACCOUNT = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
+<meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your account — AOBE Stats</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Your account</h3>
+<div class="move">
+  <div class="ttl">{{ user.email }}</div>
+  {% if user.pro %}
+  <div class="note">You are Pro — every Pro section is open on your
+  account. Thank you.</div>
+  {% else %}
+  <div class="note">You are on the free board — free forever.
+  <a href="{{ url_for('pro_page') }}" style="color:#0a7cff; font-weight:800">See what Pro adds →</a></div>
+  {% endif %}
+</div>
+{% if trial_state %}
+<div class="trialbox">
+  <h3>Your free week of Pro</h3>
+  {% if trial_state.active %}
+  <ul>
+    <li>Pro is free until <b>{{ trial_state.end_label }}</b>.</li>
+    <li>On {{ trial_state.end_label }}, <b>{{ trial_state.price }}</b>
+    starts on the card you saved — unless you cancel before then.</li>
+    <li>We email you the day before the first charge. No surprises.</li>
+  </ul>
+  {% else %}
+  <div class="note" style="margin-top:8px">Your free week ended
+  {{ trial_state.end_label }}. Your plan — {{ trial_state.price }} —
+  runs from there unless you cancel.</div>
+  {% endif %}
+  {% if stripe_portal_url %}
+  <a class="probtn big" href="{{ stripe_portal_url }}">Cancel or manage billing — one click</a>
+  {% else %}
+  <a class="probtn big" href="mailto:{{ support_email }}?subject=Cancel%20my%20Pro">Cancel by email — we take care of it fast</a>
+  {% endif %}
+  <p class="factnote" style="margin-top:10px">Cancel stops the next
+  charge. Pro stays on until the end of the free week or the end of
+  what you paid for — never cut off early.</p>
+</div>
+{% elif user.pro %}
+<div class="trialbox">
+  <h3>Cancel Pro</h3>
+  <p class="factnote" style="margin-top:6px">Cancel stops the next
+  charge. Pro stays on until the end of what you paid for.</p>
+  {% if stripe_portal_url %}
+  <a class="probtn big" href="{{ stripe_portal_url }}">Cancel or manage billing — one click</a>
+  {% else %}
+  <a class="probtn big" href="mailto:{{ support_email }}?subject=Cancel%20my%20Pro">Cancel by email — we take care of it fast</a>
+  {% endif %}
+</div>
+{% endif %}
+""" + FOOTER + """
+</div></body></html>
+"""
+
 PRO = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
@@ -2535,6 +2992,8 @@ PRO = """<!doctype html>
     <ul>
       <li>Line movement history — every move, on every game page</li>
       <li>My Ticket — tap OVER or UNDER, build your parlay across games</li>
+      <li>Player props board — every prop, ranked by hit rate</li>
+      <li>Hawk's Edge — the full daily mismatch board</li>
       <li>Deep stats, trends, injury alerts — coming next, same price</li>
       <li>Founding price locked for life — it never goes up for you</li>
     </ul>
@@ -2543,10 +3002,33 @@ PRO = """<!doctype html>
 
 <div class="move" style="margin-top:14px">
   <div class="ttl">Straight talk</div>
-  <div class="note">Pro today is line history plus My Ticket — both
-  live now. Deep stats, trends and injury alerts come next, at the
-  same price. We never sell you a feature that isn't built yet.</div>
+  <div class="note">Pro today is line history, My Ticket, the full
+  props board and the full Hawk's Edge board — all live now. Deep
+  stats, trends and injury alerts come next, at the same price.
+  We never sell you a feature that isn't built yet.</div>
 </div>
+
+{% if trial_open and not (user and user.pro) %}
+<div class="trialbox">
+  <h3>Try Pro free for 7 days</h3>
+  <p class="factnote" style="margin-top:6px">Read this first — exactly
+  what happens, before any card:</p>
+  <ul>
+    <li><b>Free for 7 days.</b> You pay nothing today.</li>
+    <li>Your card is saved now. <b>On day 8, the plan you pick
+    starts</b> — $9.99/month or $79/year — unless you cancel.</li>
+    <li><b>We email you on day 6</b>, before any charge, so the
+    first charge is never a surprise.</li>
+    <li><b>Cancel in one click</b> from your Account page, or by
+    email. Cancel in the free week and you are never charged;
+    Pro runs to the end of the free week either way.</li>
+    <li>Use the <b>same email</b> at checkout as your account
+    here, so we can switch Pro on.</li>
+  </ul>
+  <a class="probtn big" href="{{ stripe_trial_monthly }}">Start free week — then $9.99/mo</a>
+  <a class="probtn big" href="{{ stripe_trial_yearly }}">Start free week — then $79/yr</a>
+</div>
+{% endif %}
 
 <h3 class="block">What happens after you pay</h3>
 <div class="steps">
@@ -2594,6 +3076,7 @@ SLIP = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+{% if any_live %}<meta http-equiv="refresh" content="30">{% endif %}
 <title>My Ticket — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -2623,6 +3106,12 @@ it doesn't place a bet.</p>
   {% if not user %}<p style="margin-top:10px">Already paid? <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a></p>{% endif %}
 </div>
 {% elif groups %}
+{% if summary %}
+<div class="ticksum {{ summary.cls }}">
+  <div class="v">{{ summary.verdict }}</div>
+  <div class="c">{{ summary.counts }} — graded live from the game stats, leg by leg below.</div>
+</div>
+{% endif %}
 {% for grp in groups %}
 <div class="propteam">{{ grp.game_label }}</div>
 <div class="move">
@@ -2762,14 +3251,16 @@ ADMIN_STATS = """<!doctype html>
     <span>Game pages <b>{{ today_counts.get('game', 0) }}</b></span></div>
   <div class="vals"><span>Player pages <b>{{ today_counts.get('player', 0) }}</b></span>
     <span>Pro page <b>{{ today_counts.get('pro', 0) }}</b></span></div>
+  <div class="vals"><span>Props board <b>{{ today_counts.get('props', 0) }}</b></span>
+    <span>Hawk's Edge <b>{{ today_counts.get('edge', 0) }}</b></span></div>
   <div class="note">Today's total: {{ today_total }} · All-time total: {{ all_time }}</div>
 </div>
 <h3 class="block">Last 14 days</h3>
 <div class="logwrap">
 <table class="log">
-  <tr><th>Day</th><th>Home</th><th>Game</th><th>Player</th><th>Pro</th><th>Total</th></tr>
+  <tr><th>Day</th><th>Home</th><th>Game</th><th>Player</th><th>Pro</th><th>Props</th><th>Edge</th><th>Total</th></tr>
   {% for d in days %}
-  <tr><td>{{ d.day }}</td><td>{{ d.counts.get('home', 0) }}</td><td>{{ d.counts.get('game', 0) }}</td><td>{{ d.counts.get('player', 0) }}</td><td>{{ d.counts.get('pro', 0) }}</td><td>{{ d.total }}</td></tr>
+  <tr><td>{{ d.day }}</td><td>{{ d.counts.get('home', 0) }}</td><td>{{ d.counts.get('game', 0) }}</td><td>{{ d.counts.get('player', 0) }}</td><td>{{ d.counts.get('pro', 0) }}</td><td>{{ d.counts.get('props', 0) }}</td><td>{{ d.counts.get('edge', 0) }}</td><td>{{ d.total }}</td></tr>
   {% endfor %}
 </table>
 </div>
@@ -2899,19 +3390,30 @@ def game_page(game_id):
     players = provider.players_for_game(game_id)
     _annotate_prop_moves(players, game_id)
     pregame = provider.pregame(game_id)
+    # Player-page links resolve through one map: feed name -> slug
+    # for every props-layer player in this game. A name that does
+    # not resolve renders as plain text, never a dead link.
+    page_slugs = {}
+    for p in players:
+        page_slugs.setdefault(apisports.slugify(p["name"]), p["slug"])
     if g.get("live_players"):
         # A Live Player Stats row links to the player's prop choices
         # only when that player actually has a page (a props-layer
         # player for this game). Rows are matched to players by feed
         # name -> slug, the same key the props layer is built on.
-        page_slugs = {}
-        for p in players:
-            page_slugs.setdefault(apisports.slugify(p["name"]), p["slug"])
         for side in ("away", "home"):
             block = g["live_players"].get(side) or {}
             for r in block.get("rows", []):
                 r["player_slug"] = page_slugs.get(
                     apisports.slugify(r.get("name") or ""))
+    if pregame:
+        # Pregame leaders get the same treatment (Dec 13, 2026):
+        # the leaders table was the one player list on the page
+        # with no way through to a player page.
+        for t in pregame.get("teams") or []:
+            for leader in t.get("leaders") or []:
+                leader["slug"] = page_slugs.get(
+                    apisports.slugify(leader.get("name") or ""))
     labels = list(g["stats"]["away"].keys())
     prop_groups = []
     for abbr, team in ((g["away_abbr"], g["away"]), (g["home_abbr"], g["home"])):
@@ -2952,6 +3454,83 @@ def pro_page():
 
 
 # ---------------------------------------------------------------------------
+# Player props hit-rate board (build 1-5, item 1).
+#
+# Every prop the props layer has built for today's games, ranked by
+# hit rate on one page — the discovery surface the player pages
+# never had (they were getting zero visits). Free sees the top 10;
+# Pro sees the whole board. The board is built from data the app
+# already fetched (provider.props_board), so it costs no extra
+# upstream requests; early in the day it is honestly empty.
+# ---------------------------------------------------------------------------
+
+_PROPS_FREE_COUNT = 10
+_EDGE_FREE_COUNT = 3
+_EDGE_ENRICH_CAP = 30
+
+
+@app.route("/props")
+def props_board():
+    entries = provider.props_board(40)
+    user = current_user()
+    pro = bool(user and (user["pro"] or _free_pro_open()))
+    locked = 0
+    if not pro and len(entries) > _PROPS_FREE_COUNT:
+        locked = len(entries) - _PROPS_FREE_COUNT
+        entries = entries[:_PROPS_FREE_COUNT]
+    return render_template_string(
+        PROPS, entries=entries, locked_count=locked,
+        teams=provider.props_teams())
+
+
+@app.route("/props/team/<league>/<abbr>")
+def props_team(league, abbr):
+    """One team's players in the props area: pick a player, land
+    on his page — hit rates, last-10 log, tonight's matchup."""
+    grp = provider.team_players(league, abbr)
+    if grp is None:
+        abort(404)
+    return render_template_string(PROPS_TEAM, grp=grp)
+
+
+@app.route("/edge")
+def hawks_edge():
+    games = [g for g in provider.todays_games()
+             if g["league"] in DATA_LEAGUES]
+    # The board reads the glance stat cards' numbers, which only
+    # exist after a game is enriched. Warm live games first, then
+    # upcoming — IN PARALLEL under one 2-second deadline (the
+    # speed rule: this page opens in ~2s even on a cold slate;
+    # a serial loop of the game page's bounded waits was the
+    # morning's hang wearing a new coat). Whatever has not landed
+    # by the deadline keeps building in the background and the
+    # board computes from what is actually there.
+    ordered = ([g for g in games if g["status"] == "live"]
+               + [g for g in games if g["status"] == "upcoming"])
+    try:
+        provider.warm_games([g["id"] for g in ordered[:_EDGE_ENRICH_CAP]],
+                            deadline_s=2.0)
+    except Exception:
+        pass
+    rows = provider.hawks_edge(games)
+    user = current_user()
+    pro = bool(user and (user["pro"] or _free_pro_open()))
+    locked = 0
+    if not pro and len(rows) > _EDGE_FREE_COUNT:
+        locked = len(rows) - _EDGE_FREE_COUNT
+        rows = rows[:_EDGE_FREE_COUNT]
+    return render_template_string(EDGE, rows=rows, locked_count=locked)
+
+
+@app.route("/account")
+def account_page():
+    user = current_user()
+    if not user:
+        return redirect(url_for("login") + "?next=/account")
+    return render_template_string(ACCOUNT)
+
+
+# ---------------------------------------------------------------------------
 # My Ticket — the Pro parlay planning ticket.
 #
 # A memory tool, nothing more: a member taps OVER or UNDER on a player
@@ -2968,6 +3547,7 @@ def slip_page():
     user = current_user()
     groups, ticket_text = [], ""
     leg_count = 0
+    summary, any_live = None, False
     if user and (user["pro"] or _free_pro_open()):
         conn = _db()
         rows = conn.execute(
@@ -2975,6 +3555,18 @@ def slip_page():
             (user["id"],)).fetchall()
         conn.close()
         legs = [dict(r) for r in rows]
+        # Speed rule (Dec 13, 2026): warm every game on the ticket
+        # — detail layers and props layers — in parallel under one
+        # 2-second deadline before grading anything, so a ticket
+        # spanning six cold games opens in ~2s instead of paying
+        # six bounded waits in a row. The grading below then reads
+        # caches; anything still building lands for the next view
+        # (the page auto-refreshes while a leg is live).
+        try:
+            provider.warm_games(
+                [leg.get("game_id") for leg in legs], players=True)
+        except Exception:
+            pass
         # One fetch per game on the ticket, shared by the ordering,
         # the live tracking, and the line-now comparison.
         games_by_id, players_cache = {}, {}
@@ -2995,8 +3587,12 @@ def slip_page():
                 game = games_by_id[gid]
             leg["bet_text"] = _leg_bet_text(leg)
             leg["tracking"] = ""
+            leg["_value"] = None
+            leg["_gstatus"] = None
             if game is not None:
+                leg["_gstatus"] = game.get("status")
                 value = _leg_live_value(game, leg)
+                leg["_value"] = value
                 if value is not None:
                     leg["tracking"] = _leg_tracking(
                         game.get("status"), value, leg.get("line"),
@@ -3020,9 +3616,15 @@ def slip_page():
                 leg_count += 1
                 it["leg_no"] = leg_count
                 flat.append(it)
+        summary = _ticket_summary(flat)
+        any_live = any(leg.get("_gstatus") == "live" for leg in flat)
         if legs:
             lines = ["MY TICKET — AOBE Stats (aobestats.com)",
                      f"Member: {user['email']}", ""]
+            if summary:
+                lines.append(f"Ticket so far: {summary['verdict']}")
+                lines.append(f"({summary['counts']})")
+                lines.append("")
             for it in flat:
                 line = f"Leg {it['leg_no']}: {it['label']}"
                 if it["bet_text"]:
@@ -3047,7 +3649,8 @@ def slip_page():
                  if ticket_text else 6)
     return render_template_string(
         SLIP, groups=groups, ticket_text=ticket_text,
-        text_rows=text_rows, leg_count=leg_count)
+        text_rows=text_rows, leg_count=leg_count,
+        summary=summary, any_live=any_live)
 
 
 @app.route("/ticket")

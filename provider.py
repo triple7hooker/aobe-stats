@@ -761,6 +761,158 @@ def _leader_rows(leaders):
     return any(p["window_rows"] for p in leaders)
 
 
+def _board_entries(players):
+    """Flatten player dicts into props-board entries: one entry
+    per (player, prop), carrying everything the board renders.
+    Entries exist only where a real prop exists — a player with
+    no prop line or no hit-rate history behind it contributes
+    nothing, so the board can never invent a row."""
+    out = []
+    for p in players:
+        for prop in p.get("props") or []:
+            out.append({
+                "slug": p["slug"], "name": p["name"],
+                "team": p["team"], "team_abbr": p["team_abbr"],
+                "league": p["league"], "sport": p["sport"],
+                "game_id": p["game_id"], "matchup": p["matchup"],
+                "market": prop["market"], "stat": prop["stat"],
+                "line": prop["line"], "l10_avg": prop["l10_avg"],
+                "hits": prop["hits"], "of": prop["of"],
+            })
+    return out
+
+
+def _board_sort(entries):
+    """Strongest hit rates first: rate, then the size of the
+    history behind it, then raw hits — a 9-of-10 outranks a
+    3-of-3, and a longer real history breaks ties."""
+    return sorted(
+        entries,
+        key=lambda e: (-(e["hits"] / e["of"]) if e["of"] else 0.0,
+                       -e["of"], -e["hits"], e["name"]))
+
+
+def _team_groups(players):
+    """Group player dicts by team for the props area's team
+    picker (Dec 13, 2026, item 1 refinement): one group per
+    (league, team) with the team's game today and its players —
+    players carrying props first, then the rest by name. A group
+    exists only where real players were built; nothing is
+    invented to fill the picker."""
+    groups = {}
+    for p in players:
+        key = (p["league"], p["team_abbr"])
+        g = groups.setdefault(key, {
+            "league": p["league"], "team": p["team"],
+            "team_abbr": p["team_abbr"], "game_id": p["game_id"],
+            "matchup": p["matchup"], "sport": p["sport"],
+            "players": []})
+        g["players"].append(p)
+    out = []
+    for g in groups.values():
+        g["players"].sort(key=lambda p: (0 if p.get("props") else 1,
+                                         p["name"]))
+        out.append(g)
+    out.sort(key=lambda g: (g["league"], g["team"]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Hawk's Edge — the daily mismatch board (build 1-5, item 2).
+#
+# A mismatch is a fact, not a pick: for every stat label the game
+# pages already show, compare each team's number against the
+# average of that same number across today's slate in the same
+# league, and rank the biggest gaps. The inputs are only the
+# normalized game dicts the app already builds (the glance stat
+# cards' own numbers — season rates before a game, live rates
+# during it), so the board costs no extra upstream requests of
+# its own; the route enriches a bounded slice of the slate first.
+# Honesty rules, same as everywhere else:
+#   * A label needs at least EDGE_MIN_GAMES games carrying it on
+#     today's slate before its "league average" means anything.
+#   * A team is only compared on a label BOTH teams carry.
+#   * No stats, no row — a game the feed has not enriched yet
+#     simply does not appear.
+# ---------------------------------------------------------------------------
+
+EDGE_MIN_GAMES = 4      # games per league/label before a gap counts
+EDGE_MAX_PER_GAME = 2   # rows per game, so one game can't flood it
+
+
+def _stat_value(text):
+    """Float from a pre-formatted stat string ('102.3', '52.1%'),
+    else None."""
+    if text is None:
+        return None
+    try:
+        return float(str(text).strip().rstrip("%"))
+    except (TypeError, ValueError):
+        return None
+
+
+def build_hawks_edge(games, limit=None):
+    """Today's biggest statistical mismatches from normalized
+    game dicts, biggest gap first. Each row: the team, the stat,
+    its number, the league's average for that stat today, and
+    how far above or below the average the team sits (percent)."""
+    cands = [g for g in games or []
+             if g.get("status") in ("live", "upcoming")]
+    pools = {}   # (league, label) -> [every team's value today]
+    parsed = {}  # game id -> {label: (away value, home value)}
+    for g in cands:
+        stats = g.get("stats") or {}
+        away, home = stats.get("away") or {}, stats.get("home") or {}
+        per = {}
+        for label in away:
+            if label not in home:
+                continue
+            av, hv = _stat_value(away[label]), _stat_value(home[label])
+            if av is None or hv is None:
+                continue
+            per[label] = (av, hv)
+            pools.setdefault((g["league"], label), []).extend([av, hv])
+        parsed[g["id"]] = per
+    rows = []
+    for g in cands:
+        for label, (av, hv) in parsed.get(g["id"], {}).items():
+            pool = pools.get((g["league"], label)) or []
+            if len(pool) < EDGE_MIN_GAMES * 2:
+                continue
+            mean = sum(pool) / len(pool)
+            if not mean:
+                continue
+            pct_fmt = "%" if "%" in label else ""
+            avg_text = apisports.fmt_avg(pool) + pct_fmt
+            for side, val in (("away", av), ("home", hv)):
+                pct = (val - mean) / abs(mean) * 100.0
+                rows.append({
+                    "game_id": g["id"], "league": g["league"],
+                    "sport": g["sport"],
+                    "matchup": f"{g['away']} @ {g['home']}",
+                    "detail": g.get("detail") or "",
+                    "status": g["status"],
+                    "label": label,
+                    "team": g[side], "team_abbr": g[f"{side}_abbr"],
+                    "value": (g.get("stats") or {}).get(side, {})
+                             .get(label),
+                    "avg": avg_text,
+                    "pct": round(pct, 1),
+                    "gap": abs(round(pct, 1)),
+                    "dir": "above" if pct >= 0 else "below",
+                })
+    rows.sort(key=lambda r: (-r["gap"], r["matchup"], r["label"]))
+    out, per_game = [], {}
+    for r in rows:
+        if per_game.get(r["game_id"], 0) >= EDGE_MAX_PER_GAME:
+            continue
+        per_game[r["game_id"]] = per_game.get(r["game_id"], 0) + 1
+        out.append(r)
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
 def _pregame_shell(game, sport, teams):
     """Assemble the game page's pre-game block from per-team pieces
     ({"side", "team", "abbr", "leaders", "team_windows"}), or None
@@ -877,6 +1029,25 @@ class SportProvider:
                                 "matchup": p["matchup"], **prop})
         return out
 
+    def props_board(self, limit=40):
+        """The player props hit-rate board (mock path): every
+        fixture player's props, ranked by hit rate."""
+        return _board_sort(_board_entries(self._mock_players))[:limit]
+
+    def props_teams(self):
+        """Team picker groups (mock path): teams with at least
+        one prop-carrying player today."""
+        return [g for g in _team_groups(self._mock_players)
+                if any(p.get("props") for p in g["players"])]
+
+    def team_players(self, league, abbr):
+        """One team's props group, or None when the team has no
+        built players in that league today."""
+        for g in _team_groups(self._mock_players):
+            if g["league"] == league and g["team_abbr"] == abbr:
+                return g
+        return None
+
     def pregame(self, game_id):
         """Mock pre-game windows, built from the fixture players'
         last-10 logs. The fixtures carry no team results (their
@@ -911,6 +1082,7 @@ class SportProvider:
                                           "avgs": season_avgs}
                 leaders.append({
                     "name": p["name"], "position": p["position"],
+                    "slug": p.get("slug"),
                     "windows": windows,
                     "window_rows": window_rows(windows),
                     "_rank": _avg_total(windows["last10"]),
@@ -1498,6 +1670,47 @@ class RealProviderMixin:
                                     "matchup": p["matchup"], **prop})
         return out
 
+    def props_board(self, limit=40):
+        """The player props hit-rate board (real path): ranked
+        from the players already built for game pages — the same
+        zero-extra-request rule as featured_props. The board
+        fills in as game pages are viewed and the warmer builds
+        live games; it never burns budget building players on
+        spec, and a player with no real prop behind him is
+        simply absent."""
+        if not self.api_key:
+            return super().props_board(limit) if _allow_mock() else []
+        players = []
+        for _ts, built in self._player_cache.values():
+            players.extend(built)
+        return _board_sort(_board_entries(players))[:limit]
+
+    def props_teams(self):
+        """Team picker groups (real path): the same already-built
+        players as the board, grouped by team — zero extra
+        upstream requests, and a team appears only when at least
+        one of its built players carries a real prop."""
+        if not self.api_key:
+            return super().props_teams() if _allow_mock() else []
+        players = []
+        for _ts, built in self._player_cache.values():
+            players.extend(built)
+        return [g for g in _team_groups(players)
+                if any(p.get("props") for p in g["players"])]
+
+    def team_players(self, league, abbr):
+        """One team's props group (real path), or None."""
+        if not self.api_key:
+            return super().team_players(league, abbr) \
+                if _allow_mock() else None
+        players = []
+        for _ts, built in self._player_cache.values():
+            players.extend(built)
+        for g in _team_groups(players):
+            if g["league"] == league and g["team_abbr"] == abbr:
+                return g
+        return None
+
 
 class FootballProvider(RealProviderMixin, SportProvider):
     sport = "football"
@@ -1884,6 +2097,7 @@ class FootballProvider(RealProviderMixin, SportProvider):
                     "name": slot["name"],
                     "position": apisports.af_player_position(
                         slot["line0"], slot["entry0"]),
+                    "slug": apisports.slugify(slot["name"]),
                     "windows": windows,
                     "window_rows": window_rows(windows),
                 })
@@ -1934,14 +2148,22 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         """Season strings to try for one league, best guess first.
         The fall leagues key by span ("2025-2026"); the WNBA is a
         summer league and the vendor keys it by calendar year, so
-        its candidates are built from the calendar year instead."""
+        its candidates are built from the calendar year instead.
+        The fall leagues also carry the bare start year ("2026")
+        as a last candidate: a league whose season registration
+        uses the other spelling must not stay dark over a string
+        (added Dec 13, 2026 — the NBA board sat empty in
+        production while the NCAA, on the span spelling, worked;
+        see _fetch_slate's date-only fallback for the other half
+        of that fix)."""
         if league_name == "WNBA":
             year = apisports.denver_today().year
             return (str(year), apisports.bb_season_span(year - 1),
                     str(year - 1))
         return (apisports.bb_season_span(),
                 apisports.bb_season_span(
-                    apisports.current_season_year() - 1))
+                    apisports.current_season_year() - 1),
+                str(apisports.current_season_year()))
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1961,13 +2183,41 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         today = apisports.denver_today().isoformat()
         for league_name, league_id, code_table in self.BB_LEAGUES:
             raw = None
-            for season in self._bb_seasons(league_name):
+            seasons = self._bb_seasons(league_name)
+            for season in seasons:
                 raw = self._bb().get("/games", {
                     "league": league_id, "season": season,
                     "date": today, "timezone": "America/Denver",
                 }, ttl=self._league_ttl(league_name))
                 if raw:
                     break
+            if not raw:
+                # Date-only fallback (Dec 13, 2026): /games accepts
+                # a date with no season at all, and a wrong season
+                # string filters a real slate down to nothing —
+                # the production NBA board sat empty for days on
+                # exactly this failure shape while the NCAA worked
+                # on the same key, host and plan. One extra call
+                # per league per slate build, only when every
+                # season attempt came back failed or empty.
+                raw = self._bb().get("/games", {
+                    "league": league_id,
+                    "date": today, "timezone": "America/Denver",
+                }, ttl=self._league_ttl(league_name))
+                if not raw:
+                    # Say it in the log, by league: an empty board
+                    # with no trace is how the NBA outage hid.
+                    # (An empty list here is a successful-but-empty
+                    # answer; None means every attempt failed —
+                    # the client's own lines above name the errors.)
+                    print(f"[aobe-stats] basketball: {league_name} "
+                          f"(league {league_id}) returned no games "
+                          f"for {today} — seasons tried: "
+                          f"{', '.join(seasons)}; date-only tried. "
+                          f"If the other leagues answer on this key, "
+                          f"check the API-Basketball dashboard for "
+                          f"this league's coverage and seasons.",
+                          flush=True)
             if raw is None:
                 # League fetch failed: no games for this league,
                 # never mock games (Dec 11, 2026 honesty fix — the
@@ -2382,6 +2632,7 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                                          BB_LEADER_LABELS)
                 leaders.append({
                     "name": slot["name"], "position": "",
+                    "slug": apisports.slugify(slot["name"]),
                     "windows": windows,
                     "window_rows": window_rows(windows),
                 })
@@ -2632,6 +2883,67 @@ class AllSportsProvider:
         for sport in ("football", "basketball"):
             out.extend(self.providers[sport].featured_props())
         return out[:limit]
+
+    def props_board(self, limit=40):
+        """The hit-rate board across both launch families,
+        merged and re-ranked as one board."""
+        out = []
+        for sport in ("football", "basketball"):
+            out.extend(self.providers[sport].props_board(limit))
+        return _board_sort(out)[:limit]
+
+    def props_teams(self):
+        """Team picker groups across both launch families."""
+        out = []
+        for sport in ("football", "basketball"):
+            out.extend(self.providers[sport].props_teams())
+        out.sort(key=lambda g: (g["league"], g["team"]))
+        return out
+
+    def team_players(self, league, abbr):
+        """One team's props group from whichever family has it."""
+        for sport in ("football", "basketball"):
+            g = self.providers[sport].team_players(league, abbr)
+            if g is not None:
+                return g
+        return None
+
+    def hawks_edge(self, games, limit=None):
+        """The daily mismatch board over normalized game dicts
+        (see build_hawks_edge)."""
+        return build_hawks_edge(games, limit)
+
+    def warm_games(self, game_ids, deadline_s=2.0, players=False):
+        """Best-effort parallel warm of game detail layers under
+        ONE overall deadline (Dec 13, 2026 — the speed rule for
+        the new pages: click to open in ~2 seconds, never a
+        serial chain of bounded waits). Every game's enrichment
+        (and, when asked, its props layer) is submitted to the
+        shared fetch pool at once; the call returns when all have
+        landed or the deadline passes, whichever comes first.
+        Stragglers keep building in the background and fill the
+        caches, so the caller serves what it has — the same
+        serve-stale contract as the game page's bounded waits —
+        and the next view is warmer. Never raises."""
+        ids = [gid for gid in dict.fromkeys(game_ids or [])
+               if gid is not None]
+        if not ids:
+            return
+        futs = []
+        for gid in ids:
+            futs.append(_FETCH_POOL.submit(self.game, gid))
+            if players:
+                futs.append(_FETCH_POOL.submit(
+                    self.players_for_game, gid))
+        deadline = time.time() + deadline_s
+        for f in futs:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                f.result(timeout=remaining)
+            except Exception:
+                pass
 
 
 def get_provider():

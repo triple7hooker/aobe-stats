@@ -705,6 +705,7 @@ _live_seen = {}  # (api, game id) -> [snapshot, first_seen_epoch]
 #    "clock": [[period, clock], last_change, armed] | null,
 #    "noclock": [first_live, period, period_since,
 #                score, score_since] | null,
+#    "frozen": [period, score, since] | null,
 #    "ever": bool}
 # (Rows persisted before the fast prong existed carry only the
 # first three noclock fields; decode pads score/score_since with
@@ -767,11 +768,13 @@ def _guard_state_of(key):
     live = _live_seen.get(key)
     clock = _clock_seen.get(key)
     noclock = _noclock_seen.get(key)
+    frozen = _frozen_seen.get(key)
     ever = key in _clock_ever
-    if live is None and clock is None and noclock is None and not ever:
+    if live is None and clock is None and noclock is None \
+            and frozen is None and not ever:
         return None
     return {"live": live, "clock": clock, "noclock": noclock,
-            "ever": ever}
+            "frozen": frozen, "ever": ever}
 
 
 def _guard_decode(payload):
@@ -794,7 +797,13 @@ def _guard_decode(payload):
         score_since = noclock[4] if len(noclock) > 4 else None
         noclock = [noclock[0], noclock[1], noclock[2], score,
                    score_since]
-    return live, clock, noclock, bool(state.get("ever"))
+    frozen = state.get("frozen")
+    if frozen is not None:
+        fscore = frozen[1]
+        if fscore is not None:
+            fscore = tuple(fscore)
+        frozen = [frozen[0], fscore, frozen[2]]
+    return live, clock, noclock, frozen, bool(state.get("ever"))
 
 
 def _guard_id_back(text):
@@ -837,7 +846,8 @@ def _guard_hydrate():
                 pruned = True
                 continue
             try:
-                live, clock, noclock, ever = _guard_decode(payload)
+                live, clock, noclock, frozen, ever = \
+                    _guard_decode(payload)
             except Exception:
                 continue
             key = (api, _guard_id_back(game_id))
@@ -848,6 +858,8 @@ def _guard_hydrate():
                     _clock_seen.setdefault(key, clock)
                 if noclock is not None:
                     _noclock_seen.setdefault(key, noclock)
+                if frozen is not None:
+                    _frozen_seen.setdefault(key, frozen)
                 if ever:
                     _clock_ever.add(key)
         if pruned:
@@ -931,6 +943,7 @@ def _reset_guard_state():
         _live_seen.clear()
         _clock_seen.clear()
         _noclock_seen.clear()
+        _frozen_seen.clear()
         _clock_ever.clear()
         _guard_dirty.clear()
         _guard_forgotten.clear()
@@ -977,10 +990,12 @@ def _forget_live(api, game_id):
     _guard_hydrate()
     key = (api, game_id)
     had = (key in _live_seen or key in _clock_seen
-           or key in _noclock_seen or key in _clock_ever)
+           or key in _noclock_seen or key in _frozen_seen
+           or key in _clock_ever)
     _live_seen.pop(key, None)
     _clock_seen.pop(key, None)
     _noclock_seen.pop(key, None)
+    _frozen_seen.pop(key, None)
     _clock_ever.discard(key)
     if had:
         _guard_dirty.discard(key)
@@ -1106,6 +1121,8 @@ HALFTIME_PERIODS = {"HT"}
 _noclock_seen = {}  # (api, game id) -> [first_live, period, period_since,
                     #                     score, score_since]
 _clock_ever = set()  # (api, game id) shown a clock while live
+_frozen_seen = {}  # (api, game id) -> [period, score, since]
+                   # for _frozen_stale below
 
 
 def _noclock_stale(api, game_id, sport, period, clock, now=None,
@@ -1169,6 +1186,75 @@ def _noclock_stale(api, game_id, sport, period, clock, now=None,
                     span = STALE_NOCLOCK_PERIOD_SPAN.get(sport)
                     result = (span is not None
                               and (now - seen[2]) >= span)
+    if changed:
+        _guard_mark(key)
+        _guard_flush()
+    return result
+
+
+# Frozen-everything demotion (added Dec 13, 2026, build 1-5 item 3).
+# The guards above each leave one gap: the noclock fast prong only
+# arms for a game that has NEVER shown a clock, and the clock rule
+# waits 35 minutes on a frozen (period, blank-timer) pair. A feed
+# that showed a clock early, then dropped the timer AND froze the
+# score in a playing period, sat in that gap. This prong closes it
+# with the joint zombie signature, measured across OUR polls:
+# the period label unchanged, NO clock shown, and the SCORE
+# unchanged — all three frozen together for the span (basketball
+# 20 minutes). Any one of the three moving restarts the stretch,
+# and a clock appearing at any poll clears it (the clock rule
+# owns clocked games).
+#
+# Why all three must be frozen — the conservative choice, from
+# the Dec 13 watchdog evidence: the two games that tripped the
+# "same period, no clock" wire that day (Lipscomb vs Eastern
+# Kentucky, Texas State vs North Texas) were REAL games still
+# being played — their scores kept moving and both later advanced
+# periods and finished. On this feed a college "Quarter" label
+# can sit unchanged across a whole half, so period + no-clock
+# alone must never demote; period + no-clock + a score that has
+# not moved in 20 minutes is a dead feed, not a slow game.
+# Halftime ("HT") is exempt, exactly as in the fast prong: a real
+# halftime is 15-20 minutes of legitimately frozen score with the
+# timer blank. "BT" is NOT exempt (the ruling the fast prong
+# already carries): a between-quarters break runs ~2 minutes, so
+# 20 frozen minutes at "BT" is itself the zombie signature.
+# Closing periods are NOT exempt either — the joint signature
+# still has to hold, and a real fourth quarter does not go 20
+# minutes without a score, a period change, or a clock.
+STALE_FROZEN_SPAN = {"basketball": 20 * 60}
+
+
+def _frozen_stale(api, game_id, sport, period, clock, now=None,
+                  score=None):
+    """True when a feed-live game shows the joint frozen
+    signature — same period, no clock, same score — across polls
+    spanning the sport's frozen span. `score` is the (home, away)
+    totals tuple; without a usable score the prong cannot arm.
+    `now` is epoch seconds (injectable for tests)."""
+    _guard_hydrate()
+    now = time.time() if now is None else now
+    key = (api, game_id)
+    span = STALE_FROZEN_SPAN.get(sport)
+    usable = (span is not None and clock is None
+              and period is not None
+              and period not in HALFTIME_PERIODS
+              and score is not None
+              and score[0] is not None and score[1] is not None)
+    changed = False
+    with _LOCK:
+        if not usable:
+            if _frozen_seen.pop(key, None) is not None:
+                changed = True
+            result = False
+        else:
+            seen = _frozen_seen.get(key)
+            if seen is None or seen[0] != period or seen[1] != score:
+                _frozen_seen[key] = [period, score, now]
+                changed = True
+                result = False
+            else:
+                result = (now - seen[2]) >= span
     if changed:
         _guard_mark(key)
         _guard_flush()
@@ -1775,7 +1861,10 @@ def map_bb_game(raw, league_name, code_table=None, now=None):
                              period, clock, now=now) or \
                 _noclock_stale("bb", raw.get("id"), "basketball",
                                period, clock, now=now,
-                               score=(snap[0], snap[1])):
+                               score=(snap[0], snap[1])) or \
+                _frozen_stale("bb", raw.get("id"), "basketball",
+                              period, clock, now=now,
+                              score=(snap[0], snap[1])):
             status, detail = "final", "Final"
     else:
         _forget_live("bb", raw.get("id"))
