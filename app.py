@@ -1847,18 +1847,6 @@ h3.block { color:#16283f; font-size: 19px; font-weight: 900;
 .lppos { color:#0a7cff; font-weight: 800; font-size: 13px;
   letter-spacing:.06em; }
 
-/* Home page: Top Player Props Today strip. */
-.propstrip { display:flex; gap: 10px; overflow-x:auto; padding: 4px 2px 12px; }
-.featcard { flex: 0 0 auto; width: 216px; background:#ffffff;
-  border:1px solid #e3dcc8; border-top: 4px solid #0a7cff; border-radius: 16px;
-  padding: 12px 14px; box-shadow: 0 2px 8px rgba(22,40,63,.07); }
-.featcard:active { border-color:#0a7cff; }
-.featcard .fname { font-size: 17px; font-weight: 900; }
-.featcard .fteam { color:#0a7cff; font-weight: 800; font-size: 13px;
-  letter-spacing:.06em; margin-top: 2px; }
-.featcard .fline { font-size: 16px; font-weight: 900; margin-top: 8px; }
-.featcard .fmeta { color:#44586e; font-weight: 700; font-size: 13px; margin-top: 6px; }
-
 /* Player page. */
 .phead { text-align:center; background:#ffffff; border:1px solid #e3dcc8;
   border-top: 4px solid #0a7cff; border-radius: 16px;
@@ -1897,6 +1885,17 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   justify-content:center; padding: 10px 12px 2px; font-size: 15px;
   font-weight: 700; color:#44586e; text-align:center; }
 .acctbar a { color:#0a7cff; font-weight: 800; }
+/* One menu on every page (owner direction, Dec 13 2026 restructure):
+   Scores · Props · Hawk's Edge · My Ticket · Pro. Blue leads; the
+   current page's item is filled. Same row, same order, everywhere. */
+.mainnav { display:flex; flex-wrap:wrap; gap:8px; align-items:center;
+  justify-content:center; padding: 12px 12px 2px; }
+.mainnav a { display:inline-block; padding: 9px 16px; border-radius: 999px;
+  border: 2px solid #0090f0; color:#0070f0; background:#ffffff;
+  font-size: 16px; font-weight: 800; white-space: nowrap; }
+.mainnav a.on { color:#ffffff;
+  background: linear-gradient(180deg,#00a0f0 0%,#0090f0 45%,#0070f0 100%);
+  box-shadow: 0 2px 8px rgba(0,112,240,.4); }
 .probtn { display:inline-block; padding: 9px 18px; border-radius: 999px;
   font-weight: 900; letter-spacing:.04em; color:#ffffff !important;
   background: linear-gradient(180deg,#00a0f0 0%,#0090f0 45%,#0070f0 100%);
@@ -2001,8 +2000,6 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
 /* Build 1-5 (Dec 13, 2026): props board, Hawk's Edge, trial,
    account, ticket summary. Same palette law: blue leads, gold
    only accents. */
-.boardlink { display:block; text-align:center; font-weight:900;
-  color:#0070f0; font-size:16px; padding: 4px 0 14px; }
 .ranknum { display:inline-block; min-width: 34px; text-align:center;
   background: linear-gradient(180deg,#00a0f0,#0070f0); color:#ffffff;
   border-radius: 10px; font-weight: 900; font-size: 17px;
@@ -2051,33 +2048,25 @@ HEADER = """
   <div class="sub">Hawk vision: every stat that decides the game, in one glance.</div>
   <div class="sub">Live football and basketball stats — baseball, hockey, soccer and more coming soon</div>
 </div>
+<nav class="mainnav">
+  <a class="{{ 'on' if request.path == '/' or request.path.startswith('/game') or request.path.startswith('/fight') else '' }}" href="{{ url_for('home') }}">Scores</a>
+  <a class="{{ 'on' if request.path.startswith('/props') or request.path.startswith('/player') else '' }}" href="{{ url_for('props_board') }}">Props</a>
+  <a class="{{ 'on' if request.path == '/edge' else '' }}" href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
+  <a class="{{ 'on' if request.path in ('/slip', '/ticket') else '' }}" href="{{ url_for('slip_page') if viewer_pro else url_for('pro_page') }}">My Ticket</a>
+  <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">Pro</a>
+</nav>
 <div class="acctbar">
-  <a href="{{ url_for('props_board') }}">Props</a>
-  <a href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
   {% if user %}
     <span>{{ user.email }}{% if user.pro %} · <b style="color:#0070f0">PRO</b>{% endif %}</span>
-    {% if viewer_pro %}<a href="{{ url_for('slip_page') }}">My Ticket</a>{% else %}<a href="{{ url_for('pro_page') }}">My Ticket 🔒</a>{% endif %}
     {% if not user.pro %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% endif %}
     <a href="{{ url_for('account_page') }}">Account</a>
     <a href="{{ url_for('logout') }}">Sign out</a>
   {% else %}
     <a href="{{ url_for('login') }}">Sign in</a>
-    <a href="{{ url_for('pro_page') }}">My Ticket 🔒</a>
     <a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>
     <a href="{{ url_for('signup') }}">Create free account</a>
   {% endif %}
 </div>
-{% if free_sunday and not (user and user.pro) %}
-<div style="background:linear-gradient(90deg,#00a0f0,#0070f0);color:#ffffff;padding:10px 14px;text-align:center;font-weight:800;font-size:16px;line-height:1.45">
-{% if user %}
-🏈 PRO IS FREE TODAY — every Pro stat is open till midnight.
-<a href="{{ url_for('pro_page') }}" style="color:#ffffff;text-decoration:underline">Want it tomorrow too? First 10 lock $4.99/mo for life →</a>
-{% else %}
-🏈 PRO IS FREE TODAY — every Pro stat opens till midnight with a free account.
-<a href="{{ url_for('signup') }}" style="color:#ffffff;text-decoration:underline">Create free account →</a>
-{% endif %}
-</div>
-{% endif %}
 """
 
 SPORT_NAV = """
@@ -2130,21 +2119,6 @@ HOME = """<!doctype html>
 <body>
 """ + HEADER + SPORT_NAV + LEAGUE_NAV + """
 <div class="wrap">
-{% if featured %}
-  <h2 class="league">Top Player Props Today</h2>
-  <div class="propstrip">
-  {% for f in featured %}
-  <a class="featcard" href="{{ url_for('player_page', slug=f.slug) }}">
-    <div class="fname">{{ f.name }}</div>
-    <div class="fteam">{{ f.team_abbr }} · {{ f.matchup }}</div>
-    <div class="fline">O/U {{ f.line }} {{ f.stat }}</div>
-    <div class="hitbar">{% for i in range(f.of) %}<span class="seg {{ 'on' if i < f.hits }}"></span>{% endfor %}</div>
-    <div class="fmeta">L10 avg {{ f.l10_avg }} · over in {{ f.hits }}/{{ f.of }}</div>
-  </a>
-  {% endfor %}
-  </div>
-  <a class="boardlink" href="{{ url_for('props_board') }}">See the full props board — every player ranked →</a>
-{% endif %}
 {% for league in leagues %}
   <h2 class="league">{{ league_names[league] }}</h2>
   {% for g in games if g.league == league %}
@@ -3364,8 +3338,8 @@ def home():
     else:
         view = games
         leagues = [lg for lg in LEAGUE_ORDER if any(g["league"] == lg for g in view)]
-    # The featured-props strip belongs to the full All Sports board only.
-    featured = provider.featured_props() if not sport and not league else []
+    # Home is scores only (owner direction, Dec 13 2026 restructure):
+    # no featured-props strip, no teasers — props live on /props.
     return render_template_string(
         HOME,
         games=view,
@@ -3373,7 +3347,6 @@ def home():
         league_names=LEAGUE_NAMES,
         sport_items=sport_items,
         league_items=league_items,
-        featured=featured,
     )
 
 
