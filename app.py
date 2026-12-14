@@ -1570,8 +1570,8 @@ a { color: inherit; text-decoration: none; }
 .brandband img { width: min(340px, 84vw); height: auto; }
 /* Small gold logo on every page (owner direction, Dec 13 2026): not big
    or flashy — the same mark, in the same place, on every page. */
-.footlogo { text-align: left; margin-bottom: 12px; }
-.footlogo img { width: 110px; height: auto; display: block;
+.footlogo { margin-left: auto; line-height: 0; }
+.footlogo img { width: 92px; height: auto; display: block; border-radius: 6px;
   background: #05070c; border-radius: 10px; padding: 6px 8px; }
 .tagline { font-weight:800; letter-spacing:.12em;
   text-transform:uppercase; font-size: clamp(14px, 3.8vw, 17px); margin-top: 4px;
@@ -2054,10 +2054,11 @@ HEADER = """
   <a class="{{ 'on' if request.path == '/edge' else '' }}" href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
   <a class="{{ 'on' if request.path in ('/slip', '/ticket') else '' }}" href="{{ url_for('slip_page') if viewer_pro else url_for('pro_page') }}">My Ticket</a>
   <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">Pro</a>
+  <span class="footlogo"><img src="{{ url_for('static', filename='logo.png') }}" alt="AOBE Stats"></span>
 </nav>
 <div class="acctbar">
   {% if user %}
-    <span>{{ user.email }}{% if user.pro %} · <b style="color:#0070f0">PRO</b>{% endif %}</span>
+    <span>Signed in{% if user.pro %} · <b style="color:#0070f0">PRO</b>{% endif %}</span>
     {% if not user.pro %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% endif %}
     <a href="{{ url_for('account_page') }}">Account</a>
     <a href="{{ url_for('logout') }}">Sign out</a>
@@ -2089,7 +2090,6 @@ LEAGUE_NAV = """
 
 FOOTER = """
 <footer class="disclaimer">
-  <div class="footlogo"><img src="{{ url_for('static', filename='logo.png') }}" alt="AOBE Stats"></div>
   <div style="background:linear-gradient(180deg,#00a0f0 0%,#0070f0 100%); border:2px solid #ffc933; border-radius:14px; padding:16px; text-align:center; margin-bottom:16px;">
     <p style="font-size:19px; font-weight:900; color:#ffffff; margin:0 0 6px;">Questions? Need to cancel?</p>
     <p style="font-size:16px; color:#ffffff; margin:0;">Email us at</p>
@@ -2859,7 +2859,7 @@ ACCOUNT = """<!doctype html>
 <div class="wrap">
 <h3 class="block">Your account</h3>
 <div class="move">
-  <div class="ttl">{{ user.email }}</div>
+  <div class="ttl">{% if user.pro %}Your Pro account{% else %}Your free account{% endif %}</div>
   {% if user.pro %}
   <div class="note">You are Pro — every Pro section is open on your
   account. Thank you.</div>
@@ -2927,6 +2927,27 @@ PRO = """<!doctype html>
   account, no card. Subscribe today, and it's still yours tomorrow.</p>
 </div>
 {% endif %}
+{% if trial_open and not (user and user.pro) %}
+<div class="trialbox">
+  <h3>Try Pro free for 7 days</h3>
+  <p class="factnote" style="margin-top:6px">Read this first — exactly
+  what happens, before any card:</p>
+  <ul>
+    <li><b>Free for 7 days.</b> You pay nothing today.</li>
+    <li>Your card is saved now. <b>On day 8, the plan you pick
+    starts</b> — $9.99/month or $79/year — unless you cancel.</li>
+    <li><b>We email you on day 6</b>, before any charge, so the
+    first charge is never a surprise.</li>
+    <li><b>Cancel in one click</b> from your Account page, or by
+    email. Cancel in the free week and you are never charged;
+    Pro runs to the end of the free week either way.</li>
+    <li>Use the <b>same email</b> at checkout as your account
+    here, so we can switch Pro on.</li>
+  </ul>
+  <a class="probtn big" href="{{ stripe_trial_monthly }}">Start free week — then $9.99/mo</a>
+  <a class="probtn big" href="{{ stripe_trial_yearly }}">Start free week — then $79/yr</a>
+</div>
+{% endif %}
 {% if founding_open %}
 <div class="founding">
   <h3>⭐ FOUNDING MEMBERS — FIRST 10 ONLY</h3>
@@ -2982,27 +3003,6 @@ PRO = """<!doctype html>
   We never sell you a feature that isn't built yet.</div>
 </div>
 
-{% if trial_open and not (user and user.pro) %}
-<div class="trialbox">
-  <h3>Try Pro free for 7 days</h3>
-  <p class="factnote" style="margin-top:6px">Read this first — exactly
-  what happens, before any card:</p>
-  <ul>
-    <li><b>Free for 7 days.</b> You pay nothing today.</li>
-    <li>Your card is saved now. <b>On day 8, the plan you pick
-    starts</b> — $9.99/month or $79/year — unless you cancel.</li>
-    <li><b>We email you on day 6</b>, before any charge, so the
-    first charge is never a surprise.</li>
-    <li><b>Cancel in one click</b> from your Account page, or by
-    email. Cancel in the free week and you are never charged;
-    Pro runs to the end of the free week either way.</li>
-    <li>Use the <b>same email</b> at checkout as your account
-    here, so we can switch Pro on.</li>
-  </ul>
-  <a class="probtn big" href="{{ stripe_trial_monthly }}">Start free week — then $9.99/mo</a>
-  <a class="probtn big" href="{{ stripe_trial_yearly }}">Start free week — then $79/yr</a>
-</div>
-{% endif %}
 
 <h3 class="block">What happens after you pay</h3>
 <div class="steps">
@@ -3026,8 +3026,8 @@ PRO = """<!doctype html>
 <a class="probtn big" href="{{ stripe_monthly }}">Go Pro — Regular $9.99/month</a>
 <a class="probtn big" href="{{ stripe_yearly }}">Go Pro — Regular $79/year · Save $40</a>
 {% if user %}
-<p class="factnote" style="margin-top:10px">Signed in as {{ user.email }} —
-pay with this same email and step 4 is automatic to match.</p>
+<p class="factnote" style="margin-top:10px">Signed in —
+pay with the same email as your account here and step 4 is automatic to match.</p>
 {% else %}
 <p class="factnote" style="margin-top:10px">Already paid?
 <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a>
