@@ -1571,7 +1571,7 @@ a { color: inherit; text-decoration: none; }
 /* Small gold logo on every page (owner direction, Dec 13 2026): not big
    or flashy — the same mark, in the same place, on every page. */
 .footlogo { margin-left: auto; line-height: 0; }
-.footlogo img { width: 92px; height: auto; display: block; border-radius: 6px;
+.footlogo img { width: 128px; height: auto; display: block; border-radius: 6px;
   background: #05070c; border-radius: 10px; padding: 6px 8px; }
 .tagline { font-weight:800; letter-spacing:.12em;
   text-transform:uppercase; font-size: clamp(14px, 3.8vw, 17px); margin-top: 4px;
@@ -2054,7 +2054,7 @@ HEADER = """
   <a class="{{ 'on' if request.path == '/edge' else '' }}" href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
   <a class="{{ 'on' if request.path in ('/slip', '/ticket') else '' }}" href="{{ url_for('slip_page') if viewer_pro else url_for('pro_page') }}">My Ticket</a>
   <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">Pro</a>
-  <span class="footlogo"><img src="{{ url_for('static', filename='logo.png') }}" alt="AOBE Stats"></span>
+  <span class="footlogo"><img src="{{ url_for('static', filename='emblem-gold.png') }}" alt="AOBE"></span>
 </nav>
 <div class="acctbar">
   {% if user %}
@@ -2946,6 +2946,13 @@ PRO = """<!doctype html>
   </ul>
   <a class="probtn big" href="{{ stripe_trial_monthly }}">Start free week — then $9.99/mo</a>
   <a class="probtn big" href="{{ stripe_trial_yearly }}">Start free week — then $79/yr</a>
+  <p class="factnote" style="margin-top:14px">Already in your free
+  week? Cancel is right here — never buried:</p>
+  {% if stripe_portal_url %}
+  <a class="probtn big" href="{{ stripe_portal_url }}">Cancel my free week — one click</a>
+  {% else %}
+  <a class="probtn big" href="{{ url_for('account_page') }}">Cancel my free week — from your account page</a>
+  {% endif %}
 </div>
 {% endif %}
 {% if founding_open %}
