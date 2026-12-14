@@ -3448,6 +3448,71 @@ _PROPS_FREE_COUNT = 10
 _EDGE_FREE_COUNT = 3
 _EDGE_ENRICH_CAP = 30
 
+# Hawk's Edge board cache (Dec 13, 2026 speed pass): building the
+# board pays the slate read plus a bounded 2s enrich warm, which
+# put every /edge visit at ~3.5s live — the one page still above
+# Randy's open-fast mark. The board is a daily mismatch ranking,
+# not a live ticker, so it is computed once and served from cache
+# for _EDGE_CACHE_TTL_S; a stale board is served as-is while one
+# background thread rebuilds it (stale-while-revalidate), so no
+# visitor after the first pays the build. Scores themselves stay
+# live on the home and game pages, which are not cached here.
+_EDGE_CACHE_TTL_S = 75
+_edge_cache = {"at": 0.0, "rows": None}
+_edge_cache_lock = threading.Lock()
+_edge_refreshing = False
+
+
+def _build_edge_rows():
+    games = [g for g in provider.todays_games()
+             if g["league"] in DATA_LEAGUES]
+    ordered = ([g for g in games if g["status"] == "live"]
+               + [g for g in games if g["status"] == "upcoming"])
+    try:
+        provider.warm_games([g["id"] for g in ordered[:_EDGE_ENRICH_CAP]],
+                            deadline_s=2.0)
+    except Exception:
+        pass
+    return provider.hawks_edge(games)
+
+
+def _edge_rows():
+    """Board rows from cache when possible. First-ever build is
+    synchronous (nothing honest to serve yet); after that, fresh
+    rows serve instantly and stale rows serve while a single
+    background rebuild runs."""
+    global _edge_refreshing
+    import time as _time
+    now = _time.time()
+    with _edge_cache_lock:
+        rows, at = _edge_cache["rows"], _edge_cache["at"]
+        if rows is not None and now - at < _EDGE_CACHE_TTL_S:
+            return rows
+        if rows is not None:
+            if not _edge_refreshing:
+                _edge_refreshing = True
+
+                def _refresh():
+                    global _edge_refreshing
+                    try:
+                        fresh = _build_edge_rows()
+                        with _edge_cache_lock:
+                            _edge_cache["rows"] = fresh
+                            _edge_cache["at"] = _time.time()
+                    except Exception:
+                        pass
+                    finally:
+                        with _edge_cache_lock:
+                            _edge_refreshing = False
+
+                threading.Thread(target=_refresh, daemon=True).start()
+            return rows
+    fresh = _build_edge_rows()
+    with _edge_cache_lock:
+        _edge_cache["rows"] = fresh
+        _edge_cache["at"] = _time.time()
+    return fresh
+
 
 @app.route("/props")
 def props_board():
@@ -3475,24 +3540,11 @@ def props_team(league, abbr):
 
 @app.route("/edge")
 def hawks_edge():
-    games = [g for g in provider.todays_games()
-             if g["league"] in DATA_LEAGUES]
-    # The board reads the glance stat cards' numbers, which only
-    # exist after a game is enriched. Warm live games first, then
-    # upcoming — IN PARALLEL under one 2-second deadline (the
-    # speed rule: this page opens in ~2s even on a cold slate;
-    # a serial loop of the game page's bounded waits was the
-    # morning's hang wearing a new coat). Whatever has not landed
-    # by the deadline keeps building in the background and the
-    # board computes from what is actually there.
-    ordered = ([g for g in games if g["status"] == "live"]
-               + [g for g in games if g["status"] == "upcoming"])
-    try:
-        provider.warm_games([g["id"] for g in ordered[:_EDGE_ENRICH_CAP]],
-                            deadline_s=2.0)
-    except Exception:
-        pass
-    rows = provider.hawks_edge(games)
+    # Rows come from _edge_rows(): the board build (slate read +
+    # bounded enrich warm) runs at most once per cache window,
+    # in the background after the first build, so this page opens
+    # like the rest of the site instead of paying ~3.5s a visit.
+    rows = _edge_rows()
     user = current_user()
     pro = bool(user and (user["pro"] or _free_pro_open()))
     locked = 0
