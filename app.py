@@ -2102,6 +2102,7 @@ FOOTER = """
     <p style="font-size:17px; color:#ffffff; margin:0;">We take care of it fast.</p>
   </div>
   <p style="text-align:center; font-weight:800; letter-spacing:.08em; color:#0a7cff; margin-bottom:10px;">HAWKS DON'T GUESS. THEY SEE.</p>
+  <p style="text-align:center; margin-bottom:10px;"><a href="https://the-standard-athletics.printify.me" target="_blank" rel="noopener" style="color:#0a7cff; font-weight:900; font-size:17px; letter-spacing:.04em;">AOBE STATS GEAR — CUPS, HATS &amp; SHIRTS</a></p>
   <p><b>For information only.</b> The statistics shown here are facts about
   games already played or in progress, published for information and
   entertainment. No statistic, line, or trend on this site is a guarantee
