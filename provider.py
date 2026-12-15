@@ -1381,6 +1381,46 @@ def _drop_duplicate_finals(rows, identities):
     return kept_rows
 
 
+def _group_duplicate_finals(rows, identities):
+    """The same dedupe as _drop_duplicate_finals, but keeping the
+    registrations together: a list of groups, one per real game,
+    each group holding every registration of that game in answer
+    order (the kept registration first). The form builders need
+    the twins: a game is corroborated by ANY of its registrations'
+    box scores, not just the kept one's."""
+    groups, kept = [], []
+    for row, ident in zip(rows, identities):
+        for group, k in zip(groups, kept):
+            if _same_real_game(ident, k):
+                group.append(row)
+                break
+        else:
+            groups.append([row])
+            kept.append(ident)
+    return groups
+
+
+def _finals_group_result(rows, team_id, team_name=None):
+    """(points_for, points_against) for one real game from the
+    first of its registrations that attributes to the team (feed
+    id, else printed name — see _finals_side), or None when no
+    registration carries a usable score for the team."""
+    for r in rows:
+        scores = r.get("scores") or {}
+        home_total = apisports._int(
+            (scores.get("home") or {}).get("total"))
+        away_total = apisports._int(
+            (scores.get("away") or {}).get("total"))
+        if home_total is None or away_total is None:
+            continue
+        side = _finals_side(r.get("teams"), team_id, team_name)
+        if side == "home":
+            return (home_total, away_total)
+        if side == "away":
+            return (away_total, home_total)
+    return None
+
+
 def _finals_side(teams_row, team_id, team_name=None):
     """Which side of a finals row is the queried team: "home",
     "away", or None. By feed id first, then by the name the feed
@@ -2206,14 +2246,14 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return entries, season_series
 
     # -- pre-game windows ------------------------------------------------
-    def _af_recent_finals(self, team_id, season):
-        """The team's finished games this season, most recent first
-        (game ids are chronological), from one /games call.
-        Duplicate registrations of the same game are dropped on the
-        game's real-world identity (day + opponent + score) — see
-        _finals_identity: the feed registers some games a second
-        time under variant team records whose ids an id fingerprint
-        has never seen (Dec 15, 2026, Buffalo's 23-game "season")."""
+    def _af_finals_groups(self, team_id, season):
+        """The team's finished games this season as identity
+        groups (see _group_duplicate_finals): one group per real
+        game, every registration of it inside, groups ordered most
+        recent first by the kept registration's game id. From one
+        /games call; duplicate registrations of the same game are
+        grouped on the game's real-world identity (day + opponent +
+        score) — see _finals_identity."""
         raw = self._af().get("/games", {"team": team_id,
                                         "season": season},
                              ttl=TTL_PLAYERS)
@@ -2228,79 +2268,126 @@ class FootballProvider(RealProviderMixin, SportProvider):
             finals.append(r)
             identities.append(_finals_identity(
                 r.get("teams"), r.get("scores"), stamp, team_id))
-        finals = _drop_duplicate_finals(finals, identities)
-        finals.sort(key=lambda r: (r.get("game") or {}).get("id") or 0,
-                    reverse=True)
-        return finals
+        groups = _group_duplicate_finals(finals, identities)
+        groups.sort(
+            key=lambda g: (g[0].get("game") or {}).get("id") or 0,
+            reverse=True)
+        return groups
+
+    def _af_recent_finals(self, team_id, season):
+        """The team's finished games this season, most recent
+        first, one registration per real game — the kept row of
+        each identity group from _af_finals_groups."""
+        return [g[0] for g in self._af_finals_groups(team_id, season)]
+
+    def _af_group_probe(self, group, team_id):
+        """(joined entries, box_had_foreign) for one real game,
+        probing its registrations in order (a registration's box
+        score can be empty while its twin's carries the players).
+        joined entries: the first registration's box entries that
+        join the team, or []. box_had_foreign: some probed box
+        score contains a player entry that joins NEITHER side of
+        its game row — a player who is in neither team of the
+        game the row describes, which is the positive evidence
+        that the row is another school's game wearing this team's
+        record. An empty box, or a box whose entries all join
+        one side or the other, is no such evidence."""
+        box_had_foreign = False
+        for r in group[:3]:
+            gid = (r.get("game") or {}).get("id")
+            if not gid:
+                continue
+            entries = apisports.af_game_player_entries(
+                self._af_box_score(gid, TTL_PLAYERS))
+            teams_r = r.get("teams") or {}
+            side_ids = ((teams_r.get("home") or {}).get("id"),
+                        (teams_r.get("away") or {}).get("id"))
+            for e in entries:
+                if not any(sid is not None and
+                           _entry_belongs_to_team(e, teams_r, sid)
+                           for sid in side_ids):
+                    box_had_foreign = True
+                    break
+            mine = [e for e in entries
+                    if _entry_belongs_to_team(
+                        e, r.get("teams"), team_id)]
+            if mine:
+                return mine, box_had_foreign
+        return [], box_had_foreign
 
     def _af_team_form(self, team_id, meta, team_name=None):
         """(results, player logs) for one team from its real games.
 
-        results: [(points_for, points_against)] over EVERY final the
-        season schedule returned, most recent first — the raw /games
-        entries carry the scores, so this costs no extra calls. A
-        final is attributed by feed id or by the name the feed
-        prints on the row (see _finals_side): a game the feed
-        registered under a variant of the team's own record still
-        counts — once, after _af_recent_finals' dedupe.
+        results: [(points_for, points_against)] most recent first,
+        over the team's real games. A /games answer can carry a
+        foreign block of games under this team's record — games
+        that are not duplicates of anything (so no dedupe can
+        merge them) and whose scores are another school's season
+        (Dec 15, 2026, Buffalo: 10 such games sat on top of the
+        real 13; the "season" read GP 23 through BOTH dedupe
+        fixes, byte-identical, because the rows are distinct
+        games that merely share the team record). The evidence
+        that separates them is already in the crawl: a real game's
+        box score carries this team's players, and a foreign
+        game's box score — when the feed has one — carries
+        players who join NEITHER side of the row. So a game is
+        excluded as foreign only on positive evidence: some
+        registration's box score contains a player entry that
+        joins neither side of its row, while no registration's
+        box yields an entry that joins this team. A game whose
+        box scores
+        are all empty is no evidence at all and counts, exactly
+        as before (a feed with sparse box scores must not lose
+        its windows). And the exclusion applies only when at
+        least one game in the answer DOES corroborate — if the
+        team's own entries join nowhere (a feed-wide keying
+        failure), every deduped game counts, as before.
         logs: {player id: {"pid", "name", "entries", "entry0",
-        "line0"}} built by crawling the box scores of the team's
-        last 10 finals (the same cached crawl the props layer's
-        history fallback uses)."""
-        finals = self._af_recent_finals(team_id, meta["season"])
-        results = []
-        for r in finals:
-            teams_r = r.get("teams") or {}
-            scores = r.get("scores") or {}
-            home_total = apisports._int(
-                (scores.get("home") or {}).get("total"))
-            away_total = apisports._int(
-                (scores.get("away") or {}).get("total"))
-            if home_total is None or away_total is None:
-                continue
-            side = _finals_side(teams_r, team_id, team_name)
-            if side == "home":
-                results.append((home_total, away_total))
-            elif side == "away":
-                results.append((away_total, home_total))
-        logs = {}
-        # Walk the finals newest-first in chunks until 10 box scores
-        # that actually carry this team's players are gathered (at
-        # most 30 games examined). The old blind first-10 window
-        # failed whole teams: when the newest registrations carry no
-        # player statistics — or carry them under a different team
-        # id — the crawl came back empty and the team showed no
-        # leaders at all (Dec 15, 2026, Buffalo).
-        cands = [r for r in finals if (r.get("game") or {}).get("id")]
-        gathered, idx = 0, 0
-        while gathered < 10 and idx < min(len(cands), 30):
-            chunk = cands[idx:idx + 10]
+        "line0"}} built from the joined entries of the first 10
+        corroborated games (the same crawl the props layer's
+        history fallback pattern follows)."""
+        groups = self._af_finals_groups(team_id, meta["season"])
+        groups = [g for g in groups
+                  if any((r.get("game") or {}).get("id") for r in g)]
+        # Probe the games newest-first in chunks: every game gets
+        # a verdict (bounded at 40 games), not just the first 10
+        # the leaders need — the Season window counts games the
+        # leaders never reach.
+        probes = []
+        idx = 0
+        while idx < min(len(groups), 40):
+            chunk = groups[idx:idx + 10]
             idx += len(chunk)
-            boxes = _parallel_map(
-                lambda r: self._af_box_score(
-                    (r.get("game") or {}).get("id"), TTL_PLAYERS), chunk)
-            for r, raw_box in zip(chunk, boxes):
-                entries = apisports.af_game_player_entries(raw_box)
-                mine = [e for e in entries
-                        if _entry_belongs_to_team(
-                            e, r.get("teams"), team_id)]
-                if not mine:
+            probes.extend(_parallel_map(
+                lambda g: self._af_group_probe(g, team_id), chunk))
+        probes.extend([([], False)] * (len(groups) - len(probes)))
+        any_verified = any(mine for mine, _had in probes)
+        results, logs = [], {}
+        gathered = 0
+        for group, (mine, box_had_foreign) in zip(groups, probes):
+            foreign = (any_verified and not mine and box_had_foreign)
+            if foreign:
+                continue
+            score = _finals_group_result(group, team_id, team_name)
+            if score is not None:
+                results.append(score)
+            if not mine or gathered >= 10:
+                continue
+            gathered += 1
+            for e in mine:
+                st = apisports.af_player_statline(e)
+                if not st:
                     continue
-                gathered += 1
-                for e in mine:
-                    st = apisports.af_player_statline(e)
-                    if not st:
-                        continue
-                    player = e.get("player") or {}
-                    pid, name = player.get("id"), player.get("name")
-                    if pid is None or not name:
-                        continue
-                    slot = logs.get(pid)
-                    if slot is None:
-                        slot = logs[pid] = {
-                            "pid": pid, "name": name, "entries": [],
-                            "entry0": e, "line0": st}
-                    slot["entries"].append({"stats": _with_td(st)})
+                player = e.get("player") or {}
+                pid, name = player.get("id"), player.get("name")
+                if pid is None or not name:
+                    continue
+                slot = logs.get(pid)
+                if slot is None:
+                    slot = logs[pid] = {
+                        "pid": pid, "name": name, "entries": [],
+                        "entry0": e, "line0": st}
+                slot["entries"].append({"stats": _with_td(st)})
         return results, logs
 
     def _af_season_log(self, pid, meta):
@@ -2819,13 +2906,10 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         return entries, {}
 
     # -- pre-game windows ------------------------------------------------
-    def _bb_recent_finals(self, team_id, season):
-        """The team's finished games this season, most recent first
-        (game ids are chronological), from one /games call.
-        Duplicate registrations of the same game are dropped on the
-        game's real-world identity (day + opponent + score) — see
-        _finals_identity, the football twin's Dec 15, 2026 lesson:
-        variant team records defeat an id fingerprint."""
+    def _bb_finals_groups(self, team_id, season):
+        """The basketball twin of _af_finals_groups: the team's
+        finished games as identity groups (one per real game,
+        every registration inside), most recent first."""
         raw = self._bb().get("/games", {"team": team_id,
                                         "season": season},
                              ttl=TTL_PLAYERS)
@@ -2839,68 +2923,94 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             identities.append(_finals_identity(
                 r.get("teams"), r.get("scores"), r.get("timestamp"),
                 team_id))
-        finals = _drop_duplicate_finals(finals, identities)
-        finals.sort(key=lambda r: r.get("id") or 0, reverse=True)
-        return finals
+        groups = _group_duplicate_finals(finals, identities)
+        groups.sort(key=lambda g: g[0].get("id") or 0, reverse=True)
+        return groups
+
+    def _bb_recent_finals(self, team_id, season):
+        """The team's finished games this season, most recent
+        first, one registration per real game — the kept row of
+        each identity group from _bb_finals_groups."""
+        return [g[0] for g in self._bb_finals_groups(team_id, season)]
+
+    def _bb_group_probe(self, group, team_id):
+        """The basketball twin of _af_group_probe: (joined
+        entries, box_had_foreign) for one real game — joined
+        entries from the first registration whose box score
+        yields any that join the team; box_had_foreign when some
+        probed box score contains a player entry that joins
+        NEITHER side of its game row."""
+        box_had_foreign = False
+        for r in group[:3]:
+            if not r.get("id"):
+                continue
+            entries = apisports.bb_game_player_entries(
+                self._bb_box_score(r.get("id"), TTL_PLAYERS))
+            teams_r = r.get("teams") or {}
+            side_ids = ((teams_r.get("home") or {}).get("id"),
+                        (teams_r.get("away") or {}).get("id"))
+            for e in entries:
+                if not any(sid is not None and
+                           _entry_belongs_to_team(e, teams_r, sid)
+                           for sid in side_ids):
+                    box_had_foreign = True
+                    break
+            mine = [e for e in entries
+                    if _entry_belongs_to_team(
+                        e, r.get("teams"), team_id)]
+            if mine:
+                return mine, box_had_foreign
+        return [], box_had_foreign
 
     def _bb_team_form(self, team_id, meta, team_name=None):
         """(results, player logs) for one team — the basketball twin
-        of _af_team_form: results ride along on the /games entries
-        (attributed by feed id or printed name — see _finals_side);
-        logs come from crawling the last 10 finals' box scores (the
-        same cached crawl the props layer's history fallback uses).
-        """
-        finals = self._bb_recent_finals(team_id, meta["season"])
-        results = []
-        for r in finals:
-            teams_r = r.get("teams") or {}
-            scores = r.get("scores") or {}
-            home_total = apisports._int(
-                (scores.get("home") or {}).get("total"))
-            away_total = apisports._int(
-                (scores.get("away") or {}).get("total"))
-            if home_total is None or away_total is None:
-                continue
-            side = _finals_side(teams_r, team_id, team_name)
-            if side == "home":
-                results.append((home_total, away_total))
-            elif side == "away":
-                results.append((away_total, home_total))
-        logs = {}
-        # Chunked walk, the basketball twin of _af_team_form's:
-        # keep going past box scores that carry none of this team's
-        # players until 10 usable games are gathered (30 examined
-        # at most), and join entries by the feed's printed name
-        # when its team ids disagree with the schedule's.
-        cands = [r for r in finals if r.get("id")]
-        gathered, idx = 0, 0
-        while gathered < 10 and idx < min(len(cands), 30):
-            chunk = cands[idx:idx + 10]
+        of _af_team_form, with the same foreign-block rule: a game
+        is excluded only on positive evidence (a box score with a
+        player entry that joins neither side of its row, and no
+        registration yielding an entry that joins this team),
+        because a /games answer can carry a foreign block of
+        games under this team's record that no dedupe can merge
+        (they are distinct games, not duplicates). Games with
+        empty box scores count, and if no game in the answer
+        corroborates, every deduped game counts, exactly as
+        before. Logs come from the joined entries of the first
+        10 corroborated games."""
+        groups = self._bb_finals_groups(team_id, meta["season"])
+        groups = [g for g in groups if any(r.get("id") for r in g)]
+        probes = []
+        idx = 0
+        while idx < min(len(groups), 40):
+            chunk = groups[idx:idx + 10]
             idx += len(chunk)
-            boxes = _parallel_map(
-                lambda r: self._bb_box_score(r.get("id"), TTL_PLAYERS),
-                chunk)
-            for r, raw_box in zip(chunk, boxes):
-                entries = apisports.bb_game_player_entries(raw_box)
-                mine = [e for e in entries
-                        if _entry_belongs_to_team(
-                            e, r.get("teams"), team_id)]
-                if not mine:
+            probes.extend(_parallel_map(
+                lambda g: self._bb_group_probe(g, team_id), chunk))
+        probes.extend([([], False)] * (len(groups) - len(probes)))
+        any_verified = any(mine for mine, _had in probes)
+        results, logs = [], {}
+        gathered = 0
+        for group, (mine, box_had_foreign) in zip(groups, probes):
+            foreign = (any_verified and not mine and box_had_foreign)
+            if foreign:
+                continue
+            score = _finals_group_result(group, team_id, team_name)
+            if score is not None:
+                results.append(score)
+            if not mine or gathered >= 10:
+                continue
+            gathered += 1
+            for e in mine:
+                st = apisports.bb_player_statline(e)
+                if not st:
                     continue
-                gathered += 1
-                for e in mine:
-                    st = apisports.bb_player_statline(e)
-                    if not st:
-                        continue
-                    player = e.get("player") or {}
-                    pid, name = player.get("id"), player.get("name")
-                    if pid is None or not name:
-                        continue
-                    slot = logs.get(pid)
-                    if slot is None:
-                        slot = logs[pid] = {"pid": pid, "name": name,
-                                            "entries": []}
-                    slot["entries"].append({"stats": st})
+                player = e.get("player") or {}
+                pid, name = player.get("id"), player.get("name")
+                if pid is None or not name:
+                    continue
+                slot = logs.get(pid)
+                if slot is None:
+                    slot = logs[pid] = {"pid": pid, "name": name,
+                                        "entries": []}
+                slot["entries"].append({"stats": st})
         return results, logs
 
     def _bb_season_log(self, pid, meta):
