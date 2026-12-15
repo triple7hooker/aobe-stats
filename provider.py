@@ -1293,6 +1293,119 @@ def _finals_fingerprint(teams_row, stamp):
     return (home.get("id"), away.get("id"), day)
 
 
+def _finals_identity(teams_row, scores_row, stamp, team_id):
+    """Real-world identity parts of one finished game in a team's
+    own /games answer, for duplicate detection that survives the
+    feed's variant team records.
+
+    The id fingerprint above misses live duplicates: the feed can
+    register the same game a second time under DIFFERENT team
+    records (Dec 15, 2026, Buffalo: the feed holds both "Buffalo"
+    and "Buffalo State" entries, and the duplicate registrations
+    carry ids the fingerprint has never seen, so a 13-game season
+    counted 23). What identifies a game in the real world is when
+    it was played, who the opponent was, and what the score was —
+    so the parts are: the calendar day, the opponent's ids and
+    printed names (either may vary between registrations; both
+    are kept), and the score line from the queried team's side
+    (points for/against) when that side can be told, else the
+    unordered totals. When the queried team's own record is the
+    variant in a registration, neither side is its id — then both
+    sides are opponent candidates and the score line stays
+    unordered; the registration is still recognizably the same
+    game by day plus either side's record or the shared score."""
+    teams_row = teams_row or {}
+    scores_row = scores_row or {}
+    home = teams_row.get("home") or {}
+    away = teams_row.get("away") or {}
+    home_total = apisports._int(
+        (scores_row.get("home") or {}).get("total"))
+    away_total = apisports._int(
+        (scores_row.get("away") or {}).get("total"))
+    day = None
+    if stamp:
+        try:
+            day = datetime.fromtimestamp(
+                int(stamp), apisports.DENVER).date().isoformat()
+        except (TypeError, ValueError, OverflowError, OSError):
+            day = None
+    pf = pa = None
+    if team_id is not None and home.get("id") == team_id:
+        pf, pa, opp = home_total, away_total, (away,)
+    elif team_id is not None and away.get("id") == team_id:
+        pf, pa, opp = away_total, home_total, (home,)
+    else:
+        opp = (home, away)
+    opp_ids = {t.get("id") for t in opp if t.get("id") is not None}
+    opp_names = {n for n in
+                 (apisports.norm_team_name(t.get("name")) for t in opp)
+                 if n}
+    totals = None
+    if home_total is not None and away_total is not None:
+        totals = (min(home_total, away_total),
+                  max(home_total, away_total))
+    return {"day": day, "opp_ids": opp_ids, "opp_names": opp_names,
+            "pf": pf, "pa": pa, "totals": totals}
+
+
+def _same_real_game(a, b):
+    """True when two finals in ONE team's /games answer are the
+    same real game registered twice. A team plays one game a day,
+    so the day must agree; within the day, the registrations are
+    the same game when the opponent's record agrees on either key
+    the feed gives (id or printed name) or the score line agrees
+    (oriented by the queried team when both sides could be told,
+    unordered totals otherwise). When nothing can corroborate —
+    no day, a different opponent on every key and a different or
+    missing score — the rows are kept apart: merging on a guess
+    would erase a real game, the same lie in the other direction."""
+    if not a["day"] or a["day"] != b["day"]:
+        return False
+    if a["opp_ids"] & b["opp_ids"] or a["opp_names"] & b["opp_names"]:
+        return True
+    if a["pf"] is not None and b["pf"] is not None:
+        return (a["pf"], a["pa"]) == (b["pf"], b["pa"])
+    return a["totals"] is not None and a["totals"] == b["totals"]
+
+
+def _drop_duplicate_finals(rows, identities):
+    """rows minus duplicate registrations of a game already kept
+    (first registration wins — the same determinism the id
+    fingerprint had)."""
+    kept_rows, kept = [], []
+    for row, ident in zip(rows, identities):
+        if any(_same_real_game(ident, k) for k in kept):
+            continue
+        kept_rows.append(row)
+        kept.append(ident)
+    return kept_rows
+
+
+def _finals_side(teams_row, team_id, team_name=None):
+    """Which side of a finals row is the queried team: "home",
+    "away", or None. By feed id first, then by the name the feed
+    prints on the row — the same join the game-stats mapper uses,
+    because the feed does not always register a team's games under
+    the id the schedule used (Dec 15, 2026). A row whose sides
+    match neither is not attributed on a guess."""
+    teams_row = teams_row or {}
+    home = teams_row.get("home") or {}
+    away = teams_row.get("away") or {}
+    if team_id is not None:
+        if home.get("id") == team_id:
+            return "home"
+        if away.get("id") == team_id:
+            return "away"
+    if team_name:
+        want = apisports.norm_team_name(team_name)
+        if want:
+            if apisports.norm_team_name(home.get("name")) == want:
+                return "home"
+            if apisports.norm_team_name(away.get("name")) == want:
+                return "away"
+    return None
+
+
 class RealProviderMixin:
     """Real-feed behavior shared by the launch providers.
 
@@ -2096,12 +2209,15 @@ class FootballProvider(RealProviderMixin, SportProvider):
     def _af_recent_finals(self, team_id, season):
         """The team's finished games this season, most recent first
         (game ids are chronological), from one /games call.
-        Duplicate registrations of the same game (same teams, same
-        day) are dropped — see _finals_fingerprint."""
+        Duplicate registrations of the same game are dropped on the
+        game's real-world identity (day + opponent + score) — see
+        _finals_identity: the feed registers some games a second
+        time under variant team records whose ids an id fingerprint
+        has never seen (Dec 15, 2026, Buffalo's 23-game "season")."""
         raw = self._af().get("/games", {"team": team_id,
                                         "season": season},
                              ttl=TTL_PLAYERS)
-        finals, seen = [], set()
+        finals, identities = [], []
         for r in raw or []:
             short = str(((r.get("game") or {}).get("status") or {})
                         .get("short") or "").upper()
@@ -2109,22 +2225,24 @@ class FootballProvider(RealProviderMixin, SportProvider):
                 continue
             stamp = ((r.get("game") or {}).get("date") or {}) \
                 .get("timestamp")
-            fp = _finals_fingerprint(r.get("teams"), stamp)
-            if fp[0] is not None and fp[2] is not None:
-                if fp in seen:
-                    continue
-                seen.add(fp)
             finals.append(r)
+            identities.append(_finals_identity(
+                r.get("teams"), r.get("scores"), stamp, team_id))
+        finals = _drop_duplicate_finals(finals, identities)
         finals.sort(key=lambda r: (r.get("game") or {}).get("id") or 0,
                     reverse=True)
         return finals
 
-    def _af_team_form(self, team_id, meta):
+    def _af_team_form(self, team_id, meta, team_name=None):
         """(results, player logs) for one team from its real games.
 
         results: [(points_for, points_against)] over EVERY final the
         season schedule returned, most recent first — the raw /games
-        entries carry the scores, so this costs no extra calls.
+        entries carry the scores, so this costs no extra calls. A
+        final is attributed by feed id or by the name the feed
+        prints on the row (see _finals_side): a game the feed
+        registered under a variant of the team's own record still
+        counts — once, after _af_recent_finals' dedupe.
         logs: {player id: {"pid", "name", "entries", "entry0",
         "line0"}} built by crawling the box scores of the team's
         last 10 finals (the same cached crawl the props layer's
@@ -2140,9 +2258,10 @@ class FootballProvider(RealProviderMixin, SportProvider):
                 (scores.get("away") or {}).get("total"))
             if home_total is None or away_total is None:
                 continue
-            if (teams_r.get("home") or {}).get("id") == team_id:
+            side = _finals_side(teams_r, team_id, team_name)
+            if side == "home":
                 results.append((home_total, away_total))
-            elif (teams_r.get("away") or {}).get("id") == team_id:
+            elif side == "away":
                 results.append((away_total, home_total))
         logs = {}
         # Walk the finals newest-first in chunks until 10 box scores
@@ -2210,8 +2329,9 @@ class FootballProvider(RealProviderMixin, SportProvider):
     def _fetch_pregame(self, game, meta):
         def build_team(side):
             tid = meta[f"{side}_id"]
-            results, logs = (self._af_team_form(tid, meta)
-                             if tid is not None else ([], {}))
+            results, logs = (self._af_team_form(
+                tid, meta, team_name=game[side])
+                if tid is not None else ([], {}))
 
             def rank(slot):
                 vals = [_af_rank(e["stats"])
@@ -2702,30 +2822,31 @@ class BasketballProvider(RealProviderMixin, SportProvider):
     def _bb_recent_finals(self, team_id, season):
         """The team's finished games this season, most recent first
         (game ids are chronological), from one /games call.
-        Duplicate registrations of the same game are dropped — see
-        _finals_fingerprint."""
+        Duplicate registrations of the same game are dropped on the
+        game's real-world identity (day + opponent + score) — see
+        _finals_identity, the football twin's Dec 15, 2026 lesson:
+        variant team records defeat an id fingerprint."""
         raw = self._bb().get("/games", {"team": team_id,
                                         "season": season},
                              ttl=TTL_PLAYERS)
-        finals, seen = [], set()
+        finals, identities = [], []
         for r in raw or []:
             short = str((r.get("status") or {}).get("short")
                         or "").upper()
             if short not in apisports.BB_FINAL:
                 continue
-            fp = _finals_fingerprint(r.get("teams"),
-                                     r.get("timestamp"))
-            if fp[0] is not None and fp[2] is not None:
-                if fp in seen:
-                    continue
-                seen.add(fp)
             finals.append(r)
+            identities.append(_finals_identity(
+                r.get("teams"), r.get("scores"), r.get("timestamp"),
+                team_id))
+        finals = _drop_duplicate_finals(finals, identities)
         finals.sort(key=lambda r: r.get("id") or 0, reverse=True)
         return finals
 
-    def _bb_team_form(self, team_id, meta):
+    def _bb_team_form(self, team_id, meta, team_name=None):
         """(results, player logs) for one team — the basketball twin
-        of _af_team_form: results ride along on the /games entries;
+        of _af_team_form: results ride along on the /games entries
+        (attributed by feed id or printed name — see _finals_side);
         logs come from crawling the last 10 finals' box scores (the
         same cached crawl the props layer's history fallback uses).
         """
@@ -2740,9 +2861,10 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                 (scores.get("away") or {}).get("total"))
             if home_total is None or away_total is None:
                 continue
-            if (teams_r.get("home") or {}).get("id") == team_id:
+            side = _finals_side(teams_r, team_id, team_name)
+            if side == "home":
                 results.append((home_total, away_total))
-            elif (teams_r.get("away") or {}).get("id") == team_id:
+            elif side == "away":
                 results.append((away_total, home_total))
         logs = {}
         # Chunked walk, the basketball twin of _af_team_form's:
@@ -2823,8 +2945,9 @@ class BasketballProvider(RealProviderMixin, SportProvider):
     def _fetch_pregame(self, game, meta):
         def build_team(side):
             tid = meta[f"{side}_id"]
-            results, logs = (self._bb_team_form(tid, meta)
-                             if tid is not None else ([], {}))
+            results, logs = (self._bb_team_form(
+                tid, meta, team_name=game[side])
+                if tid is not None else ([], {}))
 
             def rank(slot):
                 vals = [(e["stats"].get("Pts", 0)
