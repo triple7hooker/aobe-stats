@@ -77,6 +77,12 @@ STRIPE_FOUNDING_YEARLY = os.environ.get(
     "AOBE_STRIPE_FOUNDING_YEARLY", "https://buy.stripe.com/9B66oH0jA41c2Su8pg0gw0a")
 SUPPORT_EMAIL = "thestandardgloryshop@gmail.com"
 
+# The public domain every canonical URL, the sitemap and robots.txt
+# point at (SEO pack, Dec 15, 2026) — the site also answers on its
+# Render hostname, but aobestats.com is the one address search
+# engines should index.
+SITE_URL = "https://aobestats.com"
+
 # 7-day free Pro trial (Randy's terms, Dec 13, 2026): card up front,
 # converts on day 8 unless cancelled, plain terms on /pro BEFORE the
 # card, a reminder email on day 6, and a cancel button on /account.
@@ -102,9 +108,32 @@ TRIAL_PRICES = {"monthly": "$9.99/month", "yearly": "$79/year"}
 # clock passes, the gates come back on their own — no second deploy.
 FREE_PRO_END = datetime(2026, 12, 14, 0, 0, tzinfo=DENVER)
 
+# PRO_PAYWALL — the master switch for every Pro gate (Dec 15, 2026:
+# Randy converted AOBE Stats to FREE). Default "off": every visitor,
+# signed in or not, gets the full props board, the full Hawk's Edge,
+# the full line history and every stat — nothing content-wise asks
+# for payment. Accounts still work (the email list is an asset) and
+# My Ticket still needs a sign-in, since a ticket belongs to
+# somebody. The Stripe links, checkout, portal and trial machinery
+# stay in place, dormant: set PRO_PAYWALL=on in the environment and
+# every gate below returns exactly as it was, no rebuild needed.
+PRO_PAYWALL = os.environ.get("PRO_PAYWALL", "off").strip().lower() \
+    in ("on", "1", "true", "yes")
+
 
 def _free_pro_open():
+    if not PRO_PAYWALL:
+        return True
     return datetime.now(DENVER) < FREE_PRO_END
+
+
+def _viewer_is_pro(user):
+    """Content access for one viewer. With the paywall off, everyone
+    reads everything — signed in or not. With it on, the member's
+    own Pro flag (or the free-Sunday window) decides, as before."""
+    if not PRO_PAYWALL:
+        return True
+    return bool(user and (user["pro"] or _free_pro_open()))
 
 
 # Founding spots: the first 10 PAID Pro members. The house accounts
@@ -345,8 +374,9 @@ def inject_user():
                                and STRIPE_TRIAL_YEARLY),
             "trial_state": _trial_state(u),
             "support_email": SUPPORT_EMAIL,
-            "free_sunday": free_open,
-            "viewer_pro": bool(u and (u["pro"] or free_open)),
+            "paywall_on": PRO_PAYWALL,
+            "free_sunday": bool(PRO_PAYWALL and free_open),
+            "viewer_pro": _viewer_is_pro(u),
             "founding_left": _founding_left(),
             "founding_open": bool(STRIPE_FOUNDING_MONTHLY
                                   and STRIPE_FOUNDING_YEARLY)
@@ -1915,6 +1945,12 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   letter-spacing:.1em; color:#16283f; border-radius: 6px; padding: 2px 7px;
   vertical-align: middle; margin-left: 8px;
   background: linear-gradient(180deg,#ffe066,#ffc933 55%,#f5a300); }
+.adslot { background:#ffffff; border:2px dashed #b9c9d8; border-radius:16px;
+  padding:18px 16px; text-align:center; margin:18px 0; }
+.adslot .adslot-tag { font-size:11px; font-weight:900; letter-spacing:.25em;
+  color:#7d93a8; margin:0 0 6px; }
+.adslot .adslot-pitch { color:#44586e; margin:0; }
+.adslot .adslot-pitch a { color:#0070f0; font-weight:800; }
 .locked { background:#ffffff; border:2px dashed #d8cfae; border-radius:16px;
   padding: 18px 16px; text-align:center; box-shadow: 0 2px 8px rgba(22,40,63,.06); }
 .locked .big { font-size: 19px; font-weight: 900; color:#16283f; }
@@ -2058,18 +2094,18 @@ HEADER = """
   <a class="{{ 'on' if request.path.startswith('/props') or request.path.startswith('/player') else '' }}" href="{{ url_for('props_board') }}">Props</a>
   <a class="{{ 'on' if request.path == '/edge' else '' }}" href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
   <a class="{{ 'on' if request.path in ('/slip', '/ticket') else '' }}" href="{{ url_for('slip_page') if viewer_pro else url_for('pro_page') }}">My Ticket</a>
-  <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">Pro</a>
+  <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">{% if paywall_on %}Pro{% else %}Advertise{% endif %}</a>
   <span class="footlogo"><img src="{{ url_for('static', filename='emblem-gold.png') }}" alt="AOBE"></span>
 </nav>
 <div class="acctbar">
   {% if user %}
     <span>Signed in{% if user.pro %} · <b style="color:#0070f0">PRO</b>{% endif %}</span>
-    {% if not user.pro %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% endif %}
+    {% if paywall_on and not user.pro %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% endif %}
     <a href="{{ url_for('account_page') }}">Account</a>
     <a href="{{ url_for('logout') }}">Sign out</a>
   {% else %}
     <a href="{{ url_for('login') }}">Sign in</a>
-    <a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>
+    {% if paywall_on %}<a class="probtn" href="{{ url_for('pro_page') }}">GO PRO</a>{% else %}<a href="{{ url_for('pro_page') }}">Advertise</a>{% endif %}
     <a href="{{ url_for('signup') }}">Create free account</a>
   {% endif %}
 </div>
@@ -2135,6 +2171,8 @@ HOME = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {% if games | selectattr('status', 'equalto', 'live') | list %}<meta http-equiv="refresh" content="15">{% endif %}
 <title>AOBE Stats — Educated bets, not educated guesses.</title>
+<meta name="description" content="Live scores, team stats, player props and Hawk's Edge mismatches for NFL, college football, NBA and college basketball. Free for everybody — no paywall.">
+<link rel="canonical" href="{{ canonical }}">
 <style>""" + BASE_CSS + """</style></head>
 <body>
 """ + HEADER + SPORT_NAV + LEAGUE_NAV + """
@@ -2154,6 +2192,11 @@ HOME = """<!doctype html>
   </a>
   {% endfor %}
 {% endfor %}
+<div class="adslot" data-ad-slot="home-1">
+  <p class="adslot-tag">AD</p>
+  <p class="adslot-pitch">This spot is open. Your banner could be
+  here — <a href="{{ url_for('pro_page') }}">advertise on AOBE Stats</a>.</p>
+</div>
 """ + STORE_AD + FOOTER + """
 </div></body></html>
 """
@@ -2323,7 +2366,10 @@ GAME = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ g.away }} vs {{ g.home }} — AOBE Stats</title>
+<title>{{ g.away }} vs {{ g.home }}: Live Score, Team Stats & Line — AOBE Stats</title>
+<meta name="description" content="{{ meta_desc }}">
+<link rel="canonical" href="https://aobestats.com/game/{{ g.id }}">
+{% if jsonld %}<script type="application/ld+json">{{ jsonld | safe }}</script>{% endif %}
 {% if g.status == 'live' %}<meta http-equiv="refresh" content="15">{% endif %}
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -2602,6 +2648,12 @@ GAME = """<!doctype html>
   <p style="margin-top:10px">Already paid? <a href="{{ url_for('login') }}" style="color:#0a7cff; font-weight:800">Sign in</a></p>
 </div>
 {% endif %}
+
+<div class="adslot" data-ad-slot="game-1">
+  <p class="adslot-tag">AD</p>
+  <p class="adslot-pitch">This spot is open. Your banner could be
+  here — <a href="{{ url_for('pro_page') }}">advertise on AOBE Stats</a>.</p>
+</div>
 
 <h3 class="block">Injuries</h3>
 <div class="inj">
@@ -2928,7 +2980,11 @@ ACCOUNT = """<!doctype html>
 </div></body></html>
 """
 
-PRO = """<!doctype html>
+# The pre-free Pro sales page, kept intact and dormant (Dec 15,
+# 2026): /pro renders the sponsor page below while the paywall is
+# off, and this page returns unchanged if PRO_PAYWALL is ever
+# switched back on.
+PRO_LEGACY = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
@@ -3066,6 +3122,86 @@ your free account</a> with the email you paid with.</p>
 <div class="move" style="margin-top:14px">
   <div class="note">The free board stays free forever. Pro pays for
   the deep tools — it never takes the free board away.</div>
+</div>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+# /pro while the site is free (Dec 15, 2026): the sponsor and
+# affiliate page. The slots below are labeled containers an ad
+# network script or an affiliate banner can fill later; until a
+# real partner fills one, it carries the advertise-here pitch —
+# never a fake ad, never placeholder junk.
+PRO = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
+<meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Advertise on AOBE Stats — Sponsors & Partners</title>
+<meta name="description" content="Put your brand in front of real sports fans. AOBE Stats is free for everybody — sponsors and affiliate partners keep it that way.">
+<link rel="canonical" href="https://aobestats.com/pro">
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Advertise on AOBE Stats</h3>
+<div class="move">
+  <div class="note">Every stat on this site is <b>free now — for
+  everybody</b>. Live scores, team stats, player props, Hawk's Edge:
+  no paywall, no card, no sign-in needed to read it. Sponsors and
+  partners are how it stays that way.</div>
+</div>
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">Who you reach</div>
+  <div class="note">Real fans checking real numbers before they bet —
+  football and basketball, every day of the season. AOBE Stats opened
+  in December 2026 and passed <b>3,000 visits in its first week</b>,
+  with no ad spend behind it. The board is growing because the
+  numbers are honest: educated bets, not educated guesses.</div>
+</div>
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">What you get</div>
+  <div class="note">
+    <ul>
+      <li>A labeled banner slot on the home page and on game pages —
+      the pages fans open all day.</li>
+      <li>A sponsor slot right here on this page.</li>
+      <li>Affiliate partners: your link in a labeled slot, and we
+      only get paid when a visitor leaves our site for yours or buys
+      through it — the way it should be.</li>
+    </ul>
+  </div>
+</div>
+
+<h3 class="block">Sponsor spots</h3>
+<div class="adslot" data-ad-slot="pro-1">
+  <p class="adslot-tag">AD</p>
+  <p class="adslot-pitch">This spot is open. Your banner could be
+  here — <a href="mailto:{{ support_email }}">email us</a> and let's
+  talk.</p>
+</div>
+<div class="adslot" data-ad-slot="pro-2">
+  <p class="adslot-tag">AD</p>
+  <p class="adslot-pitch">This spot is open. Your banner could be
+  here — <a href="mailto:{{ support_email }}">email us</a> and let's
+  talk.</p>
+</div>
+<div class="adslot" data-ad-slot="pro-3">
+  <p class="adslot-tag">AD</p>
+  <p class="adslot-pitch">This spot is open. Your banner could be
+  here — <a href="mailto:{{ support_email }}">email us</a> and let's
+  talk.</p>
+</div>
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">Start here</div>
+  <div class="note">One email is the whole process:
+  <b>{{ support_email }}</b>. Tell us who you are and what you want
+  to put in front of fans, and we'll answer with open spots and
+  straight prices. No fine print — one price does the deal.</div>
 </div>
 """ + FOOTER + """
 </div></body></html>
@@ -3367,6 +3503,14 @@ def home():
         leagues = [lg for lg in LEAGUE_ORDER if any(g["league"] == lg for g in view)]
     # Home is scores only (owner direction, Dec 13 2026 restructure):
     # no featured-props strip, no teasers — props live on /props.
+    canon = SITE_URL + "/"
+    qs = []
+    if sport:
+        qs.append(f"sport={sport}")
+    if league:
+        qs.append(f"league={league}")
+    if qs:
+        canon += "?" + "&".join(qs)
     return render_template_string(
         HOME,
         games=view,
@@ -3374,7 +3518,57 @@ def home():
         league_names=LEAGUE_NAMES,
         sport_items=sport_items,
         league_items=league_items,
+        canonical=canon,
     )
+
+
+def _game_meta_desc(g, league_name):
+    """Search-shaped description for one game page, built only from
+    what the feed actually gave us: the teams, the league, the
+    status or start time, the final score when there is one, and
+    the line when the feed carries one. Nothing invented."""
+    head = f"{g['away']} vs {g['home']} ({league_name})"
+    if g["status"] == "live":
+        body = "live score, team stats, player props and line movement"
+    elif g["status"] == "final" and g.get("away_score") is not None \
+            and g.get("home_score") is not None:
+        body = (f"final score {g['away']} {g['away_score']}, "
+                f"{g['home']} {g['home_score']} — team stats, "
+                "player props and the closing line")
+    else:
+        body = f"{g['detail']} — team stats, player props and the line"
+    desc = f"{head}: {body} on AOBE Stats."
+    if g.get("spread_now") or g.get("total_now"):
+        desc += f" Line: {card_line(g)}."
+    return desc
+
+
+def _game_jsonld(g, league_name):
+    """SportsEvent structured data from the game's real fields.
+    Anything the feed does not provide (venue, and the start time
+    when no timestamp came with the game) is omitted from the
+    block — never filled in."""
+    event = {
+        "@context": "https://schema.org",
+        "@type": "SportsEvent",
+        "name": f"{g['away']} vs {g['home']}",
+        "sport": league_name,
+        "url": f"{SITE_URL}/game/{g['id']}",
+        "homeTeam": {"@type": "SportsTeam", "name": g["home"]},
+        "awayTeam": {"@type": "SportsTeam", "name": g["away"]},
+        "eventStatus": {
+            "live": "https://schema.org/EventLive",
+            "final": "https://schema.org/EventCompleted",
+        }.get(g["status"], "https://schema.org/EventScheduled"),
+    }
+    ts = g.get("start_ts")
+    if ts:
+        try:
+            event["startDate"] = datetime.fromtimestamp(
+                float(ts), tz=timezone.utc).isoformat()
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    return json.dumps(event)
 
 
 @app.route("/game/<int:game_id>")
@@ -3420,11 +3614,14 @@ def game_page(game_id):
         ps = [p for p in players if p["team_abbr"] == abbr]
         if ps:
             prop_groups.append({"team": team, "abbr": abbr, "players": ps})
+    league_name = LEAGUE_NAMES.get(g["league"], g["league"])
     return render_template_string(
         GAME, g=g, mv=movement(g), stat_labels=labels,
-        league_name=LEAGUE_NAMES.get(g["league"], g["league"]),
+        league_name=league_name,
         prop_groups=prop_groups, hist=history_rows(g),
         charts=line_charts(g), moves=latest_moves(g), pregame=pregame,
+        meta_desc=_game_meta_desc(g, league_name),
+        jsonld=_game_jsonld(g, league_name),
     )
 
 
@@ -3450,7 +3647,50 @@ def player_page(slug):
 
 @app.route("/pro")
 def pro_page():
+    # Free era: /pro is the sponsor/affiliate page. If the paywall
+    # is ever switched back on, the original Pro sales page
+    # (PRO_LEGACY, kept intact) returns with it.
+    if PRO_PAYWALL:
+        return render_template_string(PRO_LEGACY)
     return render_template_string(PRO)
+
+
+@app.route("/sitemap.xml")
+def sitemap():
+    """Every public page a search engine should know: the boards,
+    the league boards, and today's game pages. Built from the live
+    slate, so it never lists a game that is not there."""
+    urls = [f"{SITE_URL}/", f"{SITE_URL}/props", f"{SITE_URL}/edge",
+            f"{SITE_URL}/pro"]
+    for lg in DATA_LEAGUES:
+        sport = LEAGUE_SPORT.get(lg)
+        if sport:
+            urls.append(f"{SITE_URL}/?sport={sport}&league={lg}")
+    try:
+        games = provider.todays_games()
+    except Exception:
+        games = []
+    for g in games:
+        if g["league"] in DATA_LEAGUES:
+            urls.append(f"{SITE_URL}/game/{g['id']}")
+    body = ['<?xml version="1.0" encoding="UTF-8"?>',
+            '<urlset xmlns="http://www.sitemaps.org/schemas/'
+            'sitemap/0.9">']
+    for u in dict.fromkeys(urls):
+        body.append(f"  <url><loc>{u.replace('&', '&amp;')}</loc></url>")
+    body.append("</urlset>")
+    resp = make_response("\n".join(body))
+    resp.headers["Content-Type"] = "application/xml"
+    return resp
+
+
+@app.route("/robots.txt")
+def robots_txt():
+    resp = make_response(
+        "User-agent: *\nAllow: /\n\n"
+        f"Sitemap: {SITE_URL}/sitemap.xml\n")
+    resp.headers["Content-Type"] = "text/plain"
+    return resp
 
 
 # ---------------------------------------------------------------------------
@@ -3466,7 +3706,13 @@ def pro_page():
 
 _PROPS_FREE_COUNT = 10
 _EDGE_FREE_COUNT = 3
-_EDGE_ENRICH_CAP = 30
+# Games the Edge build warms before its deadline (live first, then
+# upcoming in slate order). 64 covers a full day across all four
+# leagues — Dec 15, 2026 ran 48 games, and with the old cap of 30
+# the games past it never got stats, so they could never reach the
+# board. The deadline keeps the page fast; stragglers keep building
+# in the background.
+_EDGE_ENRICH_CAP = 64
 
 # Hawk's Edge board cache (Dec 13, 2026 speed pass): building the
 # board pays the slate read plus a bounded 2s enrich warm, which
@@ -3538,7 +3784,7 @@ def _edge_rows():
 def props_board():
     entries = provider.props_board(40)
     user = current_user()
-    pro = bool(user and (user["pro"] or _free_pro_open()))
+    pro = _viewer_is_pro(user)
     locked = 0
     if not pro and len(entries) > _PROPS_FREE_COUNT:
         locked = len(entries) - _PROPS_FREE_COUNT
@@ -3566,7 +3812,7 @@ def hawks_edge():
     # like the rest of the site instead of paying ~3.5s a visit.
     rows = _edge_rows()
     user = current_user()
-    pro = bool(user and (user["pro"] or _free_pro_open()))
+    pro = _viewer_is_pro(user)
     locked = 0
     if not pro and len(rows) > _EDGE_FREE_COUNT:
         locked = len(rows) - _EDGE_FREE_COUNT
@@ -3600,7 +3846,7 @@ def slip_page():
     groups, ticket_text = [], ""
     leg_count = 0
     summary, any_live = None, False
-    if user and (user["pro"] or _free_pro_open()):
+    if user and _viewer_is_pro(user):
         conn = _db()
         rows = conn.execute(
             "SELECT * FROM slip_items WHERE user_id = ? ORDER BY id",
@@ -3713,7 +3959,9 @@ def ticket_page():
 @app.route("/slip/add", methods=["POST"])
 def slip_add():
     user = current_user()
-    if not user or not (user["pro"] or _free_pro_open()):
+    if not user or not _viewer_is_pro(user):
+        if not user and not PRO_PAYWALL:
+            return redirect(url_for("login"))
         return redirect(url_for("pro_page") + "?slip=1")
     label = (request.form.get("label") or "").strip()[:120]
     if not label:
@@ -3764,7 +4012,9 @@ def slip_add():
 @app.route("/slip/remove", methods=["POST"])
 def slip_remove():
     user = current_user()
-    if not user or not (user["pro"] or _free_pro_open()):
+    if not user or not _viewer_is_pro(user):
+        if not user and not PRO_PAYWALL:
+            return redirect(url_for("login"))
         return redirect(url_for("pro_page") + "?slip=1")
     try:
         item_id = int(request.form.get("item_id") or 0)
@@ -3781,7 +4031,9 @@ def slip_remove():
 @app.route("/slip/clear", methods=["POST"])
 def slip_clear():
     user = current_user()
-    if not user or not (user["pro"] or _free_pro_open()):
+    if not user or not _viewer_is_pro(user):
+        if not user and not PRO_PAYWALL:
+            return redirect(url_for("login"))
         return redirect(url_for("pro_page") + "?slip=1")
     conn = _db()
     conn.execute("DELETE FROM slip_items WHERE user_id = ?", (user["id"],))
