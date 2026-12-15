@@ -30,7 +30,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 import apisports
 import ufc_profiles
-from provider import get_provider
+from provider import _entry_belongs_to_team, get_provider
 
 # The serving app opts in to background warming of live games'
 # detail layers (provider._maybe_warm_live): a click on a live
@@ -563,6 +563,18 @@ def admin_stats():
 # Read-only: no writes, no caching changes, key never leaves the
 # server. `team`/`season` default from the fixture's meta (game
 # param, default 22677) when not passed.
+#
+# Extension (later Dec 15): league scoping proved unable to
+# separate the two Buffalo schools (every row stamps the same
+# league id), so each answer also carries a "box_probe": for
+# every FINAL in the answer, the game's player statistics are
+# fetched through the same _af_box_score path the leaders crawl
+# uses, and the response reports counts only — how many entries
+# came back, how many join the queried team, how many join the
+# opponent (the _entry_belongs_to_team join, by id or printed
+# name). No player names. This shows whether the foreign games'
+# box scores are empty, carry the other school's players, or
+# carry this team's — the evidence the next discriminator needs.
 # ---------------------------------------------------------------------------
 
 def _raw_game_row(r):
@@ -586,6 +598,62 @@ def _raw_game_row(r):
                  for k in ("id", "name")},
         "scores": r.get("scores"),
     }
+
+
+def _raw_box_probe(fb, rows, team_id, cache):
+    """TEMPORARY diagnostic helper: box-score join counts for the
+    FINALS in one /games answer. Each game's player statistics
+    are fetched once per game id (cache shared across answers)
+    through the football provider's _af_box_score — the exact
+    /games/statistics/players path the leaders crawl uses — and
+    reduced to counts: entries returned, entries joining the
+    queried team, entries joining the opponent (the other side
+    of the row). entries=None means the box-score fetch itself
+    returned None (feed error / no key), which is NOT the same
+    evidence as a real empty box (entries=0)."""
+    out_rows = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        gobj = r.get("game") or {}
+        short = str((gobj.get("status") or {}).get("short")
+                    or "").upper()
+        if short not in apisports.AF_FINAL:
+            continue
+        gid = gobj.get("id")
+        teams_row = r.get("teams") or {}
+        home_id = (teams_row.get("home") or {}).get("id")
+        away_id = (teams_row.get("away") or {}).get("id")
+        if team_id == home_id:
+            opp_id = away_id
+        elif team_id == away_id:
+            opp_id = home_id
+        else:
+            opp_id = None
+        if gid not in cache:
+            raw_box = fb._af_box_score(
+                gid, apisports.TTL_PLAYERS) if gid else None
+            cache[gid] = apisports.af_game_player_entries(raw_box) \
+                if raw_box is not None else None
+        entries = cache[gid]
+        if entries is None:
+            out_rows.append({
+                "game_id": gid, "opponent_id": opp_id,
+                "entries": None, "join_team": None,
+                "join_opponent": None})
+            continue
+        out_rows.append({
+            "game_id": gid, "opponent_id": opp_id,
+            "entries": len(entries),
+            "join_team": sum(
+                1 for e in entries
+                if _entry_belongs_to_team(e, teams_row, team_id)),
+            "join_opponent": sum(
+                1 for e in entries
+                if _entry_belongs_to_team(e, teams_row, opp_id))
+            if opp_id is not None else None,
+        })
+    return out_rows
 
 
 @app.route("/admin/raw-games")
@@ -628,6 +696,7 @@ def admin_raw_games():
             "no feed call made")
         return jsonify(out)
     client = fb._af()
+    raw_rows = None
     raw = client.get("/games", {"team": team_id, "season": season},
                      ttl=apisports.TTL_PLAYERS)
     if raw is None:
@@ -635,9 +704,11 @@ def admin_raw_games():
             "unscoped /games returned None (no key, budget spent, "
             "or feed error — see the server log)")
     else:
+        raw_rows = raw
         out["unscoped"] = {
             "count": len(raw),
             "rows": [_raw_game_row(r) for r in raw]}
+    scoped_rows = None
     if league_id is not None:
         raw_scoped = client.get(
             "/games", {"team": team_id, "season": season,
@@ -646,12 +717,29 @@ def admin_raw_games():
         if raw_scoped is None:
             out["notes"].append("league-scoped /games returned None")
         else:
+            scoped_rows = raw_scoped
             out["league_scoped"] = {
                 "count": len(raw_scoped),
                 "rows": [_raw_game_row(r) for r in raw_scoped]}
     else:
         out["notes"].append(
             "fixture meta carries no league_id — scoped call skipped")
+    # Box-score probe (TEMPORARY, see header): join counts for
+    # every final in both answers, one box fetch per unique game
+    # id across the two answers.
+    probe_cache = {}
+    if raw_rows is not None:
+        out["unscoped"]["box_probe"] = _raw_box_probe(
+            fb, raw_rows, team_id, probe_cache)
+    if scoped_rows is not None:
+        out["league_scoped"]["box_probe"] = _raw_box_probe(
+            fb, scoped_rows, team_id, probe_cache)
+    out["box_probe_games"] = len(probe_cache)
+    out["notes"].append(
+        f"box_probe covers {len(probe_cache)} unique final game "
+        "id(s) across both answers (finals only; entries=None "
+        "means the box-score fetch returned None, entries=0 is a "
+        "real empty box)")
     return jsonify(out)
 
 
