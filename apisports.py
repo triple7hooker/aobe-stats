@@ -1332,6 +1332,10 @@ def map_af_game(raw, league_name, now=None):
         "total_open": 0.0, "total_now": 0.0,
         "stats": {"away": {}, "home": {}},
         "injuries": [],
+        # Kickoff epoch from the feed, for the game page's
+        # SportsEvent structured data; None when the feed omits it
+        # (the schema block then omits startDate — never invented).
+        "start_ts": (gobj.get("date") or {}).get("timestamp"),
     }
     if status == "upcoming":
         game["away_score"] = game["home_score"] = None
@@ -1347,69 +1351,158 @@ def map_af_game(raw, league_name, now=None):
     return game, meta
 
 
-def map_af_team_stats(response, home_id, away_id, minutes_elapsed=None):
-    """ /games/statistics/teams -> {"away": {...}, "home": {...}} with
-    the mock's football labels, or None. Only labels derivable for BOTH
-    teams are kept (the template indexes both sides by the same keys).
-    Field names inside the statistics payload are UNVERIFIED; the
-    keyword extraction below accepts the documented stat categories
-    (plays & yards, 3rd downs, red zone, turnovers) in several shapes."""
-    sides = {}
+def norm_team_name(name):
+    """A team name reduced to comparable words: lowercase, punctuation
+    collapsed to single spaces. Used to join feed payloads on the name
+    the feed itself prints when its ids disagree with each other."""
+    return re.sub(r"[^a-z0-9]+", " ", str(name or "").lower()).strip()
+
+
+def _assign_stat_sides(response, home_id, away_id,
+                       home_name=None, away_name=None):
+    """{"home": flat, "away": flat} (either may be missing) from a
+    /games/statistics/teams response. Entries join by team id first.
+    An entry whose id matches NEITHER side can still claim a side by
+    its printed team name — the feed does not always key its
+    statistics payloads by the same team id its schedule uses (the
+    Dec 15, 2026 Buffalo case: the schedule's team had form and
+    scores, while its statistics entries answered under a different
+    id), and a name the feed itself prints, matched exactly after
+    normalization against a side not already claimed by id, is the
+    feed's own join key — never a guess."""
+    sides, unmatched = {}, []
     for entry in response or []:
         if not isinstance(entry, dict):
             continue
-        tid = (entry.get("team") or {}).get("id")
+        team = entry.get("team") or {}
+        tid = team.get("id")
         flat = _flatten_stats(entry.get("statistics"))
         if tid == home_id:
             sides["home"] = flat
         elif tid == away_id:
             sides["away"] = flat
+        else:
+            unmatched.append((team.get("name"), flat))
+    wanted = {}
+    if home_name and "home" not in sides:
+        wanted[norm_team_name(home_name)] = "home"
+    if away_name and "away" not in sides:
+        wanted[norm_team_name(away_name)] = "away"
+    for name, flat in unmatched:
+        side = wanted.pop(norm_team_name(name), None)
+        if side:
+            sides[side] = flat
+    return sides
+
+
+def af_team_labels(flat, minutes_elapsed=None, games=None):
+    """The football glance labels from one team's flattened
+    statistics. Game mode (games=None): the numbers are the game's
+    own. Season mode (games=N): the numbers are season totals and
+    the counting labels are shown as per-game rates — the same
+    "season rates" the game page heading promises — while ratio
+    labels (Yds / Play, 3rd Down, Red Zone) are computed from the
+    totals directly. Pace needs a game clock, so season mode omits
+    it rather than invent one."""
+    out = {}
+    total_yds = _num(_pick(flat, "total", "yard"))
+    if total_yds is None:
+        for k, v in flat.items():
+            if k == "yards" or (k.endswith("yards") and not any(
+                    w in k for w in ("passing", "rushing", "receiving"))):
+                total_yds = _num(v)
+                break
+    plays = _num(_pick(flat, "total", "play")) or _num(_pick(flat, "plays"))
+    if total_yds is not None:
+        out["Total Yds"] = (fmt_avg([total_yds / games]) if games
+                            else f"{total_yds:g}")
+    ypp = _num(_pick(flat, "yards", "per", "play"))
+    if ypp is None and total_yds is not None and plays:
+        ypp = total_yds / plays
+    if ypp is not None:
+        out["Yds / Play"] = f"{ypp:.1f}"
+    third = _situational_rate(flat, "third")
+    if third:
+        out["3rd Down"] = third
+    rz = _situational_rate(flat, "red_zone") or _situational_rate(flat, "redzone")
+    if rz:
+        out["Red Zone"] = rz
+    to = _num(_pick(flat, "turnover"))
+    if to is None:
+        fum = _num(_pick(flat, "fumble", "lost")) or 0.0
+        intc = _num(_pick(flat, "interception", "thrown"))
+        if intc is None:
+            intc = _num(_pick(flat, "passing", "interception"))
+        if fum or intc:
+            to = fum + (intc or 0.0)
+    if to is not None:
+        out["Turnovers"] = (fmt_avg([to / games]) if games
+                            else f"{to:g}")
+    if plays and minutes_elapsed:
+        out["Pace"] = f"{plays / minutes_elapsed:.2f} plays/min"
+    return out
+
+
+def map_af_team_stats(response, home_id, away_id, minutes_elapsed=None,
+                      home_name=None, away_name=None):
+    """ /games/statistics/teams -> {"away": {...}, "home": {...}} with
+    the mock's football labels, or None. Only labels derivable for BOTH
+    teams are kept (the template indexes both sides by the same keys).
+    Field names inside the statistics payload are UNVERIFIED; the
+    keyword extraction accepts the documented stat categories
+    (plays & yards, 3rd downs, red zone, turnovers) in several shapes.
+    Entries join by team id, falling back to the feed's printed team
+    name (see _assign_stat_sides)."""
+    sides = _assign_stat_sides(response, home_id, away_id,
+                               home_name, away_name)
     if len(sides) != 2:
         return None
-
-    def build(flat):
-        out = {}
-        total_yds = _num(_pick(flat, "total", "yard"))
-        if total_yds is None:
-            for k, v in flat.items():
-                if k == "yards" or (k.endswith("yards") and not any(
-                        w in k for w in ("passing", "rushing", "receiving"))):
-                    total_yds = _num(v)
-                    break
-        plays = _num(_pick(flat, "total", "play")) or _num(_pick(flat, "plays"))
-        if total_yds is not None:
-            out["Total Yds"] = f"{total_yds:g}"
-        ypp = _num(_pick(flat, "yards", "per", "play"))
-        if ypp is None and total_yds is not None and plays:
-            ypp = total_yds / plays
-        if ypp is not None:
-            out["Yds / Play"] = f"{ypp:.1f}"
-        third = _situational_rate(flat, "third")
-        if third:
-            out["3rd Down"] = third
-        rz = _situational_rate(flat, "red_zone") or _situational_rate(flat, "redzone")
-        if rz:
-            out["Red Zone"] = rz
-        to = _num(_pick(flat, "turnover"))
-        if to is None:
-            fum = _num(_pick(flat, "fumble", "lost")) or 0.0
-            intc = _num(_pick(flat, "interception", "thrown"))
-            if intc is None:
-                intc = _num(_pick(flat, "passing", "interception"))
-            if fum or intc:
-                to = fum + (intc or 0.0)
-        if to is not None:
-            out["Turnovers"] = f"{to:g}"
-        if plays and minutes_elapsed:
-            out["Pace"] = f"{plays / minutes_elapsed:.2f} plays/min"
-        return out
-
-    away, home = build(sides["away"]), build(sides["home"])
+    away = af_team_labels(sides["away"], minutes_elapsed)
+    home = af_team_labels(sides["home"], minutes_elapsed)
     common = [k for k in away if k in home]
     if not common:
         return None
     return {"away": {k: away[k] for k in common},
             "home": {k: home[k] for k in common}}
+
+
+def map_af_season_team_stats(response, team_id=None, team_name=None):
+    """One team's labels from a /teams/statistics (season) response,
+    as per-game rates, or None. The entry is picked by team id when
+    the entries carry one, else by printed name, else — when the
+    response holds exactly one entry — that entry (the endpoint was
+    asked for this team by id). A games-played count must be present
+    in the payload: without it a season total cannot honestly be
+    shown as a per-game rate, and the labels stay absent."""
+    entries = response if isinstance(response, list) else (
+        [response] if isinstance(response, dict) else [])
+    entries = [e for e in entries if isinstance(e, dict)]
+    picked = None
+    for e in entries:
+        if team_id is not None and (e.get("team") or {}).get("id") == team_id:
+            picked = e
+            break
+    if picked is None and team_name:
+        for e in entries:
+            if norm_team_name((e.get("team") or {}).get("name")) \
+                    == norm_team_name(team_name):
+                picked = e
+                break
+    if picked is None and len(entries) == 1:
+        picked = entries[0]
+    if picked is None:
+        return None
+    body = {k: v for k, v in picked.items() if k not in ("team", "league")}
+    flat = _flatten_stats(body.get("statistics") or body)
+    games = _num(_pick(flat, "games", "played"))
+    if games is None:
+        games = _num(_pick(flat, "played"))
+    if games is None and isinstance(flat.get("games"), (int, float)):
+        games = float(flat["games"])
+    if not games:
+        return None
+    labels = af_team_labels(flat, games=int(games))
+    return labels or None
 
 
 def af_minutes_elapsed(meta):
@@ -1881,6 +1974,9 @@ def map_bb_game(raw, league_name, code_table=None, now=None):
         "total_open": 0.0, "total_now": 0.0,
         "stats": {"away": {}, "home": {}},
         "injuries": [],
+        # Tip-off epoch from the feed, for the game page's
+        # SportsEvent structured data; omitted there when absent.
+        "start_ts": raw.get("timestamp"),
     }
     if status == "upcoming":
         game["away_score"] = game["home_score"] = None
@@ -1893,38 +1989,32 @@ def map_bb_game(raw, league_name, code_table=None, now=None):
     return game, meta
 
 
-def map_bb_team_stats(response, home_id, away_id):
-    """/games/statistics/teams -> basketball labels when the counting
-    stats can be found in the (UNVERIFIED) payload shape, else None.
-    Possessions/ratings are derived exactly as for the NBA."""
-    sides = {}
-    for entry in response or []:
-        if not isinstance(entry, dict):
-            continue
-        tid = (entry.get("team") or {}).get("id")
-        flat = _flatten_stats(entry.get("statistics"))
-        if tid == home_id:
-            sides["home"] = flat
-        elif tid == away_id:
-            sides["away"] = flat
-    if len(sides) != 2:
+def _bb_stat_inputs(flat):
+    """The counting stats the basketball ratings derive from, pulled
+    from one flattened statistics payload, or None when any required
+    input is missing."""
+    fgm = _num(_pick(flat, "field_goals", "total")) or _num(_pick(flat, "field", "goals", "made"))
+    fga = _num(_pick(flat, "field_goals", "attempts")) or _num(_pick(flat, "field", "attempt"))
+    fta = _num(_pick(flat, "freethrows", "attempts")) or _num(_pick(flat, "free", "attempt"))
+    tov = _num(_pick(flat, "turnover"))
+    oreb = _num(_pick(flat, "rebounds", "offensive")) or _num(_pick(flat, "offensive", "rebound"))
+    dreb = _num(_pick(flat, "rebounds", "defensive")) or _num(_pick(flat, "defensive", "rebound"))
+    tpm = _num(_pick(flat, "threepoint", "total")) or _num(_pick(flat, "three", "made"))
+    pts = _num(_pick(flat, "points"))
+    if None in (fgm, fga, fta, tov, oreb, dreb):
         return None
+    return {"fgm": fgm, "fga": fga, "fta": fta, "tov": tov,
+            "oreb": oreb, "dreb": dreb, "tpm": tpm or 0.0, "pts": pts}
 
-    def inputs(flat):
-        fgm = _num(_pick(flat, "field_goals", "total")) or _num(_pick(flat, "field", "goals", "made"))
-        fga = _num(_pick(flat, "field_goals", "attempts")) or _num(_pick(flat, "field", "attempt"))
-        fta = _num(_pick(flat, "freethrows", "attempts")) or _num(_pick(flat, "free", "attempt"))
-        tov = _num(_pick(flat, "turnover"))
-        oreb = _num(_pick(flat, "rebounds", "offensive")) or _num(_pick(flat, "offensive", "rebound"))
-        dreb = _num(_pick(flat, "rebounds", "defensive")) or _num(_pick(flat, "defensive", "rebound"))
-        tpm = _num(_pick(flat, "threepoint", "total")) or _num(_pick(flat, "three", "made"))
-        pts = _num(_pick(flat, "points"))
-        if None in (fgm, fga, fta, tov, oreb, dreb):
-            return None
-        return {"fgm": fgm, "fga": fga, "fta": fta, "tov": tov,
-                "oreb": oreb, "dreb": dreb, "tpm": tpm or 0.0, "pts": pts}
 
-    home_in, away_in = inputs(sides["home"]), inputs(sides["away"])
+def bb_labels_pair(home_in, away_in, home_games=1, away_games=1):
+    """{"away": labels, "home": labels} from both teams' counting
+    inputs. Game mode passes the game's own inputs (games=1);
+    season mode passes summed season totals with each team's games
+    played — ratings, percentages and rebound shares are ratios and
+    hold at either scale, and Pace divides possessions by games so
+    it stays a per-game number. Possessions/ratings are derived
+    exactly as for the NBA."""
     if home_in is None or away_in is None:
         return None
     ph = home_in["fga"] - home_in["oreb"] + home_in["tov"] + 0.44 * home_in["fta"]
@@ -1932,8 +2022,8 @@ def map_bb_team_stats(response, home_id, away_id):
     if not ph or not pa:
         return None
 
-    def build(s, opp, own_poss):
-        out = {"Pace": f"{own_poss:.1f}"}  # college game is 40 min; poss ≈ pace
+    def build(s, opp, own_poss, games):
+        out = {"Pace": f"{own_poss / games:.1f}"}  # poss per game ≈ pace
         if s["pts"] is not None:
             out["Off Rating"] = f"{100.0 * s['pts'] / own_poss:.1f}"
         out["eFG%"] = f"{100.0 * (s['fgm'] + 0.5 * s['tpm']) / s['fga']:.1f}%"
@@ -1943,7 +2033,8 @@ def map_bb_team_stats(response, home_id, away_id):
             out["Off Reb %"] = f"{100.0 * s['oreb'] / denom:.1f}%"
         return out
 
-    home, away = build(home_in, away_in, ph), build(away_in, home_in, pa)
+    home = build(home_in, away_in, ph, home_games)
+    away = build(away_in, home_in, pa, away_games)
     if away_in["pts"] is not None:
         home["Def Rating"] = f"{100.0 * away_in['pts'] / pa:.1f}"
     if home_in["pts"] is not None:
@@ -1954,6 +2045,38 @@ def map_bb_team_stats(response, home_id, away_id):
         return None
     return {"away": {k: away[k] for k in common},
             "home": {k: home[k] for k in common}}
+
+
+def map_bb_team_stats(response, home_id, away_id,
+                      home_name=None, away_name=None):
+    """/games/statistics/teams -> basketball labels when the counting
+    stats can be found in the (UNVERIFIED) payload shape, else None.
+    Entries join by team id, falling back to the feed's printed team
+    name (see _assign_stat_sides)."""
+    sides = _assign_stat_sides(response, home_id, away_id,
+                               home_name, away_name)
+    if len(sides) != 2:
+        return None
+    return bb_labels_pair(_bb_stat_inputs(sides["home"]),
+                          _bb_stat_inputs(sides["away"]))
+
+
+def bb_team_flat(response, team_id, team_name=None):
+    """One team's flattened counting stats from a
+    /games/statistics/teams response — by team id, else by the
+    feed's printed name — or None. Used to aggregate a team's own
+    recent games into season rates."""
+    for entry in response or []:
+        if isinstance(entry, dict) \
+                and (entry.get("team") or {}).get("id") == team_id:
+            return _flatten_stats(entry.get("statistics"))
+    if team_name:
+        want = norm_team_name(team_name)
+        for entry in response or []:
+            if isinstance(entry, dict) and norm_team_name(
+                    (entry.get("team") or {}).get("name")) == want:
+                return _flatten_stats(entry.get("statistics"))
+    return None
 
 
 def bb_player_statline(entry):
