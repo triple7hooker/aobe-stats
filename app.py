@@ -2113,6 +2113,20 @@ FOOTER = """
 </footer>
 """
 
+STORE_AD = """
+<div style="background:#16283f; border:3px solid #ffc933; border-radius:16px; padding:20px 16px; text-align:center; margin:26px 0 6px;">
+  <p style="color:#ffc933; font-weight:900; letter-spacing:.22em; font-size:13px; margin:0 0 4px;">THE AOBE STORE</p>
+  <p style="color:#ffffff; font-weight:900; font-size:34px; margin:0 0 14px; letter-spacing:.02em;">GEAR UP.</p>
+  <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:14px;">
+    <a href="https://the-standard-athletics.printify.me/product/35984089" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-hoodie.jpg') }}" alt="AOBE Stats hoodie" style="width:100%; border-radius:10px; display:block;"></a>
+    <a href="https://the-standard-athletics.printify.me/product/36158538" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-badge.jpg') }}" alt="AOBE Publishing badge hoodie" style="width:100%; border-radius:10px; display:block;"></a>
+    <a href="https://the-standard-athletics.printify.me/product/33136715" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-mug.jpg') }}" alt="Fishing mug" style="width:100%; border-radius:10px; display:block;"></a>
+  </div>
+  <p style="color:#ffffff; font-size:16px; margin:0 0 14px;">Hoodies, tees, cups, hats and more — over 1,000 designs, printed when you order.</p>
+  <p style="margin:0;"><a href="https://the-standard-athletics.printify.me" target="_blank" rel="noopener" style="background:#ffc933; color:#16283f; font-weight:900; font-size:19px; padding:12px 30px; border-radius:10px; text-decoration:none; display:inline-block; letter-spacing:.03em;">SHOP THE STORE</a></p>
+</div>
+"""
+
 HOME = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
@@ -2140,7 +2154,7 @@ HOME = """<!doctype html>
   </a>
   {% endfor %}
 {% endfor %}
-""" + FOOTER + """
+""" + STORE_AD + FOOTER + """
 </div></body></html>
 """
 
