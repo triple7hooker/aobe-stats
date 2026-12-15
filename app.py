@@ -38,6 +38,61 @@ from provider import get_provider
 os.environ.setdefault("AOBE_WARM_LIVE", "1")
 
 app = Flask(__name__)
+
+# ---------------------------------------------------------------------------
+# Maintenance gate (owner's kill switch).
+#
+# When the MAINTENANCE_MODE environment variable is "on", every public
+# route serves one clean branded maintenance page with HTTP 503 — no
+# scores, no data, and no provider crawl or feed fetch is triggered.
+# /admin/* stays live behind its key so state can be verified while the
+# gate is up, and /static/* still serves so assets load normally.
+# With the variable unset or not "on", the site behaves exactly as usual.
+# ---------------------------------------------------------------------------
+
+MAINTENANCE_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AOBE Stats — Back Momentarily</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center;
+         justify-content: center; background: #0b1220; color: #ffffff;
+         font-family: Arial, Helvetica, sans-serif; text-align: center; }
+  .box { padding: 2rem 1.5rem; max-width: 34rem; }
+  .brand { font-size: 2.6rem; font-weight: 800; letter-spacing: .02em;
+           color: #0090f0; margin: 0 0 .5rem; }
+  .tagline { font-size: 1.15rem; font-style: italic; color: #ffd75e;
+             margin: 0 0 1.75rem; }
+  .msg { font-size: 1.25rem; line-height: 1.5; margin: 0; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <p class="brand">AOBE Stats</p>
+    <p class="tagline">Educated bets, not educated guesses.</p>
+    <p class="msg">We&rsquo;re down for a quick tune-up and will be back
+       momentarily.</p>
+  </div>
+</body>
+</html>
+"""
+
+
+@app.before_request
+def _maintenance_gate():
+    if os.environ.get("MAINTENANCE_MODE", "").strip().lower() != "on":
+        return None
+    if request.path.startswith("/admin/") or \
+            request.path.startswith("/static/"):
+        return None
+    resp = make_response(MAINTENANCE_PAGE, 503)
+    resp.headers["Content-Type"] = "text/html; charset=utf-8"
+    resp.headers["Retry-After"] = "300"
+    return resp
+
+
 provider = get_provider()
 
 # ---------------------------------------------------------------------------
