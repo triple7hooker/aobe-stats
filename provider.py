@@ -1228,6 +1228,71 @@ def _parallel_map(fn, items):
     return list(_FETCH_POOL.map(fn, items))
 
 
+def _entry_belongs_to_team(entry, teams_row, team_id):
+    """True when a box-score entry belongs to team_id in this game.
+    By team id first. When the entry's team id matches NEITHER side
+    of the game — the feed keys some payloads by a different team id
+    than its schedule uses (Dec 15, 2026: Buffalo's form and scores
+    answered under the schedule id while its player statistics did
+    not join) — the entry still belongs when the name the feed
+    prints on it equals this team's name in the game row exactly
+    (normalized) and the entry is not carrying the opponent's id.
+    A name is the feed's own join key, never a guess."""
+    et = entry.get("team") or {}
+    if et.get("id") == team_id:
+        return True
+    home = (teams_row or {}).get("home") or {}
+    away = (teams_row or {}).get("away") or {}
+    if team_id == home.get("id"):
+        mine, opp = home, away
+    elif team_id == away.get("id"):
+        mine, opp = away, home
+    else:
+        return False
+    if et.get("id") is not None and et.get("id") == opp.get("id"):
+        return False
+    return bool(mine.get("name")) and apisports.norm_team_name(
+        et.get("name")) == apisports.norm_team_name(mine.get("name"))
+
+
+def _entry_side(entry, game, meta):
+    """'away'/'home'/None for one of THIS game's box-score entries:
+    by team id first, then by the name the feed prints on the entry
+    against the game's own team names. An entry whose id matches
+    neither side and whose name matches neither team is dropped —
+    never assigned by guess."""
+    et = entry.get("team") or {}
+    if et.get("id") == meta["away_id"]:
+        return "away"
+    if et.get("id") == meta["home_id"]:
+        return "home"
+    name = apisports.norm_team_name(et.get("name"))
+    if name and name == apisports.norm_team_name(game["away"]):
+        return "away"
+    if name and name == apisports.norm_team_name(game["home"]):
+        return "home"
+    return None
+
+
+def _finals_fingerprint(teams_row, stamp):
+    """Identity of one finished game for dedupe: the two team ids
+    and the calendar day. The team+season /games answer can carry
+    the same game registered more than once (multiple league
+    entries); counting every registration inflates games played
+    and poisons the box-score crawl window (Dec 15, 2026: one
+    team's form showed 23 games in a 13-game season)."""
+    home = (teams_row or {}).get("home") or {}
+    away = (teams_row or {}).get("away") or {}
+    day = None
+    if stamp:
+        try:
+            day = datetime.fromtimestamp(
+                int(stamp), apisports.DENVER).date().isoformat()
+        except (TypeError, ValueError, OverflowError, OSError):
+            day = None
+    return (home.get("id"), away.get("id"), day)
+
+
 class RealProviderMixin:
     """Real-feed behavior shared by the launch providers.
 
@@ -1768,6 +1833,16 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return games, meta
 
     def _fetch_stats(self, game, meta):
+        if game["status"] == "upcoming":
+            # An upcoming game has no box score, so the per-game
+            # endpoint can only answer empty — the glance grid's
+            # heading promises season rates for these games, and
+            # Hawk's Edge pools upcoming games' stats, so fill from
+            # each team's season statistics instead. (Dec 15, 2026:
+            # before this, EVERY upcoming game page showed an empty
+            # grid and the Edge board could never fill before
+            # tip-off.)
+            return self._fetch_af_season_stats(game, meta)
         raw = self._af().get("/games/statistics/teams",
                              {"game": game["id"]}, ttl=TTL_GAME_STATS)
         if not raw:
@@ -1779,7 +1854,35 @@ class FootballProvider(RealProviderMixin, SportProvider):
         else:
             minutes = None
         return apisports.map_af_team_stats(
-            raw, meta["home_id"], meta["away_id"], minutes)
+            raw, meta["home_id"], meta["away_id"], minutes,
+            home_name=game["home"], away_name=game["away"])
+
+    def _fetch_af_season_stats(self, game, meta):
+        """Season-rate glance stats for an upcoming football game:
+        /teams/statistics per side, mapped to per-game rates. Both
+        sides must answer with usable labels, and only labels both
+        carry are kept — the same contract as the per-game mapper.
+        A side the endpoint cannot describe stays absent (the whole
+        grid hides) rather than showing totals dressed as rates."""
+        client = self._af()
+        per_side = {}
+        for side in ("away", "home"):
+            tid = meta[f"{side}_id"]
+            raw = client.get(
+                "/teams/statistics",
+                {"league": meta.get("league_id"),
+                 "season": meta["season"], "team": tid},
+                ttl=TTL_PLAYERS)
+            labels = apisports.map_af_season_team_stats(
+                raw, team_id=tid, team_name=game[side])
+            if not labels:
+                return None
+            per_side[side] = labels
+        common = [k for k in per_side["away"] if k in per_side["home"]]
+        if not common:
+            return None
+        return {side: {k: per_side[side][k] for k in common}
+                for side in ("away", "home")}
 
     def _fetch_lines(self, game, meta, ttl=TTL_ODDS):
         raw = self._af().get("/odds", {"game": game["id"]}, ttl=ttl)
@@ -1831,12 +1934,8 @@ class FootballProvider(RealProviderMixin, SportProvider):
             line = apisports.af_player_statline(entry)
             if not line:
                 continue
-            tid = (entry.get("team") or {}).get("id")
-            if tid == meta["away_id"]:
-                side = "away"
-            elif tid == meta["home_id"]:
-                side = "home"
-            else:
+            side = _entry_side(entry, game, meta)
+            if side is None:
                 continue
             row = _af_live_row(entry, line)
             if row:
@@ -1862,17 +1961,18 @@ class FootballProvider(RealProviderMixin, SportProvider):
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
             if odds_raw else {}
-        by_team = {}
+        by_side = {}
         for entry in entries:
             line = apisports.af_player_statline(entry)
             if not line:
                 continue
-            tid = (entry.get("team") or {}).get("id")
-            by_team.setdefault(tid, []).append((entry, line))
+            side = _entry_side(entry, game, meta)
+            if side is not None:
+                by_side.setdefault(side, []).append((entry, line))
         jobs = []
         for side, tid in (("away", meta["away_id"]),
                           ("home", meta["home_id"])):
-            ranked = sorted(by_team.get(tid, []),
+            ranked = sorted(by_side.get(side, []),
                             key=lambda el: _af_rank(el[1]),
                             reverse=True)[:3]
             for rank, (entry, line) in enumerate(ranked):
@@ -1961,21 +2061,31 @@ class FootballProvider(RealProviderMixin, SportProvider):
                     cands.append(r)
             cands.sort(key=lambda r: (r.get("game") or {}).get("id") or 0,
                        reverse=True)
-            top = cands[:10]
-            boxes = _parallel_map(
-                lambda r: self._af_box_score(
-                    (r.get("game") or {}).get("id"), TTL_PLAYERS), top)
-            for r, raw_box in zip(top, boxes):
-                box = apisports.af_game_player_entries(raw_box)
-                for e in box:
-                    if (e.get("player") or {}).get("id") == pid:
-                        st = apisports.af_player_statline(e)
-                        if st:
-                            entries.append({
-                                "date": _af_entry_date(r),
-                                "opp": _af_opp(r, team_id),
-                                "stats": st})
+            # Walk newest-first in chunks until the player's last
+            # 10 games are found (30 candidates at most): a blind
+            # first-10 window loses the player entirely when the
+            # newest registrations carry no box score for him.
+            idx = 0
+            while len(entries) < 10 and idx < min(len(cands), 30):
+                chunk = cands[idx:idx + 10]
+                idx += len(chunk)
+                boxes = _parallel_map(
+                    lambda r: self._af_box_score(
+                        (r.get("game") or {}).get("id"), TTL_PLAYERS),
+                    chunk)
+                for r, raw_box in zip(chunk, boxes):
+                    if len(entries) >= 10:
                         break
+                    box = apisports.af_game_player_entries(raw_box)
+                    for e in box:
+                        if (e.get("player") or {}).get("id") == pid:
+                            st = apisports.af_player_statline(e)
+                            if st:
+                                entries.append({
+                                    "date": _af_entry_date(r),
+                                    "opp": _af_opp(r, team_id),
+                                    "stats": st})
+                            break
             if entries and not season_series:
                 for e in entries:
                     for label, v in e["stats"].items():
@@ -1985,16 +2095,26 @@ class FootballProvider(RealProviderMixin, SportProvider):
     # -- pre-game windows ------------------------------------------------
     def _af_recent_finals(self, team_id, season):
         """The team's finished games this season, most recent first
-        (game ids are chronological), from one /games call."""
+        (game ids are chronological), from one /games call.
+        Duplicate registrations of the same game (same teams, same
+        day) are dropped — see _finals_fingerprint."""
         raw = self._af().get("/games", {"team": team_id,
                                         "season": season},
                              ttl=TTL_PLAYERS)
-        finals = []
+        finals, seen = [], set()
         for r in raw or []:
             short = str(((r.get("game") or {}).get("status") or {})
                         .get("short") or "").upper()
-            if short in apisports.AF_FINAL:
-                finals.append(r)
+            if short not in apisports.AF_FINAL:
+                continue
+            stamp = ((r.get("game") or {}).get("date") or {}) \
+                .get("timestamp")
+            fp = _finals_fingerprint(r.get("teams"), stamp)
+            if fp[0] is not None and fp[2] is not None:
+                if fp in seen:
+                    continue
+                seen.add(fp)
+            finals.append(r)
         finals.sort(key=lambda r: (r.get("game") or {}).get("id") or 0,
                     reverse=True)
         return finals
@@ -2025,29 +2145,43 @@ class FootballProvider(RealProviderMixin, SportProvider):
             elif (teams_r.get("away") or {}).get("id") == team_id:
                 results.append((away_total, home_total))
         logs = {}
-        top = [r for r in finals[:10]
-               if (r.get("game") or {}).get("id")]
-        boxes = _parallel_map(
-            lambda r: self._af_box_score(
-                (r.get("game") or {}).get("id"), TTL_PLAYERS), top)
-        for r, raw_box in zip(top, boxes):
-            entries = apisports.af_game_player_entries(raw_box)
-            for e in entries:
-                if (e.get("team") or {}).get("id") != team_id:
+        # Walk the finals newest-first in chunks until 10 box scores
+        # that actually carry this team's players are gathered (at
+        # most 30 games examined). The old blind first-10 window
+        # failed whole teams: when the newest registrations carry no
+        # player statistics — or carry them under a different team
+        # id — the crawl came back empty and the team showed no
+        # leaders at all (Dec 15, 2026, Buffalo).
+        cands = [r for r in finals if (r.get("game") or {}).get("id")]
+        gathered, idx = 0, 0
+        while gathered < 10 and idx < min(len(cands), 30):
+            chunk = cands[idx:idx + 10]
+            idx += len(chunk)
+            boxes = _parallel_map(
+                lambda r: self._af_box_score(
+                    (r.get("game") or {}).get("id"), TTL_PLAYERS), chunk)
+            for r, raw_box in zip(chunk, boxes):
+                entries = apisports.af_game_player_entries(raw_box)
+                mine = [e for e in entries
+                        if _entry_belongs_to_team(
+                            e, r.get("teams"), team_id)]
+                if not mine:
                     continue
-                st = apisports.af_player_statline(e)
-                if not st:
-                    continue
-                player = e.get("player") or {}
-                pid, name = player.get("id"), player.get("name")
-                if pid is None or not name:
-                    continue
-                slot = logs.get(pid)
-                if slot is None:
-                    slot = logs[pid] = {
-                        "pid": pid, "name": name, "entries": [],
-                        "entry0": e, "line0": st}
-                slot["entries"].append({"stats": _with_td(st)})
+                gathered += 1
+                for e in mine:
+                    st = apisports.af_player_statline(e)
+                    if not st:
+                        continue
+                    player = e.get("player") or {}
+                    pid, name = player.get("id"), player.get("name")
+                    if pid is None or not name:
+                        continue
+                    slot = logs.get(pid)
+                    if slot is None:
+                        slot = logs[pid] = {
+                            "pid": pid, "name": name, "entries": [],
+                            "entry0": e, "line0": st}
+                    slot["entries"].append({"stats": _with_td(st)})
         return results, logs
 
     def _af_season_log(self, pid, meta):
@@ -2256,15 +2390,62 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         # endpoint's spelling — is tried once on failure, the same
         # defensive pattern as _bb_box_score.
         client = self._bb()
-        raw = client.get("/games/statistics/teams",
-                         {"id": game["id"]}, ttl=TTL_GAME_STATS)
-        if raw is None:
-            raw = client.get("/games/statistics/teams",
-                             {"game": game["id"]}, ttl=TTL_GAME_STATS)
+        if game["status"] == "upcoming":
+            # No box score exists yet for an upcoming game; the
+            # glance grid promises season rates, so aggregate each
+            # team's own recent finals instead (see football).
+            return self._fetch_bb_season_stats(game, meta)
+        raw = self._bb_game_team_stats_raw(game["id"], TTL_GAME_STATS)
         if not raw:
             return None
         return apisports.map_bb_team_stats(
-            raw, meta["home_id"], meta["away_id"])
+            raw, meta["home_id"], meta["away_id"],
+            home_name=game["home"], away_name=game["away"])
+
+    def _bb_game_team_stats_raw(self, game_id, ttl):
+        """Raw /games/statistics/teams response for one game. The
+        documented game parameter is "id"; "game" — the odds
+        endpoint's spelling — is tried once on failure."""
+        client = self._bb()
+        raw = client.get("/games/statistics/teams",
+                         {"id": game_id}, ttl=ttl)
+        if raw is None:
+            raw = client.get("/games/statistics/teams",
+                             {"game": game_id}, ttl=ttl)
+        return raw
+
+    def _fetch_bb_season_stats(self, game, meta):
+        """Season-rate glance stats for an upcoming basketball game,
+        aggregated from each team's recent finals: the counting
+        stats of the team's last 10 finished games summed, then the
+        same ratings derivation as a single game (ratios hold at
+        season scale; Pace divides by games played). A team with no
+        usable finals keeps the whole grid absent — never totals
+        dressed as rates, never another team's numbers."""
+        per_side = {}
+        for side in ("away", "home"):
+            tid = meta[f"{side}_id"]
+            finals = self._bb_recent_finals(tid, meta["season"])[:10]
+            totals, played = {}, 0
+            raws = _parallel_map(
+                lambda r: self._bb_game_team_stats_raw(
+                    r.get("id"), TTL_PLAYERS),
+                finals)
+            for raw in raws:
+                flat = apisports.bb_team_flat(raw, tid, game[side])
+                if flat is None:
+                    continue
+                played += 1
+                for k, v in flat.items():
+                    if isinstance(v, (int, float)):
+                        totals[k] = totals.get(k, 0) + v
+            if not played:
+                return None
+            per_side[side] = (apisports._bb_stat_inputs(totals), played)
+        return apisports.bb_labels_pair(
+            per_side["home"][0], per_side["away"][0],
+            home_games=per_side["home"][1],
+            away_games=per_side["away"][1])
 
     def _fetch_lines(self, game, meta, ttl=TTL_ODDS):
         # Game ids ARE API-Basketball v1 ids now (both leagues), so
@@ -2326,12 +2507,8 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             line = apisports.bb_player_statline(entry)
             if not line:
                 continue
-            tid = (entry.get("team") or {}).get("id")
-            if tid == meta["away_id"]:
-                side = "away"
-            elif tid == meta["home_id"]:
-                side = "home"
-            else:
+            side = _entry_side(entry, game, meta)
+            if side is None:
                 continue
             row = _bb_live_row(entry, line)
             if row:
@@ -2357,16 +2534,17 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
             if odds_raw else {}
-        by_team = {}
+        by_side = {}
         for entry in entries:
             line = apisports.bb_player_statline(entry)
             if line:
-                tid = (entry.get("team") or {}).get("id")
-                by_team.setdefault(tid, []).append((entry, line))
+                side = _entry_side(entry, game, meta)
+                if side is not None:
+                    by_side.setdefault(side, []).append((entry, line))
         jobs = []
         for side, tid in (("away", meta["away_id"]),
                           ("home", meta["home_id"])):
-            ranked = sorted(by_team.get(tid, []),
+            ranked = sorted(by_side.get(side, []),
                             key=lambda el: el[1].get("Pts", 0),
                             reverse=True)[:3]
             for rank, (entry, _line) in enumerate(ranked):
@@ -2493,36 +2671,55 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                 if short in apisports.BB_FINAL:
                     cands.append(r)
             cands.sort(key=lambda r: r.get("id") or 0, reverse=True)
-            top = cands[:10]
-            boxes = _parallel_map(
-                lambda r: self._bb_box_score(r.get("id"), TTL_PLAYERS),
-                top)
-            for r, raw_box in zip(top, boxes):
-                box = apisports.bb_game_player_entries(raw_box)
-                for e in box:
-                    if (e.get("player") or {}).get("id") == pid:
-                        st = apisports.bb_player_statline(e)
-                        if st:
-                            entries.append({
-                                "date": _bb_entry_date(r),
-                                "opp": _bb_opp(r, team_id, code_table),
-                                "stats": st})
+            # Chunked walk, the basketball twin of the football
+            # history crawl: past stat-less registrations until the
+            # player's last 10 games are found (30 at most).
+            idx = 0
+            while len(entries) < 10 and idx < min(len(cands), 30):
+                chunk = cands[idx:idx + 10]
+                idx += len(chunk)
+                boxes = _parallel_map(
+                    lambda r: self._bb_box_score(r.get("id"),
+                                                  TTL_PLAYERS),
+                    chunk)
+                for r, raw_box in zip(chunk, boxes):
+                    if len(entries) >= 10:
                         break
+                    box = apisports.bb_game_player_entries(raw_box)
+                    for e in box:
+                        if (e.get("player") or {}).get("id") == pid:
+                            st = apisports.bb_player_statline(e)
+                            if st:
+                                entries.append({
+                                    "date": _bb_entry_date(r),
+                                    "opp": _bb_opp(r, team_id,
+                                                   code_table),
+                                    "stats": st})
+                            break
         return entries, {}
 
     # -- pre-game windows ------------------------------------------------
     def _bb_recent_finals(self, team_id, season):
         """The team's finished games this season, most recent first
-        (game ids are chronological), from one /games call."""
+        (game ids are chronological), from one /games call.
+        Duplicate registrations of the same game are dropped — see
+        _finals_fingerprint."""
         raw = self._bb().get("/games", {"team": team_id,
                                         "season": season},
                              ttl=TTL_PLAYERS)
-        finals = []
+        finals, seen = [], set()
         for r in raw or []:
             short = str((r.get("status") or {}).get("short")
                         or "").upper()
-            if short in apisports.BB_FINAL:
-                finals.append(r)
+            if short not in apisports.BB_FINAL:
+                continue
+            fp = _finals_fingerprint(r.get("teams"),
+                                     r.get("timestamp"))
+            if fp[0] is not None and fp[2] is not None:
+                if fp in seen:
+                    continue
+                seen.add(fp)
+            finals.append(r)
         finals.sort(key=lambda r: r.get("id") or 0, reverse=True)
         return finals
 
@@ -2548,26 +2745,40 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             elif (teams_r.get("away") or {}).get("id") == team_id:
                 results.append((away_total, home_total))
         logs = {}
-        top = [r for r in finals[:10] if r.get("id")]
-        boxes = _parallel_map(
-            lambda r: self._bb_box_score(r.get("id"), TTL_PLAYERS), top)
-        for r, raw_box in zip(top, boxes):
-            entries = apisports.bb_game_player_entries(raw_box)
-            for e in entries:
-                if (e.get("team") or {}).get("id") != team_id:
+        # Chunked walk, the basketball twin of _af_team_form's:
+        # keep going past box scores that carry none of this team's
+        # players until 10 usable games are gathered (30 examined
+        # at most), and join entries by the feed's printed name
+        # when its team ids disagree with the schedule's.
+        cands = [r for r in finals if r.get("id")]
+        gathered, idx = 0, 0
+        while gathered < 10 and idx < min(len(cands), 30):
+            chunk = cands[idx:idx + 10]
+            idx += len(chunk)
+            boxes = _parallel_map(
+                lambda r: self._bb_box_score(r.get("id"), TTL_PLAYERS),
+                chunk)
+            for r, raw_box in zip(chunk, boxes):
+                entries = apisports.bb_game_player_entries(raw_box)
+                mine = [e for e in entries
+                        if _entry_belongs_to_team(
+                            e, r.get("teams"), team_id)]
+                if not mine:
                     continue
-                st = apisports.bb_player_statline(e)
-                if not st:
-                    continue
-                player = e.get("player") or {}
-                pid, name = player.get("id"), player.get("name")
-                if pid is None or not name:
-                    continue
-                slot = logs.get(pid)
-                if slot is None:
-                    slot = logs[pid] = {"pid": pid, "name": name,
-                                        "entries": []}
-                slot["entries"].append({"stats": st})
+                gathered += 1
+                for e in mine:
+                    st = apisports.bb_player_statline(e)
+                    if not st:
+                        continue
+                    player = e.get("player") or {}
+                    pid, name = player.get("id"), player.get("name")
+                    if pid is None or not name:
+                        continue
+                    slot = logs.get(pid)
+                    if slot is None:
+                        slot = logs[pid] = {"pid": pid, "name": name,
+                                            "entries": []}
+                    slot["entries"].append({"stats": st})
         return results, logs
 
     def _bb_season_log(self, pid, meta):
