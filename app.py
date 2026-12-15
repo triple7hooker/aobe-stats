@@ -551,6 +551,110 @@ def admin_stats():
         all_time=all_time)
 
 
+# ---------------------------------------------------------------------------
+# TEMPORARY diagnostic (Dec 15, 2026) — DELETE once the Buffalo slab
+# question is settled. Admin-gated exactly like the other /admin
+# routes. It shows the feed's RAW /games answers for one team+season
+# exactly as this app's API-Sports client receives them (client.get
+# returns the envelope's "response" list), fetched both unscoped
+# (team+season) and scoped to the fixture's league — plus the
+# fixture's own mapped meta — so Buffalo's Season GP 23 on game
+# 22677 can be settled from the feed's own rows, not inference.
+# Read-only: no writes, no caching changes, key never leaves the
+# server. `team`/`season` default from the fixture's meta (game
+# param, default 22677) when not passed.
+# ---------------------------------------------------------------------------
+
+def _raw_game_row(r):
+    """One /games row reduced to the fields the Buffalo question
+    turns on: game id + date, the league fields the row itself
+    carries, both team ids and the names the feed prints, scores."""
+    if not isinstance(r, dict):
+        return {"raw": str(r)[:200]}
+    gobj = r.get("game") or {}
+    league = r.get("league") or {}
+    teams = r.get("teams") or {}
+    return {
+        "game_id": gobj.get("id"),
+        "date": gobj.get("date"),
+        "league": {k: league.get(k)
+                   for k in ("id", "name", "season", "type", "code")
+                   if k in league},
+        "home": {k: (teams.get("home") or {}).get(k)
+                 for k in ("id", "name")},
+        "away": {k: (teams.get("away") or {}).get(k)
+                 for k in ("id", "name")},
+        "scores": r.get("scores"),
+    }
+
+
+@app.route("/admin/raw-games")
+def admin_raw_games():
+    if not _admin_ok(request.args.get("key", "")):
+        abort(403)
+    try:
+        game_id = int(request.args.get("game", "22677"))
+    except (TypeError, ValueError):
+        game_id = 22677
+    fb = provider.sport_provider("football")
+    game = provider.game(game_id)  # ensures the slate (and _meta) built
+    meta = fb._meta.get(game_id) if fb is not None else None
+    team_arg = (request.args.get("team") or "").strip()
+    season_arg = (request.args.get("season") or "").strip()
+    team_id = int(team_arg) if team_arg.isdigit() else None
+    if team_id is None and meta:
+        team_id = meta.get("away_id")
+    season = int(season_arg) if season_arg.isdigit() else None
+    if season is None and meta:
+        season = meta.get("season")
+    league_id = meta.get("league_id") if meta else None
+    out = {
+        "temporary_diagnostic": "raw-games (Dec 15, 2026)",
+        "fixture": {
+            "game_id": game_id,
+            "found": game is not None,
+            "away": game.get("away") if game else None,
+            "home": game.get("home") if game else None,
+            "league": game.get("league") if game else None,
+            "status": game.get("status") if game else None,
+            "meta": meta,
+        },
+        "team_id": team_id, "season": season, "league_id": league_id,
+        "unscoped": None, "league_scoped": None, "notes": [],
+    }
+    if fb is None or team_id is None or season is None:
+        out["notes"].append(
+            "team/season unresolved (fixture meta missing?) — "
+            "no feed call made")
+        return jsonify(out)
+    client = fb._af()
+    raw = client.get("/games", {"team": team_id, "season": season},
+                     ttl=apisports.TTL_PLAYERS)
+    if raw is None:
+        out["notes"].append(
+            "unscoped /games returned None (no key, budget spent, "
+            "or feed error — see the server log)")
+    else:
+        out["unscoped"] = {
+            "count": len(raw),
+            "rows": [_raw_game_row(r) for r in raw]}
+    if league_id is not None:
+        raw_scoped = client.get(
+            "/games", {"team": team_id, "season": season,
+                       "league": league_id},
+            ttl=apisports.TTL_PLAYERS)
+        if raw_scoped is None:
+            out["notes"].append("league-scoped /games returned None")
+        else:
+            out["league_scoped"] = {
+                "count": len(raw_scoped),
+                "rows": [_raw_game_row(r) for r in raw_scoped]}
+    else:
+        out["notes"].append(
+            "fixture meta carries no league_id — scoped call skipped")
+    return jsonify(out)
+
+
 def history_rows(g):
     """Line-movement history for the game page: snapshot points with
     Denver times and spread/total labels, oldest first."""
