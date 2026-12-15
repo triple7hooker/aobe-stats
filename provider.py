@@ -1470,6 +1470,22 @@ def _finals_side(teams_row, team_id, team_name=None):
     return None
 
 
+def _af_verdict_key(team_id, row):
+    """Durable-store key for one registration's box verdict: the
+    queried team, the game id, both sides' feed ids, and the
+    row's own score line. The score line pins the verdict to the
+    exact fixture row it was proven on — a verdict can never be
+    read back against a different game wearing the same id."""
+    teams_row = row.get("teams") or {}
+    ids = sorted(str((t or {}).get("id")) for t in
+                 (teams_row.get("home"), teams_row.get("away")))
+    scores = row.get("scores") or {}
+    home_total = apisports._int((scores.get("home") or {}).get("total"))
+    away_total = apisports._int((scores.get("away") or {}).get("total"))
+    gid = (row.get("game") or {}).get("id")
+    return f"{team_id}|{gid}|{','.join(ids)}|{home_total}|{away_total}"
+
+
 # A real american-football team cannot play more finals in one
 # season than this: an NFL team maxes at 21 (17 regular-season
 # games plus 4 playoff rounds), a college team at ~16. A /games
@@ -1578,6 +1594,11 @@ class RealProviderMixin:
     # game pages hung 25s+ when the feeds answered slowly).
     ENRICH_WAIT_S = 2.0
     LAYER_WAIT_S = 2.0
+    # A pregame build whose team form was decided while some games
+    # were unprobed (failed fetches) is provisional: it is cached
+    # for this long, not the full player TTL, so the next look
+    # re-checks instead of freezing a partial season on the page.
+    DEGRADED_TTL_S = 60
 
     def _init_real(self):
         self._clients = {}
@@ -1588,6 +1609,15 @@ class RealProviderMixin:
         self._player_cache = {}
         self._player_registry = {}
         self._pregame_cache = {}
+        self._pregame_ttl = {}      # game id -> cache seconds for the
+        #                             stored pregame build (a build
+        #                             whose corroboration was degraded
+        #                             by failed fetches earns a short
+        #                             one — see _fetch_pregame)
+        self._pregame_degraded = {}  # game id -> True when the last
+        #                             build's team form was decided
+        #                             while some games were unprobed
+        self._af_form_degraded = {}  # team id -> same, per team form
         self._warm_seen = {}    # game id -> epoch of last warm build
         self._warm_busy = False
         self._warm_lock = threading.Lock()
@@ -1999,7 +2029,8 @@ class RealProviderMixin:
             return super().pregame(game_id) if _allow_mock() else None
         now = time.time()
         cached = self._pregame_cache.get(game_id)
-        if cached and now - cached[0] < TTL_PLAYERS:
+        if cached and now - cached[0] < self._pregame_ttl.get(
+                game_id, TTL_PLAYERS):
             return cached[1]
         if game_id in self._pregame_inflight:
             return cached[1] if cached else None
@@ -2018,6 +2049,10 @@ class RealProviderMixin:
                 print(f"[aobe-stats] {self.sport} pregame fetch failed: "
                       f"{exc}", flush=True)
                 built = None
+            self._pregame_ttl[gid] = (
+                self.DEGRADED_TTL_S
+                if self._pregame_degraded.pop(gid, False)
+                else TTL_PLAYERS)
             self._pregame_cache[gid] = (time.time(), built)
 
         fut.add_done_callback(_land)
@@ -2525,7 +2560,18 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return [g[0] for g in self._af_finals_groups(
             team_id, season, league_id)]
 
-    def _af_group_probe(self, group, team_id):
+    def _af_verdicts_active(self):
+        """The durable verdict store (apisports.record_af_verdict)
+        is a property of the real feed: it is consulted and written
+        only when the boxes come from the real API client. Stub
+        clients (tests, tooling) bypass it entirely, so a fixture
+        can never read or leave a verdict behind."""
+        try:
+            return isinstance(self._af(), apisports.ApiSportsClient)
+        except Exception:
+            return False
+
+    def _af_group_probe(self, group, team_id, store=None):
         """(joined entries, box_had_foreign, box_verdict) for one
         real game, probing its registrations in order (a
         registration's box score can be empty while its twin's
@@ -2550,37 +2596,88 @@ class FootballProvider(RealProviderMixin, SportProvider):
         about the game) or nothing could be probed at all. The
         fetches are the crawl's own, through the cached client —
         the verdict reads the same boxes the leaders crawl reads,
-        never a second fetch."""
+        never a second fetch.
+        A final's box score never changes, so a definitive answer
+        is written through to the durable verdict store and read
+        back by every later build: a registration already proven
+        to hold none of the team's entries is never re-fetched,
+        and a game already proven to be the team's can never be
+        un-proven by a later burst of failed fetches (Dec 15,
+        2026: the first build after a deploy landed in the
+        warm-up burst, three of Buffalo's boxes failed, and the
+        corroborated-only rule presented the remaining ten games
+        as the season — GP 10 — for the life of that build's
+        cache). Only answers are stored; a failed fetch proves
+        nothing and is never recorded."""
         box_had_foreign = False
         saw_joined = False
         saw_answer = False
         saw_failure = False
+        proven_joined = False
+        active = self._af_verdicts_active()
+        if store is None:
+            store = apisports.load_af_verdicts() if active else {}
         for r in group[:3]:
             gid = (r.get("game") or {}).get("id")
             if not gid:
                 continue
+            key = _af_verdict_key(team_id, r) if active else None
+            rec = store.get(key) if key else None
+            if rec and rec.get("answered") and not rec.get("mine"):
+                # Proven, and this registration holds none of the
+                # team's own entries: its answer cannot change,
+                # so it is never fetched again.
+                saw_answer = True
+                if rec.get("joined"):
+                    saw_joined = True
+                if rec.get("foreign"):
+                    box_had_foreign = True
+                continue
+            if rec and rec.get("mine"):
+                # Proven ours. The live box is still fetched below
+                # for the log entries, but a failure there can no
+                # longer un-prove the game.
+                proven_joined = True
             raw_box = self._af_box_score(gid, TTL_PLAYERS)
             if raw_box is None:
-                saw_failure = True
+                if not proven_joined:
+                    saw_failure = True
                 continue
             saw_answer = True
             entries = apisports.af_game_player_entries(raw_box)
             teams_r = r.get("teams") or {}
             side_ids = ((teams_r.get("home") or {}).get("id"),
                         (teams_r.get("away") or {}).get("id"))
+            joined_either = False
+            foreign = False
             for e in entries:
                 if any(sid is not None and
                        _entry_belongs_to_team(e, teams_r, sid)
                        for sid in side_ids):
-                    saw_joined = True
+                    joined_either = True
                 else:
-                    box_had_foreign = True
+                    foreign = True
             mine = [e for e in entries
                     if _entry_belongs_to_team(
                         e, r.get("teams"), team_id)]
+            if joined_either:
+                saw_joined = True
+            if foreign:
+                box_had_foreign = True
+            if key:
+                # Proven verdicts are monotonic: a box that once
+                # carried the teams' players does not lose them.
+                new_rec = {"answered": True, "joined": joined_either,
+                           "mine": bool(mine), "foreign": foreign}
+                if rec and rec.get("joined"):
+                    new_rec["joined"] = True
+                if rec and rec.get("mine"):
+                    new_rec["mine"] = True
+                store[key] = new_rec
+                apisports.record_af_verdict(key, new_rec)
             if mine:
                 return mine, box_had_foreign, "joined"
-        if saw_joined:
+        if saw_joined or proven_joined:
             verdict = "joined"
         elif saw_failure or not saw_answer:
             verdict = "unknown"
@@ -2652,6 +2749,15 @@ class FootballProvider(RealProviderMixin, SportProvider):
         the arming count, behavior is exactly as before — an
         all-empty-box team's games all count, and a failed fetch
         there still never drops a game.
+        Verdicts proven against the real feed are durable (see
+        _af_group_probe): later builds read them back instead of
+        re-fetching, so a corroborated season, once proven, cannot
+        be un-proven by a later burst of failed fetches. And when
+        the filter was armed and some games were still unprobed
+        after the retry wave, the build is marked degraded for
+        its team (self._af_form_degraded): the season it returns
+        is the corroborated one, honestly, but provisional — the
+        pregame cache gives it only a short life.
         logs: {player id: {"pid", "name", "entries", "entry0",
         "line0"}} built from the joined entries of the first 10
         corroborated games (the same crawl the props layer's
@@ -2660,6 +2766,12 @@ class FootballProvider(RealProviderMixin, SportProvider):
                                         meta.get("league_id"))
         groups = [g for g in groups
                   if any((r.get("game") or {}).get("id") for r in g)]
+        # The durable verdict store, loaded once for the whole
+        # crawl: verdicts proven by earlier builds (or earlier
+        # processes) are read from it, and new proofs are written
+        # through to it by the probe itself.
+        store = (apisports.load_af_verdicts()
+                 if self._af_verdicts_active() else {})
         # Probe the games newest-first in chunks: every game gets
         # a verdict (bounded at 40 games), not just the first 10
         # the leaders need — the Season window counts games the
@@ -2670,7 +2782,8 @@ class FootballProvider(RealProviderMixin, SportProvider):
             chunk = groups[idx:idx + 10]
             idx += len(chunk)
             probes.extend(_parallel_map(
-                lambda g: self._af_group_probe(g, team_id), chunk))
+                lambda g: self._af_group_probe(g, team_id, store),
+                chunk))
         probes.extend([([], False, "unknown")]
                       * (len(groups) - len(probes)))
         # The merged-record filter, armed only by an impossible
@@ -2696,17 +2809,21 @@ class FootballProvider(RealProviderMixin, SportProvider):
         # name-sensitive join can drop a real game the verdict
         # already corroborated through the other side's entries).
         filter_stood = False
-        if len(groups) > _AF_MAX_PLAUSIBLE_FINALS:
+        armed = len(groups) > _AF_MAX_PLAUSIBLE_FINALS
+        unknowns_left = 0
+        if armed:
             unknown = [i for i, p in enumerate(probes)
                        if p[2] == "unknown"]
             if unknown:
                 retried = _parallel_map(
                     lambda i: self._af_group_probe(groups[i],
-                                                   team_id),
+                                                   team_id, store),
                     unknown)
                 for i, p in zip(unknown, retried):
                     if p[2] != "unknown":
                         probes[i] = p
+            unknowns_left = sum(1 for p in probes
+                                if p[2] == "unknown")
             joined = [(g, p) for g, p in zip(groups, probes)
                       if p[2] == "joined"]
             kept = [(g, p) for g, p in zip(groups, probes)
@@ -2723,6 +2840,14 @@ class FootballProvider(RealProviderMixin, SportProvider):
                 groups = [g for g, _p in chosen]
                 probes = [p for _g, p in chosen]
                 filter_stood = True
+        # A season decided while some of its games were still
+        # unprobed is provisional: the pregame build that carries
+        # it earns a short cache life, so the next look re-checks
+        # within a minute instead of presenting the partial season
+        # as settled for the full player TTL (Dec 15, 2026 — the
+        # GP 10 build sat unchanged across two reads twelve
+        # minutes apart, inside one cache entry).
+        self._af_form_degraded[team_id] = bool(armed and unknowns_left)
         any_verified = any(mine for mine, _had, _v in probes)
         results, logs = [], {}
         gathered = 0
@@ -2778,12 +2903,17 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return [{"stats": _with_td(st)} for _gid, st in per_game]
 
     def _fetch_pregame(self, game, meta):
+        degraded = {}
+
         def build_team(side):
             tid = meta[f"{side}_id"]
             results, logs = (self._af_team_form(
                 tid, meta,
                 team_name=self._feed_team_name(game, meta, side))
                 if tid is not None else ([], {}))
+            degraded[side] = bool(
+                tid is not None
+                and self._af_form_degraded.get(tid))
 
             def rank(slot):
                 vals = [_af_rank(e["stats"])
@@ -2814,6 +2944,7 @@ class FootballProvider(RealProviderMixin, SportProvider):
 
         # Independent team chains — in parallel, not in sequence.
         teams = _parallel_map(build_team, ("away", "home"))
+        self._pregame_degraded[game["id"]] = any(degraded.values())
         return _pregame_shell(game, "football", teams)
 
 

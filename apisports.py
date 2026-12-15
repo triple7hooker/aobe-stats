@@ -353,6 +353,59 @@ def record_line_snapshot(game_id, league, spread, total):
         return store.get(str(game_id), entry)["snapshots"]
 
 
+# ---------------------------------------------------------------------------
+# Proven box-score verdicts: the merged-record filter in provider.py
+# decides whether a final on a team's record is really that team's
+# game by probing the game's player box score. A final's box score
+# never changes, so a verdict proven once is proven for good — but
+# the proof is a live fetch, and a build that lands in a burst of
+# failed fetches (a deploy's warm-up frenzy against a daily quota
+# the app cannot see) must not be allowed to un-prove it. Proven
+# verdicts are therefore written through to disk, beside the line
+# snapshots, and read back by every later build and process. Only
+# definitive answers are stored: a fetch that failed proves
+# nothing and is never recorded.
+# ---------------------------------------------------------------------------
+
+AF_VERDICTS_PATH = os.path.join(DATA_DIR, "af_box_verdicts.json")
+
+
+def load_af_verdicts():
+    try:
+        with open(AF_VERDICTS_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def record_af_verdict(key, rec):
+    """Write through one proven verdict (see the note above).
+    Entries are pruned by age on write; the key already pins the
+    exact fixture row the verdict was proven on, so a stale entry
+    can never be mistaken for a different game."""
+    with _LOCK:
+        store = load_af_verdicts()
+        rec = dict(rec)
+        rec["ts"] = datetime.now(timezone.utc).isoformat(
+            timespec="seconds")
+        store[key] = rec
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(days=150)).isoformat()
+        store = {k: v for k, v in store.items()
+                 if (v or {}).get("ts", "") >= cutoff}
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = AF_VERDICTS_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(store, fh)
+            os.replace(tmp, AF_VERDICTS_PATH)
+        except Exception as exc:
+            print(f"[aobe-stats] verdict write failed: {exc}",
+                  flush=True)
+        return store
+
+
 def line_open_now(game_id):
     """(spread_open, total_open, spread_now, total_now, history) built
     from snapshots, or None when no snapshot exists for the game."""
