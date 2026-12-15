@@ -1214,18 +1214,42 @@ def _player_dict(slug, name, team, abbr, sport, league, position, game,
 # box-score fetches, whose fetches wait on nothing), and the
 # client's per-key locks keep twin requests for the same call
 # from paying twice.
-_FETCH_POOL = ThreadPoolExecutor(max_workers=8,
+_FETCH_POOL = ThreadPoolExecutor(max_workers=12,
                                  thread_name_prefix="aobe-fetch")
+_POOL_LOCAL = threading.local()
 
 
 def _parallel_map(fn, items):
     """fn over items on the shared fetch pool, results in input
     order. One item runs inline — no pool hop for the common
-    single-fetch case."""
+    single-fetch case.
+
+    A map called from INSIDE a pool task that itself fanned out
+    (depth >= 1) also runs inline. Without that cap the fan-out
+    nests — a players build's per-player jobs each fan out their
+    own history crawl — and once every pool worker is a parent
+    waiting on children queued behind it, nothing ever runs
+    again: the Dec 15, 2026 starvation deadlock, which froze
+    the caches mid-build whenever the warmer, a click and the
+    Edge warm landed together. Inline at depth >= 1 keeps the
+    top level parallel (the level that matters for speed) and
+    makes the wait graph acyclic: a waiting parent's children
+    are either running or queued behind tasks that never wait
+    on the queue."""
     items = list(items)
     if len(items) <= 1:
         return [fn(item) for item in items]
-    return list(_FETCH_POOL.map(fn, items))
+    if getattr(_POOL_LOCAL, "depth", 0) >= 1:
+        return [fn(item) for item in items]
+
+    def run(item):
+        _POOL_LOCAL.depth = getattr(_POOL_LOCAL, "depth", 0) + 1
+        try:
+            return fn(item)
+        finally:
+            _POOL_LOCAL.depth -= 1
+
+    return list(_FETCH_POOL.map(run, items))
 
 
 def _entry_belongs_to_team(entry, teams_row, team_id):
@@ -1642,7 +1666,31 @@ class RealProviderMixin:
             # part of the 25s+ game-page hangs (Dec 13, 2026).
             self._rebuild_slate_async()
             return
-        self._build_slate(now)
+        # No slate yet. In the serving app (the warmer opt-in is
+        # on), a request thread NEVER builds the slate: kick the
+        # build onto a background thread and serve what exists
+        # (nothing yet). The keeper (app.py) starts at boot and
+        # keeps the build ahead of visitors; this branch is the
+        # guarantee for the first hit after a deploy or an idle
+        # restart (Dec 15, 2026 — the owner's rule: every page
+        # opens in 2 seconds or less, cold or warm).
+        if os.environ.get("AOBE_WARM_LIVE") == "1" \
+                and self.api_key and not _allow_mock():
+            self._rebuild_slate_async()
+            return
+        # Direct callers (tests, tooling): the first caller builds
+        # synchronously — unless a build is already in flight, in
+        # which case serve what exists rather than piling a
+        # second serial build onto this thread.
+        with self._slate_lock:
+            if self._slate_building:
+                return
+            self._slate_building = True
+        try:
+            self._build_slate(now)
+        finally:
+            with self._slate_lock:
+                self._slate_building = False
 
     def _rebuild_slate_async(self):
         with self._slate_lock:
@@ -1688,14 +1736,14 @@ class RealProviderMixin:
     # -- live-game detail warmer ------------------------------------
     def _maybe_warm_live(self):
         """Build the game-page detail layers (enrichment, props,
-        pre-game windows) for live games on a background thread, so
-        a click on a live game is served from the caches instead of
+        pre-game windows) for the day's games on a background
+        thread, so a click is served from the caches instead of
         paying the cold build on the request thread. Bounded: one
-        worker per provider, each live game rewarmed at most once
-        per TTL_PLAYERS window (the lifetime of the caches the
-        build fills), and the build is the very one the first
-        click would have paid — the client's daily-budget guard
-        still caps the day. Enabled only in the serving app
+        worker per provider, each game rewarmed at most once per
+        its cadence window (the lifetime of the caches the build
+        fills), and the build is the very one the first click
+        would have paid — the client's daily-budget guard still
+        caps the day. Enabled only in the serving app
         (AOBE_WARM_LIVE, set by app.py) so tests and tooling that
         import providers never spawn threads."""
         if not self.api_key or _allow_mock():
@@ -1708,13 +1756,23 @@ class RealProviderMixin:
                and now - self._warm_seen.get(g["id"], 0) >= TTL_PLAYERS]
         # Upcoming games too (Dec 13, 2026): a first tap on a
         # pre-game page was the coldest click on the site — it is
-        # the click a passenger gets shown. Bounded: at most 6
-        # upcoming per cycle on a slower cadence, live games first,
-        # so the client's daily budget stays in charge.
+        # the click a passenger gets shown. Finals too (Dec 15,
+        # 2026): their pages are static once built, so one warm
+        # build per 6 hours keeps post-game clicks instant.
+        # Bounded per cycle — live first, then upcoming on a
+        # slower cadence, then finals — and the warmed marks
+        # rotate the picks, so across cycles the WHOLE day's
+        # slate stays warm while the client's daily budget stays
+        # in charge. The serving app's keeper (app.py) calls this
+        # every tick, not only when the slate rebuilds, so the
+        # props layer behind /props fills in without a click.
         upcoming = [g["id"] for g in (self._slate or [])
                     if g["status"] == "upcoming"
                     and now - self._warm_seen.get(g["id"], 0) >= 1800]
-        due = (due + upcoming[:6])[:12]
+        finals = [g["id"] for g in (self._slate or [])
+                  if g["status"] == "final"
+                  and now - self._warm_seen.get(g["id"], 0) >= 21600]
+        due = (due + upcoming[:12] + finals[:6])[:24]
         if not due:
             return
         with self._warm_lock:
@@ -1750,14 +1808,15 @@ class RealProviderMixin:
             # AOBE_ALLOW_MOCK=1 restores fixtures for local tests).
             return super().todays_games() if _allow_mock() else []
         self._ensure_slate()
-        return list(self._slate)
+        return list(self._slate or [])
 
     # -- game page -----------------------------------------------------
     def game(self, game_id):
         if not self.api_key:
             return super().game(game_id) if _allow_mock() else None
         self._ensure_slate()
-        g = next((x for x in self._slate if x["id"] == game_id), None)
+        g = next((x for x in (self._slate or []) if x["id"] == game_id),
+                 None)
         if g is None:
             return None
         self._enrich(g)
@@ -1877,7 +1936,8 @@ class RealProviderMixin:
             # A build is already running and will store its result
             # in the cache when it lands: serve what we have.
             return cached[1] if cached else []
-        g = next((x for x in self._slate if x["id"] == game_id), None)
+        g = next((x for x in (self._slate or []) if x["id"] == game_id),
+                 None)
         fut = _FETCH_POOL.submit(self._fetch_players, g, meta)
         self._players_inflight.add(game_id)
 
@@ -1890,12 +1950,19 @@ class RealProviderMixin:
             self._register_players(gid, built)
 
         fut.add_done_callback(_land)
+        if cached:
+            # Stale but real: serve it NOW and let _land swap in
+            # the refresh when the build lands — a visitor never
+            # waits on a rebuild (Dec 15, 2026, the ≤2s rule; the
+            # same stale-while-revalidate contract as the slate
+            # and the Edge board).
+            return cached[1]
         try:
             return fut.result(timeout=self.LAYER_WAIT_S) or []
         except TimeoutError:
-            # Too slow today: serve the stale list (or empty) now;
-            # _land fills the cache when the build finishes.
-            return cached[1] if cached else []
+            # Too slow today: serve empty now; _land fills the
+            # cache when the build finishes.
+            return []
         except Exception:
             return []
 
@@ -1936,7 +2003,8 @@ class RealProviderMixin:
             return cached[1]
         if game_id in self._pregame_inflight:
             return cached[1] if cached else None
-        g = next((x for x in self._slate if x["id"] == game_id), None)
+        g = next((x for x in (self._slate or []) if x["id"] == game_id),
+                 None)
         if g is None:
             return None
         fut = _FETCH_POOL.submit(self._fetch_pregame, g, meta)
@@ -1953,10 +2021,15 @@ class RealProviderMixin:
             self._pregame_cache[gid] = (time.time(), built)
 
         fut.add_done_callback(_land)
+        if cached:
+            # Stale but real: serve it NOW; _land swaps in the
+            # refresh when the build lands (Dec 15, 2026 — the
+            # ≤2s rule, same contract as players_for_game).
+            return cached[1]
         try:
             return fut.result(timeout=self.LAYER_WAIT_S)
         except TimeoutError:
-            return cached[1] if cached else None
+            return None
         except Exception as exc:  # never break the page on a fetch bug
             print(f"[aobe-stats] {self.sport} pregame fetch failed: "
                   f"{exc}", flush=True)
@@ -2560,13 +2633,25 @@ class FootballProvider(RealProviderMixin, SportProvider):
         their players in its box score, and the merged school's
         games leave none (verified on the live feed: the Bulls'
         13 boxes join, the Bengals' 10 are empty). A game whose
-        box fetch failed (verdict "unknown") is never dropped on
-        a feed error. And the filter stands only when what
-        survives is itself a plausible season
-        (_AF_MIN_KEPT_FINALS.._AF_MAX_PLAUSIBLE_FINALS games);
-        otherwise the unfiltered answer stands. Below the arming
-        count, behavior is exactly as before — an all-empty-box
-        team's games all count.
+        box fetch failed (verdict "unknown") is re-probed once
+        before any verdict is taken from it — a failed fetch is
+        no evidence, and one degraded crawl must not decide the
+        season (the live page read GP 15 that way: two foreign
+        games kept on failed fetches, inside the plausible
+        range, so a not-silent rule let the mix stand). Still
+        unprobed after the retry, a game counts only when the
+        corroborated ("joined") games are too few to stand as a
+        season on their own: whenever the joined games alone
+        are a plausible season
+        (_AF_MIN_KEPT_FINALS.._AF_MAX_PLAUSIBLE_FINALS games)
+        they ARE the season, and neither silent nor unknown
+        games join it; when no subset is plausible the
+        unfiltered answer stands. And when the filter stands,
+        its verdict is the only gate — the legacy foreign
+        exclusion below does not re-test the kept games. Below
+        the arming count, behavior is exactly as before — an
+        all-empty-box team's games all count, and a failed fetch
+        there still never drops a game.
         logs: {player id: {"pid", "name", "entries", "entry0",
         "line0"}} built from the joined entries of the first 10
         corroborated games (the same crawl the props layer's
@@ -2589,23 +2674,62 @@ class FootballProvider(RealProviderMixin, SportProvider):
         probes.extend([([], False, "unknown")]
                       * (len(groups) - len(probes)))
         # The merged-record filter, armed only by an impossible
-        # season length (see the docstring): drop the "silent"
-        # games — for BOTH the results windows and the leaders
-        # logs, which are built from this same list below — and
-        # only when the survivors are a plausible season.
+        # season length (see the docstring). Unprobed games get
+        # one retry wave first: a failed fetch is no evidence,
+        # and a cold crawl's timeouts must not decide a merged
+        # record's season — failed fetches are not cached, so
+        # the retry is a genuinely fresh attempt (Dec 15, 2026:
+        # the live page read Season GP 15, not the corroborated
+        # 13 — foreign games kept on "unknown" verdicts from a
+        # degraded first crawl, inside the plausible range, so
+        # the old not-silent rule let the mixed season stand).
+        # The season is then built from the CORROBORATED games
+        # (verdict "joined") whenever they alone are a plausible
+        # season — the only subset provably one team's. The
+        # uncorroborated ("unknown") games are admitted only
+        # when the corroborated set is too thin to stand on its
+        # own, and if neither subset is plausible the unfiltered
+        # answer stands, exactly as before. When the filter
+        # stands, its verdict is the single gate for BOTH the
+        # results windows and the leaders logs below: the legacy
+        # foreign re-test does not run on the kept games (its
+        # name-sensitive join can drop a real game the verdict
+        # already corroborated through the other side's entries).
+        filter_stood = False
         if len(groups) > _AF_MAX_PLAUSIBLE_FINALS:
+            unknown = [i for i, p in enumerate(probes)
+                       if p[2] == "unknown"]
+            if unknown:
+                retried = _parallel_map(
+                    lambda i: self._af_group_probe(groups[i],
+                                                   team_id),
+                    unknown)
+                for i, p in zip(unknown, retried):
+                    if p[2] != "unknown":
+                        probes[i] = p
+            joined = [(g, p) for g, p in zip(groups, probes)
+                      if p[2] == "joined"]
             kept = [(g, p) for g, p in zip(groups, probes)
                     if p[2] != "silent"]
-            if _AF_MIN_KEPT_FINALS <= len(kept) \
+            if _AF_MIN_KEPT_FINALS <= len(joined) \
                     <= _AF_MAX_PLAUSIBLE_FINALS:
-                groups = [g for g, _p in kept]
-                probes = [p for _g, p in kept]
+                chosen = joined
+            elif _AF_MIN_KEPT_FINALS <= len(kept) \
+                    <= _AF_MAX_PLAUSIBLE_FINALS:
+                chosen = kept
+            else:
+                chosen = None
+            if chosen is not None:
+                groups = [g for g, _p in chosen]
+                probes = [p for _g, p in chosen]
+                filter_stood = True
         any_verified = any(mine for mine, _had, _v in probes)
         results, logs = [], {}
         gathered = 0
         for group, (mine, box_had_foreign, _verdict) in zip(
                 groups, probes):
-            foreign = (any_verified and not mine and box_had_foreign)
+            foreign = (not filter_stood and any_verified
+                       and not mine and box_had_foreign)
             if foreign:
                 continue
             score = _finals_group_result(group, team_id, team_name)

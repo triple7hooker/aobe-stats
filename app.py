@@ -47,6 +47,8 @@ app = Flask(__name__)
 # scores, no data, and no provider crawl or feed fetch is triggered.
 # /admin/* stays live behind its key so state can be verified while the
 # gate is up, and /static/* still serves so assets load normally.
+# A request carrying the admin key as ?key=... also passes the gate, so
+# the owner can verify fixed pages before reopening to the public.
 # With the variable unset or not "on", the site behaves exactly as usual.
 # ---------------------------------------------------------------------------
 
@@ -86,6 +88,8 @@ def _maintenance_gate():
         return None
     if request.path.startswith("/admin/") or \
             request.path.startswith("/static/"):
+        return None
+    if _admin_ok(request.args.get("key", "")):
         return None
     resp = make_response(MAINTENANCE_PAGE, 503)
     resp.headers["Content-Type"] = "text/html; charset=utf-8"
@@ -3770,14 +3774,18 @@ _EDGE_FREE_COUNT = 3
 _EDGE_ENRICH_CAP = 64
 
 # Hawk's Edge board cache (Dec 13, 2026 speed pass): building the
-# board pays the slate read plus a bounded 2s enrich warm, which
-# put every /edge visit at ~3.5s live — the one page still above
+# board pays the slate read plus a bounded enrich warm, which put
+# every /edge visit at ~3.5s live — the one page still above
 # Randy's open-fast mark. The board is a daily mismatch ranking,
 # not a live ticker, so it is computed once and served from cache
 # for _EDGE_CACHE_TTL_S; a stale board is served as-is while one
 # background thread rebuilds it (stale-while-revalidate), so no
 # visitor after the first pays the build. Scores themselves stay
 # live on the home and game pages, which are not cached here.
+# Dec 15, 2026 (the ≤2s rule): the warm inside a build is capped
+# at 1s, and the background keeper below keeps the board built
+# continuously, so the first visitor after a deploy finds it
+# ready instead of paying the build at all.
 _EDGE_CACHE_TTL_S = 75
 _edge_cache = {"at": 0.0, "rows": None}
 _edge_cache_lock = threading.Lock()
@@ -3791,48 +3799,164 @@ def _build_edge_rows():
                + [g for g in games if g["status"] == "upcoming"])
     try:
         provider.warm_games([g["id"] for g in ordered[:_EDGE_ENRICH_CAP]],
-                            deadline_s=2.0)
+                            deadline_s=1.0)
     except Exception:
         pass
     return provider.hawks_edge(games)
 
 
+def _edge_kick():
+    """Start ONE background Edge rebuild if none is running.
+    Used by the stale-board path and by the keeper, so the board
+    is rebuilt by whoever notices first — never by a visitor
+    waiting on it."""
+    global _edge_refreshing
+    import time as _time
+    with _edge_cache_lock:
+        if _edge_refreshing:
+            return
+        _edge_refreshing = True
+
+    def _refresh():
+        global _edge_refreshing
+        try:
+            fresh = _build_edge_rows()
+            with _edge_cache_lock:
+                _edge_cache["rows"] = fresh
+                _edge_cache["at"] = _time.time()
+        except Exception:
+            pass
+        finally:
+            with _edge_cache_lock:
+                _edge_refreshing = False
+
+    threading.Thread(target=_refresh, daemon=True).start()
+
+
 def _edge_rows():
     """Board rows from cache when possible. First-ever build is
-    synchronous (nothing honest to serve yet); after that, fresh
-    rows serve instantly and stale rows serve while a single
-    background rebuild runs."""
-    global _edge_refreshing
+    synchronous but bounded (the slate read is served stale or
+    in-flight by the provider, and the enrich warm is capped at
+    1s), and the keeper normally has the board built before any
+    visitor asks; after that, fresh rows serve instantly and
+    stale rows serve while a single background rebuild runs."""
     import time as _time
     now = _time.time()
     with _edge_cache_lock:
         rows, at = _edge_cache["rows"], _edge_cache["at"]
-        if rows is not None and now - at < _EDGE_CACHE_TTL_S:
-            return rows
-        if rows is not None:
-            if not _edge_refreshing:
-                _edge_refreshing = True
-
-                def _refresh():
-                    global _edge_refreshing
-                    try:
-                        fresh = _build_edge_rows()
-                        with _edge_cache_lock:
-                            _edge_cache["rows"] = fresh
-                            _edge_cache["at"] = _time.time()
-                    except Exception:
-                        pass
-                    finally:
-                        with _edge_cache_lock:
-                            _edge_refreshing = False
-
-                threading.Thread(target=_refresh, daemon=True).start()
-            return rows
+    if rows is not None:
+        if now - at >= _EDGE_CACHE_TTL_S:
+            _edge_kick()
+        return rows
     fresh = _build_edge_rows()
     with _edge_cache_lock:
         _edge_cache["rows"] = fresh
         _edge_cache["at"] = _time.time()
     return fresh
+
+
+# ---------------------------------------------------------------------------
+# Background keeper (Dec 15, 2026 — the owner's ≤2s rule: EVERY
+# page opens in 2 seconds or less, cold or warm).
+#
+# The pattern this replaces: a visitor's request discovering stale
+# or missing data and paying the feed crawl itself — the cold
+# slate build on /, the stacked layer builds on a game page, the
+# first Edge build (13-15s in production). Now a keeper thread
+# does the crawling on a short tick, off the request path:
+# refresh the slates, warm the day's game layers (which is also
+# what fills the /props board's caches), and keep the Edge board
+# built. Requests then only ever read ready data: fresh, or
+# stale-but-real while a refresh runs behind them — the
+# stale-while-revalidate contract the slate, the player layers
+# and the Edge board all follow now. Freshness rules are
+# unchanged: statuses still come from the feed's own fields, and
+# a board with nothing real behind it renders its honest empty
+# state instead of waiting.
+#
+# The keeper runs only in the real serving app (a real feed key,
+# no mock mode, the warmer opt-in set at the top of this file).
+# Tests and tooling import this module keyless or in mock mode
+# and never start it.
+# ---------------------------------------------------------------------------
+
+_KEEPER_TICK_S = 20
+_keeper_started = False
+_keeper_lock = threading.Lock()
+
+
+def _keeper_wanted():
+    if os.environ.get("AOBE_WARM_LIVE") != "1":
+        return False
+    if os.environ.get("AOBE_ALLOW_MOCK"):
+        return False
+    try:
+        return any(getattr(sp, "api_key", None)
+                   for sp in provider.providers.values())
+    except Exception:
+        return False
+
+
+def _keeper_tick():
+    """One upkeep pass. Every step is best-effort: a feed failure
+    leaves the last ready data in place and the next tick tries
+    again."""
+    import time as _time
+    try:
+        # Pays the cold slate build at boot, on this thread —
+        # after that the slates stay inside their TTLs, so a
+        # request's slate read is a copy, never a crawl.
+        provider.todays_games()
+    except Exception:
+        pass
+    try:
+        # Warm the day's game detail layers (enrichment, props,
+        # pre-game windows) across both real providers; each
+        # warmer self-bounds and self-cadences.
+        for sp in list(provider.providers.values()):
+            warm = getattr(sp, "_maybe_warm_live", None)
+            if warm is not None:
+                warm()
+    except Exception:
+        pass
+    try:
+        with _edge_cache_lock:
+            rows, at = _edge_cache["rows"], _edge_cache["at"]
+        if rows is None or _time.time() - at >= _EDGE_CACHE_TTL_S:
+            _edge_kick()
+    except Exception:
+        pass
+
+
+def _keeper_loop():
+    import time as _time
+    while True:
+        try:
+            _keeper_tick()
+        except Exception:
+            pass
+        _time.sleep(_KEEPER_TICK_S)
+
+
+def _start_keeper():
+    global _keeper_started
+    with _keeper_lock:
+        if _keeper_started:
+            return
+        _keeper_started = True
+    if not _keeper_wanted():
+        return
+    threading.Thread(target=_keeper_loop, daemon=True,
+                     name="aobe-keeper").start()
+
+
+@app.before_request
+def _keeper_lazy_start():
+    # Covers a WSGI server importing the app (the __main__ block
+    # below covers `python app.py`): the first request starts the
+    # keeper; the call is a flag check after that.
+    _start_keeper()
+    return None
 
 
 @app.route("/props")
@@ -4168,5 +4292,9 @@ def logout():
 
 
 if __name__ == "__main__":
+    # Start the keeper BEFORE accepting requests, so its first
+    # tick pays the cold slate build and the first visitor finds
+    # warm boards (Dec 15, 2026 — the ≤2s rule).
+    _start_keeper()
     port = int(os.environ.get("PORT", "5057"))
     app.run(host="0.0.0.0", port=port)
