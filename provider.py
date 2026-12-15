@@ -1446,6 +1446,56 @@ def _finals_side(teams_row, team_id, team_name=None):
     return None
 
 
+def _team_games_answer(client, team_id, season, league_id, has_final):
+    """The /games answer a team's form crawl builds from.
+
+    Competition scope (Dec 15, 2026): a team record in this feed
+    can span competitions. The record behind the Buffalo bowl
+    fixture carries the FBS Bulls' 13 games AND the Division III
+    Buffalo State Bengals' 10 games, and the unscoped answer
+    returns them all — the live page read Season GP 23 (18.6 for
+    / 34.3 against) with the Bengals' scores (their real 2026
+    results: 112 points for, 500 against over 10 games) filling
+    the Last 10 / Last 5 windows, byte-identical across three
+    deploys, because the slab is recomputed from the same answer
+    every build. The foreign games' box scores are EMPTY in the
+    statistics path (the leaders crawl walks past them and lands
+    on the real games), so no box-score evidence can separate
+    them: no entry joins the team, and no entry joins neither
+    side either — the positive-evidence exclusion can never
+    fire. What separates them is the feed's own attribution:
+    the schedule it gives for this team IN the fixture's
+    competition. When the fixture's league is known, ask for
+    that scoped schedule and build from it. Fall back to the
+    unscoped answer when the scoped one yields no finals — a
+    wrong league guess must never blank a team's windows.
+    has_final(row) is the caller's finished-game test, so the
+    fallback triggers on a scoped answer that holds no finished
+    game, not merely a non-empty one."""
+    if league_id is not None:
+        scoped = client.get("/games", {"team": team_id,
+                                       "season": season,
+                                       "league": league_id},
+                            ttl=TTL_PLAYERS)
+        if any(has_final(r) for r in scoped or []):
+            return scoped
+    return client.get("/games", {"team": team_id,
+                                 "season": season},
+                      ttl=TTL_PLAYERS)
+
+
+def _row_league_matches(row, league_id):
+    """True unless the row's own league stamp names a different
+    competition than the fixture's. The stamp is the feed
+    speaking about its own row — positive evidence, not a guess.
+    A row carrying no stamp is given the benefit of the doubt:
+    the absence of a stamp is not evidence of anything."""
+    if league_id is None:
+        return True
+    stamp = (row.get("league") or {}).get("id")
+    return stamp is None or stamp == league_id
+
+
 class RealProviderMixin:
     """Real-feed behavior shared by the launch providers.
 
@@ -2246,22 +2296,30 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return entries, season_series
 
     # -- pre-game windows ------------------------------------------------
-    def _af_finals_groups(self, team_id, season):
+    def _af_finals_groups(self, team_id, season, league_id=None):
         """The team's finished games this season as identity
         groups (see _group_duplicate_finals): one group per real
         game, every registration of it inside, groups ordered most
         recent first by the kept registration's game id. From one
         /games call; duplicate registrations of the same game are
         grouped on the game's real-world identity (day + opponent +
-        score) — see _finals_identity."""
-        raw = self._af().get("/games", {"team": team_id,
-                                        "season": season},
-                             ttl=TTL_PLAYERS)
-        finals, identities = [], []
-        for r in raw or []:
+        score) — see _finals_identity. The answer is scoped to
+        the fixture's competition when its league is known (see
+        _team_games_answer), and a row whose own league stamp
+        names another competition is dropped on the row's own
+        evidence."""
+        def _is_final(r):
             short = str(((r.get("game") or {}).get("status") or {})
                         .get("short") or "").upper()
-            if short not in apisports.AF_FINAL:
+            return short in apisports.AF_FINAL
+
+        raw = _team_games_answer(self._af(), team_id, season,
+                                 league_id, _is_final)
+        finals, identities = [], []
+        for r in raw or []:
+            if not _is_final(r):
+                continue
+            if not _row_league_matches(r, league_id):
                 continue
             stamp = ((r.get("game") or {}).get("date") or {}) \
                 .get("timestamp")
@@ -2274,11 +2332,12 @@ class FootballProvider(RealProviderMixin, SportProvider):
             reverse=True)
         return groups
 
-    def _af_recent_finals(self, team_id, season):
+    def _af_recent_finals(self, team_id, season, league_id=None):
         """The team's finished games this season, most recent
         first, one registration per real game — the kept row of
         each identity group from _af_finals_groups."""
-        return [g[0] for g in self._af_finals_groups(team_id, season)]
+        return [g[0] for g in self._af_finals_groups(
+            team_id, season, league_id)]
 
     def _af_group_probe(self, group, team_id):
         """(joined entries, box_had_foreign) for one real game,
@@ -2341,12 +2400,18 @@ class FootballProvider(RealProviderMixin, SportProvider):
         its windows). And the exclusion applies only when at
         least one game in the answer DOES corroborate — if the
         team's own entries join nowhere (a feed-wide keying
-        failure), every deduped game counts, as before.
+        failure), every deduped game counts, as before. The
+        crawl itself is scoped to the fixture's competition
+        first (see _team_games_answer): a foreign block from
+        another competition under the same record — the case
+        whose box scores are empty, so the rule above can never
+        see it — never enters the groups at all.
         logs: {player id: {"pid", "name", "entries", "entry0",
         "line0"}} built from the joined entries of the first 10
         corroborated games (the same crawl the props layer's
         history fallback pattern follows)."""
-        groups = self._af_finals_groups(team_id, meta["season"])
+        groups = self._af_finals_groups(team_id, meta["season"],
+                                        meta.get("league_id"))
         groups = [g for g in groups
                   if any((r.get("game") or {}).get("id") for r in g)]
         # Probe the games newest-first in chunks: every game gets
@@ -2632,7 +2697,8 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         per_side = {}
         for side in ("away", "home"):
             tid = meta[f"{side}_id"]
-            finals = self._bb_recent_finals(tid, meta["season"])[:10]
+            finals = self._bb_recent_finals(
+                tid, meta["season"], meta.get("league_id"))[:10]
             totals, played = {}, 0
             raws = _parallel_map(
                 lambda r: self._bb_game_team_stats_raw(
@@ -2906,18 +2972,25 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         return entries, {}
 
     # -- pre-game windows ------------------------------------------------
-    def _bb_finals_groups(self, team_id, season):
+    def _bb_finals_groups(self, team_id, season, league_id=None):
         """The basketball twin of _af_finals_groups: the team's
         finished games as identity groups (one per real game,
-        every registration inside), most recent first."""
-        raw = self._bb().get("/games", {"team": team_id,
-                                        "season": season},
-                             ttl=TTL_PLAYERS)
-        finals, identities = [], []
-        for r in raw or []:
+        every registration inside), most recent first. The answer
+        is scoped to the fixture's competition when its league is
+        known (see _team_games_answer), and a row whose own
+        league stamp names another competition is dropped."""
+        def _is_final(r):
             short = str((r.get("status") or {}).get("short")
                         or "").upper()
-            if short not in apisports.BB_FINAL:
+            return short in apisports.BB_FINAL
+
+        raw = _team_games_answer(self._bb(), team_id, season,
+                                 league_id, _is_final)
+        finals, identities = [], []
+        for r in raw or []:
+            if not _is_final(r):
+                continue
+            if not _row_league_matches(r, league_id):
                 continue
             finals.append(r)
             identities.append(_finals_identity(
@@ -2927,11 +3000,12 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         groups.sort(key=lambda g: g[0].get("id") or 0, reverse=True)
         return groups
 
-    def _bb_recent_finals(self, team_id, season):
+    def _bb_recent_finals(self, team_id, season, league_id=None):
         """The team's finished games this season, most recent
         first, one registration per real game — the kept row of
         each identity group from _bb_finals_groups."""
-        return [g[0] for g in self._bb_finals_groups(team_id, season)]
+        return [g[0] for g in self._bb_finals_groups(
+            team_id, season, league_id)]
 
     def _bb_group_probe(self, group, team_id):
         """The basketball twin of _af_group_probe: (joined
@@ -2975,7 +3049,8 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         corroborates, every deduped game counts, exactly as
         before. Logs come from the joined entries of the first
         10 corroborated games."""
-        groups = self._bb_finals_groups(team_id, meta["season"])
+        groups = self._bb_finals_groups(team_id, meta["season"],
+                                        meta.get("league_id"))
         groups = [g for g in groups if any(r.get("id") for r in g)]
         probes = []
         idx = 0
