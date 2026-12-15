@@ -1577,6 +1577,10 @@ a { color: inherit; text-decoration: none; }
   text-transform:uppercase; font-size: clamp(14px, 3.8vw, 17px); margin-top: 4px;
   background: linear-gradient(180deg,#fff3ae 0%,#ffc933 48%,#f5a300 55%,#ffd94d 100%);
   -webkit-background-clip: text; background-clip: text; color: transparent; }
+/* The math line (owner direction, Dec 14 2026): big, bold, bright blue,
+   right under the gold tagline so nobody can miss it. */
+.mathline { font-weight:900; font-size: clamp(21px, 5.6vw, 30px);
+  line-height: 1.25; color:#33a1ff; margin-top: 10px; }
 .sub { color:#b9d2ee; font-size: 15px; margin-top: 6px; }
 
 /* League switcher — big tappable tabs, sticky so it is always one tap away. */
@@ -2044,6 +2048,7 @@ HEADER = """
 <div class="brandband">
   <img src="{{ url_for('static', filename='logo.png') }}" alt="AOBE Stats">
   <div class="tagline">Educated bets, not educated guesses.</div>
+  <div class="mathline">The law of averages is real. Trust the math. Before you bet.</div>
   <div class="sub">Hawks don't guess. They see.</div>
   <div class="sub">Hawk vision: every stat that decides the game, in one glance.</div>
   <div class="sub">Live football and basketball stats — baseball, hockey, soccer and more coming soon</div>
