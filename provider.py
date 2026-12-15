@@ -1446,6 +1446,46 @@ def _finals_side(teams_row, team_id, team_name=None):
     return None
 
 
+# A real american-football team cannot play more finals in one
+# season than this: an NFL team maxes at 21 (17 regular-season
+# games plus 4 playoff rounds), a college team at ~16. A /games
+# answer longer than this is not one team's season — the feed has
+# merged another school's record into this team's (Dec 15, 2026:
+# the FBS Buffalo Bulls' 13 finals and the Division III Buffalo
+# State Bengals' 10 share one team record, 23 finals, every row
+# stamped with the same league id, so neither the identity
+# dedupe nor the competition-scoped crawl can separate them).
+# What separates them is the player box scores: the real games
+# carry entries joining the teams in the row, the merged
+# school's games carry empty boxes (verified on the live feed,
+# game by game: 13 boxes with entries joining the team, 10 boxes
+# with zero entries, no exceptions). The box-evidence filter in
+# _af_team_form arms only past this count, and stands only when
+# what survives is itself a plausible season — at least
+# _AF_MIN_KEPT_FINALS games and at most this count again —
+# otherwise the unfiltered answer stands, exactly as before.
+_AF_MAX_PLAUSIBLE_FINALS = 22
+_AF_MIN_KEPT_FINALS = 8
+
+# The merged record's NAME (Dec 15, 2026): the feed calls team
+# record 141 "Buffalo State" — the Division III school's name —
+# but the same record carries the University at Buffalo Bulls'
+# FBS games (the North Texas bowl game among them), and showing
+# the Bengals' name over a Bulls game is simply wrong (the owner
+# caught it on the live site). The record is never renamed; the
+# DISPLAY name for one of its games is chosen by the game's own
+# tier evidence, the same evidence the box filter above trusts:
+# a betting line on the game, or a box score whose entries join
+# either side of the row, marks a Bulls game and displays
+# "Buffalo". A game with neither — no line, a silent box — is a
+# true Bengals game and keeps the feed's name. No other team
+# record is touched, and the feed's own name remains the join
+# key for feed payloads (see _feed_team_name).
+_MERGED_RECORD_ID = 141
+_MERGED_FEED_NAME = "Buffalo State"
+_MERGED_DISPLAY_NAME = "Buffalo"
+
+
 def _team_games_answer(client, team_id, season, league_id, has_final):
     """The /games answer a team's form crawl builds from.
 
@@ -1994,6 +2034,75 @@ class FootballProvider(RealProviderMixin, SportProvider):
     def _af(self):
         return self._client("american-football", self.api_base)
 
+    # -- the merged record's display name -------------------------
+    def _apply_snapshots(self, g):
+        """Line snapshots first (the mixin's job), then the
+        merged record's display-name correction — this runs at
+        every slate build and again after each game's odds land
+        in _enrich, so a line that appears later in the day still
+        corrects the name before the page renders from it."""
+        super()._apply_snapshots(g)
+        meta = (self._meta or {}).get(g.get("id"))
+        if meta:
+            self._correct_merged_name(g, meta)
+
+    def _feed_team_name(self, game, meta, side):
+        """The name the FEED prints for this side — the join key
+        for feed payloads, whose entries can answer under a
+        different team id and join only by this name (see
+        _assign_stat_sides). Display may correct the merged
+        record's name; joins always speak the feed's language."""
+        if meta and meta.get(f"{side}_id") == _MERGED_RECORD_ID:
+            return _MERGED_FEED_NAME
+        return game[side]
+
+    def _join_game(self, game, meta):
+        """A copy of the game dict carrying the feed's own team
+        names, for _entry_side's name fallback: box entries join
+        by id first, and an entry whose id matches neither side
+        must still be able to join by the name the feed prints
+        on it, which is the feed's name — never the corrected
+        display name."""
+        join_game = dict(game)
+        for side in ("away", "home"):
+            join_game[side] = self._feed_team_name(game, meta, side)
+        return join_game
+
+    def _correct_merged_name(self, game, meta):
+        for side in ("away", "home"):
+            if meta.get(f"{side}_id") != _MERGED_RECORD_ID:
+                continue
+            if game.get(side) != _MERGED_FEED_NAME:
+                continue
+            if self._is_bulls_game(game, meta):
+                game[side] = _MERGED_DISPLAY_NAME
+
+    def _is_bulls_game(self, game, meta):
+        """Tier evidence that a game on the merged record is the
+        University at Buffalo's, not Buffalo State's: the feed
+        hangs a betting line on the FBS game (the mapped
+        fixture's line fields, snapshot-applied by the time this
+        runs), or the game's box score carries entries joining
+        either side of the row — the box filter's own verdict
+        machinery, and the Bengals' boxes are empty. No evidence
+        keeps the feed's name: an unplayed game with no line yet
+        is not proof it is the Bengals'."""
+        if any(game.get(k) for k in
+               ("spread_now", "total_now",
+                "spread_open", "total_open")):
+            return True
+        if game.get("status") == "upcoming":
+            return False
+        raw = self._af_box_score(game["id"], TTL_PLAYERS)
+        if raw is None:
+            return False
+        entries = apisports.af_game_player_entries(raw)
+        if not entries:
+            return False
+        join_game = self._join_game(game, meta)
+        return any(_entry_side(e, join_game, meta) is not None
+                   for e in entries)
+
     def _fetch_slate(self):
         client = self._af()
         games, meta = [], {}
@@ -2058,7 +2167,8 @@ class FootballProvider(RealProviderMixin, SportProvider):
             minutes = None
         return apisports.map_af_team_stats(
             raw, meta["home_id"], meta["away_id"], minutes,
-            home_name=game["home"], away_name=game["away"])
+            home_name=self._feed_team_name(game, meta, "home"),
+            away_name=self._feed_team_name(game, meta, "away"))
 
     def _fetch_af_season_stats(self, game, meta):
         """Season-rate glance stats for an upcoming football game:
@@ -2077,7 +2187,8 @@ class FootballProvider(RealProviderMixin, SportProvider):
                  "season": meta["season"], "team": tid},
                 ttl=TTL_PLAYERS)
             labels = apisports.map_af_season_team_stats(
-                raw, team_id=tid, team_name=game[side])
+                raw, team_id=tid,
+                team_name=self._feed_team_name(game, meta, side))
             if not labels:
                 return None
             per_side[side] = labels
@@ -2133,11 +2244,12 @@ class FootballProvider(RealProviderMixin, SportProvider):
         if not entries:
             return None
         by_side = {"away": [], "home": []}
+        join_game = self._join_game(game, meta)
         for entry in entries:
             line = apisports.af_player_statline(entry)
             if not line:
                 continue
-            side = _entry_side(entry, game, meta)
+            side = _entry_side(entry, join_game, meta)
             if side is None:
                 continue
             row = _af_live_row(entry, line)
@@ -2165,11 +2277,12 @@ class FootballProvider(RealProviderMixin, SportProvider):
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
             if odds_raw else {}
         by_side = {}
+        join_game = self._join_game(game, meta)
         for entry in entries:
             line = apisports.af_player_statline(entry)
             if not line:
                 continue
-            side = _entry_side(entry, game, meta)
+            side = _entry_side(entry, join_game, meta)
             if side is not None:
                 by_side.setdefault(side, []).append((entry, line))
         jobs = []
@@ -2340,9 +2453,10 @@ class FootballProvider(RealProviderMixin, SportProvider):
             team_id, season, league_id)]
 
     def _af_group_probe(self, group, team_id):
-        """(joined entries, box_had_foreign) for one real game,
-        probing its registrations in order (a registration's box
-        score can be empty while its twin's carries the players).
+        """(joined entries, box_had_foreign, box_verdict) for one
+        real game, probing its registrations in order (a
+        registration's box score can be empty while its twin's
+        carries the players).
         joined entries: the first registration's box entries that
         join the team, or []. box_had_foreign: some probed box
         score contains a player entry that joins NEITHER side of
@@ -2350,29 +2464,56 @@ class FootballProvider(RealProviderMixin, SportProvider):
         game the row describes, which is the positive evidence
         that the row is another school's game wearing this team's
         record. An empty box, or a box whose entries all join
-        one side or the other, is no such evidence."""
+        one side or the other, is no such evidence.
+        box_verdict is the merged-record evidence (see
+        _AF_MAX_PLAUSIBLE_FINALS), kept distinct from the foreign
+        rule above: "joined" when some probed box carries an
+        entry joining EITHER side of its row; "silent" when every
+        probed box fetch ANSWERED and no entry joins either side
+        (empty boxes, or boxes carrying only players who belong
+        to neither team in the row) — the game left no trace of
+        either team it claims to be between; "unknown" when some
+        probed fetch returned None (a feed error is no evidence
+        about the game) or nothing could be probed at all. The
+        fetches are the crawl's own, through the cached client —
+        the verdict reads the same boxes the leaders crawl reads,
+        never a second fetch."""
         box_had_foreign = False
+        saw_joined = False
+        saw_answer = False
+        saw_failure = False
         for r in group[:3]:
             gid = (r.get("game") or {}).get("id")
             if not gid:
                 continue
-            entries = apisports.af_game_player_entries(
-                self._af_box_score(gid, TTL_PLAYERS))
+            raw_box = self._af_box_score(gid, TTL_PLAYERS)
+            if raw_box is None:
+                saw_failure = True
+                continue
+            saw_answer = True
+            entries = apisports.af_game_player_entries(raw_box)
             teams_r = r.get("teams") or {}
             side_ids = ((teams_r.get("home") or {}).get("id"),
                         (teams_r.get("away") or {}).get("id"))
             for e in entries:
-                if not any(sid is not None and
-                           _entry_belongs_to_team(e, teams_r, sid)
-                           for sid in side_ids):
+                if any(sid is not None and
+                       _entry_belongs_to_team(e, teams_r, sid)
+                       for sid in side_ids):
+                    saw_joined = True
+                else:
                     box_had_foreign = True
-                    break
             mine = [e for e in entries
                     if _entry_belongs_to_team(
                         e, r.get("teams"), team_id)]
             if mine:
-                return mine, box_had_foreign
-        return [], box_had_foreign
+                return mine, box_had_foreign, "joined"
+        if saw_joined:
+            verdict = "joined"
+        elif saw_failure or not saw_answer:
+            verdict = "unknown"
+        else:
+            verdict = "silent"
+        return [], box_had_foreign, verdict
 
     def _af_team_form(self, team_id, meta, team_name=None):
         """(results, player logs) for one team from its real games.
@@ -2406,6 +2547,26 @@ class FootballProvider(RealProviderMixin, SportProvider):
         another competition under the same record — the case
         whose box scores are empty, so the rule above can never
         see it — never enters the groups at all.
+        One case survives even that: a foreign block the feed
+        stamps with the SAME competition as the fixture's (the
+        live Buffalo feed stamps the Bengals' games with the
+        Bulls' league id, so the scoped answer holds all 23).
+        When the deduped answer is longer than any real season
+        can be (> _AF_MAX_PLAUSIBLE_FINALS), the merged-record
+        filter arms: a game whose probed box scores are all
+        "silent" — every fetch answered, and no entry joins
+        either side of its row — is dropped, because a real game
+        between the two teams in the row leaves at least one of
+        their players in its box score, and the merged school's
+        games leave none (verified on the live feed: the Bulls'
+        13 boxes join, the Bengals' 10 are empty). A game whose
+        box fetch failed (verdict "unknown") is never dropped on
+        a feed error. And the filter stands only when what
+        survives is itself a plausible season
+        (_AF_MIN_KEPT_FINALS.._AF_MAX_PLAUSIBLE_FINALS games);
+        otherwise the unfiltered answer stands. Below the arming
+        count, behavior is exactly as before — an all-empty-box
+        team's games all count.
         logs: {player id: {"pid", "name", "entries", "entry0",
         "line0"}} built from the joined entries of the first 10
         corroborated games (the same crawl the props layer's
@@ -2425,11 +2586,25 @@ class FootballProvider(RealProviderMixin, SportProvider):
             idx += len(chunk)
             probes.extend(_parallel_map(
                 lambda g: self._af_group_probe(g, team_id), chunk))
-        probes.extend([([], False)] * (len(groups) - len(probes)))
-        any_verified = any(mine for mine, _had in probes)
+        probes.extend([([], False, "unknown")]
+                      * (len(groups) - len(probes)))
+        # The merged-record filter, armed only by an impossible
+        # season length (see the docstring): drop the "silent"
+        # games — for BOTH the results windows and the leaders
+        # logs, which are built from this same list below — and
+        # only when the survivors are a plausible season.
+        if len(groups) > _AF_MAX_PLAUSIBLE_FINALS:
+            kept = [(g, p) for g, p in zip(groups, probes)
+                    if p[2] != "silent"]
+            if _AF_MIN_KEPT_FINALS <= len(kept) \
+                    <= _AF_MAX_PLAUSIBLE_FINALS:
+                groups = [g for g, _p in kept]
+                probes = [p for _g, p in kept]
+        any_verified = any(mine for mine, _had, _v in probes)
         results, logs = [], {}
         gathered = 0
-        for group, (mine, box_had_foreign) in zip(groups, probes):
+        for group, (mine, box_had_foreign, _verdict) in zip(
+                groups, probes):
             foreign = (any_verified and not mine and box_had_foreign)
             if foreign:
                 continue
@@ -2482,7 +2657,8 @@ class FootballProvider(RealProviderMixin, SportProvider):
         def build_team(side):
             tid = meta[f"{side}_id"]
             results, logs = (self._af_team_form(
-                tid, meta, team_name=game[side])
+                tid, meta,
+                team_name=self._feed_team_name(game, meta, side))
                 if tid is not None else ([], {}))
 
             def rank(slot):
