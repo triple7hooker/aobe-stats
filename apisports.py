@@ -233,7 +233,22 @@ class ApiSportsClient:
         self.api_key = api_key
         self.daily_budget = daily_budget
         self._cache = {}   # (path, params-key) -> (expires_epoch, response)
-        self._counts = {}  # "YYYY-MM-DD" (Denver) -> requests made
+        # "YYYY-MM-DD" (UTC) -> requests made. The vendor's daily
+        # quota resets at 00:00 UTC, so the guard counts the
+        # VENDOR's day, not Denver's — a Denver-keyed count granted
+        # a fresh allowance at Denver midnight while the vendor
+        # was still counting the same day. The counts are also
+        # mirrored into the durable guard store (see _budget_load /
+        # _budget_save below): before Dec 16, 2026 they lived only
+        # in process memory, so every deploy/restart zeroed the
+        # guard while the vendor kept counting — three deploys in
+        # one evening let the warmer re-crawl a 100+-game college
+        # slate from cold three times, the day's real quota died,
+        # and the next morning every slate stood empty.
+        self._counts = {}
+        self._budget_loaded = False  # durable count read this process
+        self._budget_saved = 0       # count last written to the store
+        self._budget_save_at = 0.0   # epoch of the last store write
         self._key_locks = {}  # cache key -> Lock serializing twin fetches
 
     def _key_lock(self, key):
@@ -243,12 +258,98 @@ class ApiSportsClient:
                 lock = self._key_locks[key] = threading.Lock()
             return lock
 
+    @staticmethod
+    def _budget_day():
+        """The vendor's quota day: the UTC date."""
+        return datetime.now(timezone.utc).date().isoformat()
+
+    def _budget_load(self):
+        """Read this client's persisted request count for the
+        vendor day out of the durable guard store, once per
+        process, and fold it into the in-memory count (the max —
+        another incarnation may have spent more). Best-effort:
+        no store configured, or any store failure, leaves the
+        in-memory count exactly as it was."""
+        if self._budget_loaded:
+            return
+        self._budget_loaded = True
+        if not _guard_store_configured():
+            return
+        conn = None
+        try:
+            conn = _guard_connect()
+            if conn is None:
+                return
+            conn.execute(_GUARD_TABLE_DDL)
+            row = conn.execute(
+                "SELECT payload FROM guard_state "
+                "WHERE api = '__budget__' AND game_id = ?",
+                (self.name,)).fetchone()
+            if not row:
+                return
+            data = json.loads(row[0])
+            if data.get("day") != self._budget_day():
+                return
+            stored = int(data.get("count") or 0)
+            with _LOCK:
+                today = self._budget_day()
+                if stored > self._counts.get(today, 0):
+                    self._counts[today] = stored
+                if stored > self._budget_saved:
+                    self._budget_saved = stored
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _budget_save(self, count):
+        """Write this client's request count for the vendor day
+        into the durable guard store, so a restart resumes the
+        count instead of granting a fresh allowance. Best-effort:
+        any failure leaves the in-memory guard in charge."""
+        if not _guard_store_configured():
+            self._budget_saved = count
+            self._budget_save_at = time.time()
+            return
+        conn = None
+        try:
+            conn = _guard_connect()
+            if conn is None:
+                return
+            conn.execute(_GUARD_TABLE_DDL)
+            conn.execute(
+                "INSERT INTO guard_state (api, game_id, payload, "
+                "updated_at) VALUES ('__budget__', ?, ?, ?) "
+                "ON CONFLICT(api, game_id) DO UPDATE SET "
+                "payload = excluded.payload, "
+                "updated_at = excluded.updated_at",
+                (self.name,
+                 json.dumps({"day": self._budget_day(),
+                             "count": count}),
+                 time.time()))
+            conn.commit()
+            self._budget_saved = count
+            self._budget_save_at = time.time()
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def requests_today(self):
-        return self._counts.get(denver_today().isoformat(), 0)
+        return self._counts.get(self._budget_day(), 0)
 
     def get(self, path, params=None, ttl=TTL_SLATE):
         if not self.api_key:
             return None
+        self._budget_load()
         params = {k: v for k, v in (params or {}).items() if v is not None}
         key = (path, tuple(sorted(params.items())))
         now = time.time()
@@ -267,7 +368,7 @@ class ApiSportsClient:
                 hit = self._cache.get(key)
                 if hit and hit[0] > now:
                     return hit[1]
-                today = denver_today().isoformat()
+                today = self._budget_day()
                 count = self._counts.get(today, 0)
                 if count >= self.daily_budget:
                     print(f"[aobe-stats] api-sports {self.name}: daily budget "
@@ -276,6 +377,12 @@ class ApiSportsClient:
                     return hit[1] if hit else None
                 self._counts[today] = count + 1
                 count += 1
+            # Mirror the count into the durable store (throttled:
+            # every 20 requests or 30 seconds) so a restart picks
+            # the count up instead of starting the day over.
+            if count - self._budget_saved >= 20 \
+                    or now - self._budget_save_at >= 30:
+                self._budget_save(count)
             url = self.base + path
             if params:
                 url += "?" + urllib.parse.urlencode(params)

@@ -1715,6 +1715,15 @@ class RealProviderMixin:
     # for this long, not the full player TTL, so the next look
     # re-checks instead of freezing a partial season on the page.
     DEGRADED_TTL_S = 60
+    # The warmer stops spending once a client's request count for
+    # the vendor day reaches this ceiling, reserving the rest of
+    # the day's quota (DAILY_BUDGET = 7,000 of the vendor's 7,500)
+    # for the slate polls and on-demand page builds that keep the
+    # boards alive. Added Dec 16, 2026: the warmer is a
+    # convenience — a warm click — while the slate is the site;
+    # last night the warm crawl plus three deploy restarts ate
+    # the day and the boards stood empty the next morning.
+    WARM_BUDGET_CEILING = 5500
 
     def _init_real(self):
         self._clients = {}
@@ -1892,6 +1901,19 @@ class RealProviderMixin:
         self._maybe_warm_live()
 
     # -- live-game detail warmer ------------------------------------
+    def _warm_budget_ok(self):
+        """True while every API client this provider has opened is
+        below the warmer's daily ceiling (see WARM_BUDGET_CEILING).
+        A client that cannot answer counts as fine — the budget
+        guard inside the client remains the hard stop."""
+        for client in (getattr(self, "_clients", None) or {}).values():
+            try:
+                if client.requests_today() >= self.WARM_BUDGET_CEILING:
+                    return False
+            except Exception:
+                pass
+        return True
+
     def _maybe_warm_live(self):
         """Build the game-page detail layers (enrichment, props,
         pre-game windows) for the day's games on a background
@@ -1907,6 +1929,8 @@ class RealProviderMixin:
         if not self.api_key or _allow_mock():
             return
         if os.environ.get("AOBE_WARM_LIVE") != "1":
+            return
+        if not self._warm_budget_ok():
             return
         now = time.time()
         due = [g["id"] for g in (self._slate or [])
