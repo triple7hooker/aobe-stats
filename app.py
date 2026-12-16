@@ -1662,6 +1662,15 @@ a { color: inherit; text-decoration: none; }
 .footlogo { margin-left: auto; line-height: 0; }
 .footlogo img { width: 128px; height: auto; display: block; border-radius: 6px;
   background: #05070c; border-radius: 10px; padding: 6px 8px; }
+/* Sponsor credit (owner direction, Dec 15 2026): the gold AOBE Inc. mark
+   on the same dark chip as the footer emblem, with the credit line in
+   small clean type under it — quiet, in the shared footer on every page. */
+.sponsorcredit { text-align: center; margin: 16px 0 12px; }
+.sponsorcredit img { width: 150px; height: auto; display: block;
+  margin: 0 auto; background: #05070c; border-radius: 10px;
+  padding: 6px 10px; }
+.sponsorcredit .sponsortext { font-size: 13px; font-weight: 700;
+  letter-spacing: .06em; color: #44586e; margin-top: 6px; }
 .tagline { font-weight:800; letter-spacing:.12em;
   text-transform:uppercase; font-size: clamp(14px, 3.8vw, 17px); margin-top: 4px;
   background: linear-gradient(180deg,#fff3ae 0%,#ffc933 48%,#f5a300 55%,#ffd94d 100%);
@@ -2198,6 +2207,10 @@ FOOTER = """
   </div>
   <p style="text-align:center; font-weight:800; letter-spacing:.08em; color:#0a7cff; margin-bottom:10px;">HAWKS DON'T GUESS. THEY SEE.</p>
   <p style="text-align:center; margin-bottom:10px;"><a href="https://the-standard-athletics.printify.me" target="_blank" rel="noopener" style="color:#0a7cff; font-weight:900; font-size:17px; letter-spacing:.04em;">AOBE STATS GEAR — CUPS, HATS &amp; SHIRTS</a></p>
+  <div class="sponsorcredit">
+    <img src="{{ url_for('static', filename='aobe-inc-logo.png') }}" alt="AOBE Inc.">
+    <div class="sponsortext">Sponsored by AOBE Inc.</div>
+  </div>
   <p><b>For information only.</b> The statistics shown here are facts about
   games already played or in progress, published for information and
   entertainment. No statistic, line, or trend on this site is a guarantee
