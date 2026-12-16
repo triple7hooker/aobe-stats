@@ -30,7 +30,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 import apisports
 import ufc_profiles
-from provider import get_provider
+from provider import get_provider, season_scoring
 
 # The serving app opts in to background warming of live games'
 # detail layers (provider._maybe_warm_live): a click on a live
@@ -2980,9 +2980,9 @@ not picks and not a promise.</p>
 {% else %}
 <div class="locked">
   <div class="big">No mismatches on the board yet today</div>
-  <p>The board needs a full slate of games with their numbers in.
-  It builds itself as today's games load — check back closer to
-  game time.</p>
+  <p>No game today has its numbers in yet. The board builds
+  itself from today's games as their numbers land — check back
+  closer to game time.</p>
   <a class="probtn big" href="{{ url_for('home') }}">See today's games</a>
 </div>
 {% endif %}
@@ -3785,6 +3785,11 @@ _EDGE_FREE_COUNT = 3
 # board. The deadline keeps the page fast; stragglers keep building
 # in the background.
 _EDGE_ENRICH_CAP = 64
+# The windows read in a board build gets the same bounded-wait
+# treatment as the enrich warm: whatever shells are ready join
+# this build, the rest join the next — the board never waits on
+# a slow layer (Dec 15, 2026).
+_EDGE_WINDOWS_DEADLINE_S = 1.0
 
 # Hawk's Edge board cache (Dec 13, 2026 speed pass): building the
 # board pays the slate read plus a bounded enrich warm, which put
@@ -3815,6 +3820,34 @@ def _build_edge_rows():
                             deadline_s=1.0)
     except Exception:
         pass
+    # Season scoring windows (Dec 15, 2026 — the light-slate
+    # fix): the board also pools each game's Season scoring
+    # window from its pregame shell — the numbers its game page
+    # prints in the Team scoring table. The shells are cached
+    # layers the keeper keeps warm, so this is a read, not a
+    # crawl; a shell that has not landed yet simply contributes
+    # nothing this build and joins the next one.
+    windows = {}
+    pregame = getattr(provider, "pregame", None)
+    if pregame is not None:
+        import time as _time
+        w_deadline = _time.time() + _EDGE_WINDOWS_DEADLINE_S
+        pool_order = (ordered
+                      + [g for g in games if g["status"] == "final"])
+        for g in pool_order[:_EDGE_ENRICH_CAP]:
+            if _time.time() > w_deadline:
+                break
+            try:
+                w = season_scoring(pregame(g["id"]))
+            except Exception:
+                w = None
+            if w:
+                windows[g["id"]] = w
+    if windows:
+        try:
+            return provider.hawks_edge(games, windows=windows)
+        except TypeError:
+            pass
     return provider.hawks_edge(games)
 
 

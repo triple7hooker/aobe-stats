@@ -834,10 +834,36 @@ def _team_groups(players):
 #   * A team is only compared on a label BOTH teams carry.
 #   * No stats, no row — a game the feed has not enriched yet
 #     simply does not appear.
+#
+# Dec 15, 2026 — the light-slate fix. The board sat empty on a
+# Tuesday night with live games on it, for two compounding
+# reasons: the pool behind each "league average" only counted
+# live/upcoming games, and a label needed four such games in one
+# league before any gap counted — a bar a weeknight slate (one
+# bowl game, two NBA games) can never clear. Now:
+#   * The averages pool from EVERY game on today's slate in the
+#     league, finals included — a finished game's numbers are
+#     still today's numbers, and a bigger pool is a truer
+#     average. Rows are still only dealt to live/upcoming games:
+#     a final is not a mismatch-in-waiting.
+#   * Two games carrying a label is enough for its average to
+#     count (EDGE_MIN_GAMES 4 -> 2).
+#   * A second, always-on source joins the glance cards: each
+#     game's Season scoring window from its own game page (the
+#     Team scoring table — points for/against per game), passed
+#     in as `windows` by the route. On nights the per-game box
+#     stats have not landed, the season windows the pages DO
+#     carry still fill the board — same measure, same ranking.
+#   * Gaps under EDGE_MIN_GAP_PCT are noise, not mismatches,
+#     and never take a row.
 # ---------------------------------------------------------------------------
 
-EDGE_MIN_GAMES = 4      # games per league/label before a gap counts
+EDGE_MIN_GAMES = 2      # games per league/label before a gap counts
+EDGE_MIN_GAP_PCT = 1.0  # smaller gaps are noise, not mismatches
 EDGE_MAX_PER_GAME = 2   # rows per game, so one game can't flood it
+
+EDGE_SCORE_LABEL = "Scoring per game"
+EDGE_ALLOW_LABEL = "Scoring allowed per game"
 
 
 def _stat_value(text):
@@ -851,16 +877,43 @@ def _stat_value(text):
         return None
 
 
-def build_hawks_edge(games, limit=None):
+def season_scoring(shell):
+    """(away_pf, away_pa, home_pf, home_pa) floats from a pregame
+    shell's joined Season window — the same four numbers the game
+    page's Team scoring table prints — or None when the shell or
+    any of the four is missing. A side the feed cannot describe
+    keeps the whole game out of the scoring pools rather than
+    letting a partial window pose as a season rate."""
+    form = (shell or {}).get("team_form") or {}
+    for row in form.get("rows") or []:
+        if row.get("label") != "Season":
+            continue
+        vals = tuple(_stat_value(row.get(k)) for k in
+                     ("away_pf", "away_pa", "home_pf", "home_pa"))
+        if any(v is None for v in vals):
+            return None
+        return vals
+    return None
+
+
+def build_hawks_edge(games, limit=None, windows=None):
     """Today's biggest statistical mismatches from normalized
     game dicts, biggest gap first. Each row: the team, the stat,
     its number, the league's average for that stat today, and
-    how far above or below the average the team sits (percent)."""
-    cands = [g for g in games or []
+    how far above or below the average the team sits (percent).
+
+    The averages pool from every game on today's slate in the
+    league (finals included); rows are dealt only to live and
+    upcoming games. `windows`, when given, maps game id ->
+    season_scoring() tuple and adds the game pages' Season
+    scoring windows as a second set of labels."""
+    games = games or []
+    windows = windows or {}
+    cands = [g for g in games
              if g.get("status") in ("live", "upcoming")]
     pools = {}   # (league, label) -> [every team's value today]
     parsed = {}  # game id -> {label: (away value, home value)}
-    for g in cands:
+    for g in games:
         stats = g.get("stats") or {}
         away, home = stats.get("away") or {}, stats.get("home") or {}
         per = {}
@@ -874,33 +927,64 @@ def build_hawks_edge(games, limit=None):
             pools.setdefault((g["league"], label), []).extend([av, hv])
         parsed[g["id"]] = per
     rows = []
+
+    def add_row(g, label, side, val, pool, value_text):
+        mean = sum(pool) / len(pool)
+        if not mean:
+            return
+        pct = (val - mean) / abs(mean) * 100.0
+        gap = abs(round(pct, 1))
+        if gap < EDGE_MIN_GAP_PCT:
+            return
+        pct_fmt = "%" if "%" in label else ""
+        rows.append({
+            "game_id": g["id"], "league": g["league"],
+            "sport": g["sport"],
+            "matchup": f"{g['away']} @ {g['home']}",
+            "detail": g.get("detail") or "",
+            "status": g["status"],
+            "label": label,
+            "team": g[side], "team_abbr": g[f"{side}_abbr"],
+            "value": value_text,
+            "avg": apisports.fmt_avg(pool) + pct_fmt,
+            "pct": round(pct, 1),
+            "gap": gap,
+            "dir": "above" if pct >= 0 else "below",
+        })
+
     for g in cands:
         for label, (av, hv) in parsed.get(g["id"], {}).items():
             pool = pools.get((g["league"], label)) or []
             if len(pool) < EDGE_MIN_GAMES * 2:
                 continue
-            mean = sum(pool) / len(pool)
-            if not mean:
-                continue
-            pct_fmt = "%" if "%" in label else ""
-            avg_text = apisports.fmt_avg(pool) + pct_fmt
+            stats = g.get("stats") or {}
             for side, val in (("away", av), ("home", hv)):
-                pct = (val - mean) / abs(mean) * 100.0
-                rows.append({
-                    "game_id": g["id"], "league": g["league"],
-                    "sport": g["sport"],
-                    "matchup": f"{g['away']} @ {g['home']}",
-                    "detail": g.get("detail") or "",
-                    "status": g["status"],
-                    "label": label,
-                    "team": g[side], "team_abbr": g[f"{side}_abbr"],
-                    "value": (g.get("stats") or {}).get(side, {})
-                             .get(label),
-                    "avg": avg_text,
-                    "pct": round(pct, 1),
-                    "gap": abs(round(pct, 1)),
-                    "dir": "above" if pct >= 0 else "below",
-                })
+                add_row(g, label, side, val, pool,
+                        (stats.get(side) or {}).get(label))
+    # Season scoring windows: pools again span the whole slate;
+    # only live/upcoming games are dealt rows.
+    wpools = {}
+    for g in games:
+        w = windows.get(g["id"])
+        if not w:
+            continue
+        apf, apa, hpf, hpa = w
+        wpools.setdefault((g["league"], "pf"), []).extend([apf, hpf])
+        wpools.setdefault((g["league"], "pa"), []).extend([apa, hpa])
+    for g in cands:
+        w = windows.get(g["id"])
+        if not w:
+            continue
+        apf, apa, hpf, hpa = w
+        for key, label, av, hv in (
+                ("pf", EDGE_SCORE_LABEL, apf, hpf),
+                ("pa", EDGE_ALLOW_LABEL, apa, hpa)):
+            pool = wpools.get((g["league"], key)) or []
+            if len(pool) < EDGE_MIN_GAMES * 2:
+                continue
+            for side, val in (("away", av), ("home", hv)):
+                add_row(g, label, side, val, pool,
+                        apisports.fmt_avg([val]))
     rows.sort(key=lambda r: (-r["gap"], r["matchup"], r["label"]))
     out, per_game = [], {}
     for r in rows:
@@ -2345,6 +2429,9 @@ class FootballProvider(RealProviderMixin, SportProvider):
         receiving yards front and center. Deliberately independent
         of the props layer — no history or odds required — so a game
         in progress shows its leaders from the first drive on."""
+        # Same merged-name correction as _fetch_pregame: the
+        # section header prints game[side] copied at build time.
+        self._correct_merged_name(game, meta)
         if game["status"] not in ("live", "final"):
             return None
         entries = apisports.af_game_player_entries(
@@ -2376,6 +2463,9 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return out or None
 
     def _fetch_players(self, game, meta):
+        # Same merged-name correction as _fetch_pregame: player
+        # dicts carry game[side] copied at build time.
+        self._correct_merged_name(game, meta)
         client = self._af()
         entries = apisports.af_game_player_entries(
             self._af_box_score(game["id"], TTL_LIVE_PLAYERS))
@@ -2608,7 +2698,16 @@ class FootballProvider(RealProviderMixin, SportProvider):
         corroborated-only rule presented the remaining ten games
         as the season — GP 10 — for the life of that build's
         cache). Only answers are stored; a failed fetch proves
-        nothing and is never recorded."""
+        nothing and is never recorded. One stored answer is
+        never read back as proof, though: a not-mine verdict
+        proven by an EMPTY box — answered, yet no entry joined
+        either side and none was foreign, so the box left no
+        trace at all. An empty box is the one answer that can
+        change (Akron's box answered empty once and the stored
+        verdict then excluded Buffalo's real win there for
+        good — GP 12), so such a registration is re-probed on
+        every build until its box answers with entries; see
+        the read-back in the loop below."""
         box_had_foreign = False
         saw_joined = False
         saw_answer = False
@@ -2623,10 +2722,29 @@ class FootballProvider(RealProviderMixin, SportProvider):
                 continue
             key = _af_verdict_key(team_id, r) if active else None
             rec = store.get(key) if key else None
-            if rec and rec.get("answered") and not rec.get("mine"):
+            if rec and rec.get("answered") and not rec.get("mine") \
+                    and (rec.get("joined") or rec.get("foreign")):
                 # Proven, and this registration holds none of the
                 # team's own entries: its answer cannot change,
-                # so it is never fetched again.
+                # so it is never fetched again. The joined/foreign
+                # requirement is the empty-box exception: a verdict
+                # proven by a box WITH entries — entries joining a
+                # side, or entries joining neither — is positive
+                # evidence that cannot change, but a verdict whose
+                # box answered EMPTY (answered, yet nothing joined
+                # and nothing foreign) is the one answer that can
+                # change: the feed can serve an empty box for a
+                # game whose real box carries players (Dec 15,
+                # 2026: Akron's box answered empty once, the
+                # verdict was stored as proven, and Buffalo's real
+                # 17-9 win at Akron was excluded from the season
+                # for good — GP 12). An empty-box verdict therefore
+                # falls through and is re-probed; the fresh answer
+                # replaces the record below. This also clears any
+                # empty-box verdict already sitting in the
+                # production store on the first build after the
+                # deploy that carries this rule — the store file
+                # itself needs no surgery.
                 saw_answer = True
                 if rec.get("joined"):
                     saw_joined = True
@@ -2903,6 +3021,17 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return [{"stats": _with_td(st)} for _gid, st in per_game]
 
     def _fetch_pregame(self, game, meta):
+        # The leaders header below prints game[side] copied at
+        # build time, and this build can run before the slate
+        # dict's own correction landed (a first view in a deploy's
+        # warm-up, before any odds or snapshot gave the game its
+        # tier evidence): the page header re-renders from the live
+        # dict and read "Buffalo" while the cached leaders block
+        # kept the feed's "Buffalo State" for its whole cache life
+        # (Dec 15, 2026). Run the same correction the header path
+        # runs — same rule, same function — before any name is
+        # copied out of the dict.
+        self._correct_merged_name(game, meta)
         degraded = {}
 
         def build_team(side):
@@ -3858,10 +3987,10 @@ class AllSportsProvider:
                 return g
         return None
 
-    def hawks_edge(self, games, limit=None):
+    def hawks_edge(self, games, limit=None, windows=None):
         """The daily mismatch board over normalized game dicts
         (see build_hawks_edge)."""
-        return build_hawks_edge(games, limit)
+        return build_hawks_edge(games, limit, windows)
 
     def warm_games(self, game_ids, deadline_s=2.0, players=False):
         """Best-effort parallel warm of game detail layers under
