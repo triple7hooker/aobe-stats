@@ -1724,6 +1724,11 @@ class RealProviderMixin:
     # last night the warm crawl plus three deploy restarts ate
     # the day and the boards stood empty the next morning.
     WARM_BUDGET_CEILING = 5500
+    # API-Basketball is on the Ultra plan (Dec 16, 2026), so its
+    # warmer ceiling scales with the plan: a 100+-game college
+    # Saturday needs far more than 5,500 warm requests to fill the
+    # boards, and the 70,000-request daily guard still caps the day.
+    BASKETBALL_WARM_BUDGET_CEILING = 50000
 
     def _init_real(self):
         self._clients = {}
@@ -1773,8 +1778,18 @@ class RealProviderMixin:
 
     def _client(self, name, base):
         if name not in self._clients:
+            daily_budget = apisports.DAILY_BUDGET
+            warm_ceiling = self.WARM_BUDGET_CEILING
+            if name == "basketball":
+                # Ultra plan (Dec 16, 2026): 75,000 vendor requests
+                # a day. The Pro-sized guard and warmer ceiling
+                # would starve the basketball boards exactly as if
+                # the plan had never been upgraded.
+                daily_budget = apisports.BASKETBALL_DAILY_BUDGET
+                warm_ceiling = self.BASKETBALL_WARM_BUDGET_CEILING
             self._clients[name] = apisports.ApiSportsClient(
-                name, base, self.api_key)
+                name, base, self.api_key, daily_budget=daily_budget,
+                warm_ceiling=warm_ceiling)
         return self._clients[name]
 
     # -- hooks, implemented per family --------------------------------
@@ -2011,12 +2026,18 @@ class RealProviderMixin:
     # -- live-game detail warmer ------------------------------------
     def _warm_budget_ok(self):
         """True while every API client this provider has opened is
-        below the warmer's daily ceiling (see WARM_BUDGET_CEILING).
-        A client that cannot answer counts as fine — the budget
-        guard inside the client remains the hard stop."""
+        below the warmer's daily ceiling for that client (its
+        warm_ceiling, set at construction; WARM_BUDGET_CEILING when
+        the client carries none — basketball's Ultra-plan ceiling
+        is BASKETBALL_WARM_BUDGET_CEILING). A client that cannot
+        answer counts as fine — the budget guard inside the client
+        remains the hard stop."""
         for client in (getattr(self, "_clients", None) or {}).values():
             try:
-                if client.requests_today() >= self.WARM_BUDGET_CEILING:
+                ceiling = getattr(client, "warm_ceiling", None)
+                if ceiling is None:
+                    ceiling = self.WARM_BUDGET_CEILING
+                if client.requests_today() >= ceiling:
                     return False
             except Exception:
                 pass

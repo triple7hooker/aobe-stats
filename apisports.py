@@ -120,6 +120,10 @@ TTL_INJURIES = 900     # injuries (15 min)
 TTL_PLAYERS = 900      # player logs / season stats (15 min)
 
 DAILY_BUDGET = 7000    # Pro plan allows 7,500/day per API; keep a margin
+BASKETBALL_DAILY_BUDGET = 70000  # API-Basketball moved to the Ultra
+                       # plan Dec 16, 2026 (75,000/day at the vendor);
+                       # same margin logic as DAILY_BUDGET. Football
+                       # and MMA stay on Pro and keep DAILY_BUDGET.
 HTTP_TIMEOUT = 6       # seconds
 
 
@@ -227,11 +231,16 @@ class ApiSportsClient:
     the envelope. Callers treat None as "fall back / leave unchanged".
     """
 
-    def __init__(self, name, base, api_key, daily_budget=DAILY_BUDGET):
+    def __init__(self, name, base, api_key, daily_budget=DAILY_BUDGET,
+                 warm_ceiling=None):
         self.name = name
         self.base = base.rstrip("/")
         self.api_key = api_key
         self.daily_budget = daily_budget
+        # The provider warmer's per-client spending ceiling for the
+        # vendor day (see RealProviderMixin.WARM_BUDGET_CEILING in
+        # provider.py); None means the provider's default applies.
+        self.warm_ceiling = warm_ceiling
         self._cache = {}   # (path, params-key) -> (expires_epoch, response)
         # "YYYY-MM-DD" (UTC) -> requests made. The vendor's daily
         # quota resets at 00:00 UTC, so the guard counts the
