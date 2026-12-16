@@ -324,6 +324,10 @@ def _db():
         "count INTEGER NOT NULL DEFAULT 0, "
         "PRIMARY KEY (day, page))")
     conn.execute(
+        "CREATE TABLE IF NOT EXISTS store_taps ("
+        "day TEXT PRIMARY KEY, "
+        "count INTEGER NOT NULL DEFAULT 0)")
+    conn.execute(
         "CREATE TABLE IF NOT EXISTS slip_items ("
         "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, "
         "created_at TEXT NOT NULL, label TEXT NOT NULL, "
@@ -468,6 +472,8 @@ def admin_backup():
         "users": [dict(r) for r in conn.execute("SELECT * FROM users")],
         "sessions": [dict(r) for r in conn.execute("SELECT * FROM sessions")],
         "visits": [dict(r) for r in conn.execute("SELECT * FROM visits")],
+        "store_taps": [dict(r) for r in
+                       conn.execute("SELECT * FROM store_taps")],
         "slip_items": [dict(r) for r in conn.execute("SELECT * FROM slip_items")],
     }
     conn.close()
@@ -497,6 +503,10 @@ def admin_restore():
         conn.execute(
             "INSERT OR IGNORE INTO visits (day, page, count) "
             "VALUES (?, ?, ?)", (r["day"], r["page"], r.get("count", 0)))
+    for r in data.get("store_taps", []):
+        conn.execute(
+            "INSERT OR IGNORE INTO store_taps (day, count) "
+            "VALUES (?, ?)", (r["day"], r.get("count", 0)))
     for r in data.get("slip_items", []):
         conn.execute(
             "INSERT OR IGNORE INTO slip_items "
@@ -584,6 +594,52 @@ def _count_visit(response):
     return response
 
 
+# ---------------------------------------------------------------------------
+# Store tap counter — counts only, never people.
+#
+# Dec 16, 2026 (Randy's ask: can we see stops in the store from the
+# site?): every store-block link routes through /go/store/<key>
+# first, so a tap is counted before the visitor lands on Printify.
+# The map below is the ONLY set of redirect targets — the URL never
+# comes from the request, so there is no open redirect; an unknown
+# key is a 404. One row per Denver day in store_taps, the same
+# durable pattern as visits (survives restarts and deploys).
+# Counting must never strand a shopper: any error is swallowed and
+# the redirect still goes out. No IPs, no visitor details.
+# ---------------------------------------------------------------------------
+
+_STORE_BASE = "https://the-standard-athletics.printify.me"
+_STORE_LINKS = {
+    "home": _STORE_BASE,
+    "hoodie": _STORE_BASE + "/product/35984089",
+    "badge": _STORE_BASE + "/product/36158538",
+    "mug": _STORE_BASE + "/product/33136715",
+}
+
+
+def _count_store_tap():
+    try:
+        day = datetime.now(DENVER).strftime("%Y-%m-%d")
+        conn = _db()
+        conn.execute(
+            "INSERT INTO store_taps (day, count) VALUES (?, 1) "
+            "ON CONFLICT(day) DO UPDATE SET count = count + 1",
+            (day,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+@app.route("/go/store/<key>")
+def store_go(key):
+    target = _STORE_LINKS.get(key)
+    if target is None:
+        abort(404)
+    _count_store_tap()
+    return redirect(target, code=302)
+
+
 @app.route("/admin/stats")
 def admin_stats():
     if not _admin_ok(request.args.get("key", "")):
@@ -595,6 +651,11 @@ def admin_stats():
             "SELECT day, page, count FROM visits WHERE day >= ?",
             ((today - timedelta(days=13)).isoformat(),)):
         by_day.setdefault(r["day"], {})[r["page"]] = r["count"]
+    store_by_day = {}
+    for r in conn.execute(
+            "SELECT day, count FROM store_taps WHERE day >= ?",
+            ((today - timedelta(days=13)).isoformat(),)):
+        store_by_day[r["day"]] = r["count"]
     all_time = conn.execute(
         "SELECT COALESCE(SUM(count), 0) AS t FROM visits").fetchone()["t"]
     conn.close()
@@ -603,11 +664,13 @@ def admin_stats():
         d = (today - timedelta(days=i)).isoformat()
         counts = by_day.get(d, {})
         days.append({"day": d, "counts": counts,
+                     "store": store_by_day.get(d, 0),
                      "total": sum(counts.get(p, 0) for p in _VISIT_PAGES)})
     today_counts = by_day.get(today.isoformat(), {})
     return render_template_string(
         ADMIN_STATS, days=days, today=today.isoformat(),
         today_counts=today_counts, today_total=days[0]["total"],
+        today_store=store_by_day.get(today.isoformat(), 0),
         all_time=all_time)
 
 
@@ -2220,7 +2283,7 @@ FOOTER = """
     <p style="font-size:17px; color:#ffffff; margin:0;">We take care of it fast.</p>
   </div>
   <p style="text-align:center; font-weight:800; letter-spacing:.08em; color:#0a7cff; margin-bottom:10px;">HAWKS DON'T GUESS. THEY SEE.</p>
-  <p style="text-align:center; margin-bottom:10px;"><a href="https://the-standard-athletics.printify.me" target="_blank" rel="noopener" style="color:#0a7cff; font-weight:900; font-size:17px; letter-spacing:.04em;">AOBE STATS GEAR — CUPS, HATS &amp; SHIRTS</a></p>
+  <p style="text-align:center; margin-bottom:10px;"><a href="{{ url_for('store_go', key='home') }}" target="_blank" rel="noopener" style="color:#0a7cff; font-weight:900; font-size:17px; letter-spacing:.04em;">AOBE STATS GEAR — CUPS, HATS &amp; SHIRTS</a></p>
   <div class="sponsorcredit">
     <img src="{{ url_for('static', filename='aobe-inc-logo.png') }}" alt="AOBE Inc.">
     <div class="sponsortext">Sponsored by AOBE Inc.</div>
@@ -2240,12 +2303,12 @@ STORE_AD = """
   <p style="color:#ffc933; font-weight:900; letter-spacing:.22em; font-size:13px; margin:0 0 4px;">THE AOBE STORE</p>
   <p style="color:#ffffff; font-weight:900; font-size:34px; margin:0 0 14px; letter-spacing:.02em;">GEAR UP.</p>
   <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:14px;">
-    <a href="https://the-standard-athletics.printify.me/product/35984089" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-hoodie.jpg') }}" alt="AOBE Stats hoodie" style="width:100%; border-radius:10px; display:block;"></a>
-    <a href="https://the-standard-athletics.printify.me/product/36158538" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-badge.jpg') }}" alt="AOBE Publishing badge hoodie" style="width:100%; border-radius:10px; display:block;"></a>
-    <a href="https://the-standard-athletics.printify.me/product/33136715" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-mug.jpg') }}" alt="Fishing mug" style="width:100%; border-radius:10px; display:block;"></a>
+    <a href="{{ url_for('store_go', key='hoodie') }}" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-hoodie.jpg') }}" alt="AOBE Stats hoodie" style="width:100%; border-radius:10px; display:block;"></a>
+    <a href="{{ url_for('store_go', key='badge') }}" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-badge.jpg') }}" alt="AOBE Publishing badge hoodie" style="width:100%; border-radius:10px; display:block;"></a>
+    <a href="{{ url_for('store_go', key='mug') }}" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-mug.jpg') }}" alt="Fishing mug" style="width:100%; border-radius:10px; display:block;"></a>
   </div>
   <p style="color:#ffffff; font-size:16px; margin:0 0 14px;">Hoodies, tees, cups, hats and more — over 1,000 designs, printed when you order.</p>
-  <p style="margin:0;"><a href="https://the-standard-athletics.printify.me" target="_blank" rel="noopener" style="background:#ffc933; color:#16283f; font-weight:900; font-size:19px; padding:12px 30px; border-radius:10px; text-decoration:none; display:inline-block; letter-spacing:.03em;">SHOP THE STORE</a></p>
+  <p style="margin:0;"><a href="{{ url_for('store_go', key='home') }}" target="_blank" rel="noopener" style="background:#ffc933; color:#16283f; font-weight:900; font-size:19px; padding:12px 30px; border-radius:10px; text-decoration:none; display:inline-block; letter-spacing:.03em;">SHOP THE STORE</a></p>
 </div>
 """
 
@@ -3708,14 +3771,15 @@ ADMIN_STATS = """<!doctype html>
     <span>Pro page <b>{{ today_counts.get('pro', 0) }}</b></span></div>
   <div class="vals"><span>Props board <b>{{ today_counts.get('props', 0) }}</b></span>
     <span>Hawk's Edge <b>{{ today_counts.get('edge', 0) }}</b></span></div>
+  <div class="vals"><span>Store taps <b>{{ today_store }}</b></span></div>
   <div class="note">Today's total: {{ today_total }} · All-time total: {{ all_time }}</div>
 </div>
 <h3 class="block">Last 14 days</h3>
 <div class="logwrap">
 <table class="log">
-  <tr><th>Day</th><th>Home</th><th>Game</th><th>Player</th><th>Pro</th><th>Props</th><th>Edge</th><th>Total</th></tr>
+  <tr><th>Day</th><th>Home</th><th>Game</th><th>Player</th><th>Pro</th><th>Props</th><th>Edge</th><th>Store</th><th>Total</th></tr>
   {% for d in days %}
-  <tr><td>{{ d.day }}</td><td>{{ d.counts.get('home', 0) }}</td><td>{{ d.counts.get('game', 0) }}</td><td>{{ d.counts.get('player', 0) }}</td><td>{{ d.counts.get('pro', 0) }}</td><td>{{ d.counts.get('props', 0) }}</td><td>{{ d.counts.get('edge', 0) }}</td><td>{{ d.total }}</td></tr>
+  <tr><td>{{ d.day }}</td><td>{{ d.counts.get('home', 0) }}</td><td>{{ d.counts.get('game', 0) }}</td><td>{{ d.counts.get('player', 0) }}</td><td>{{ d.counts.get('pro', 0) }}</td><td>{{ d.counts.get('props', 0) }}</td><td>{{ d.counts.get('edge', 0) }}</td><td>{{ d.store }}</td><td>{{ d.total }}</td></tr>
   {% endfor %}
 </table>
 </div>
