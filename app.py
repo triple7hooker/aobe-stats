@@ -3778,18 +3778,19 @@ def robots_txt():
 
 _PROPS_FREE_COUNT = 10
 _EDGE_FREE_COUNT = 3
-# Games the Edge build warms before its deadline (live first, then
-# upcoming in slate order). 64 covers a full day across all four
-# leagues — Dec 15, 2026 ran 48 games, and with the old cap of 30
-# the games past it never got stats, so they could never reach the
-# board. The deadline keeps the page fast; stragglers keep building
-# in the background.
+# Was: the cap on games the Edge build warmed before its
+# deadline. The board build no longer warms anything (Dec 15,
+# 2026 night fix — the warm flood competed for the shared fetch
+# pool with the very builds the board needed, and the keeper /
+# warmer keep the layers warm off the request path), so the
+# constant is retired; the whole slate is read from cache.
 _EDGE_ENRICH_CAP = 64
-# The windows read in a board build gets the same bounded-wait
-# treatment as the enrich warm: whatever shells are ready join
-# this build, the rest join the next — the board never waits on
-# a slow layer (Dec 15, 2026).
-_EDGE_WINDOWS_DEADLINE_S = 1.0
+# Dec 15, 2026 (night): the windows read no longer carries a
+# deadline at all — it reads provider caches only (see
+# _build_edge_rows), which are dict lookups, so the whole slate
+# is read every build. The 1s deadline it replaces was the
+# board's starvation: it broke the gather after the first
+# unbuilt shell, two or three games in, every build, all night.
 
 # Hawk's Edge board cache (Dec 13, 2026 speed pass): building the
 # board pays the slate read plus a bounded enrich warm, which put
@@ -3813,36 +3814,51 @@ _edge_refreshing = False
 def _build_edge_rows():
     games = [g for g in provider.todays_games()
              if g["league"] in DATA_LEAGUES]
-    ordered = ([g for g in games if g["status"] == "live"]
-               + [g for g in games if g["status"] == "upcoming"])
-    try:
-        provider.warm_games([g["id"] for g in ordered[:_EDGE_ENRICH_CAP]],
-                            deadline_s=1.0)
-    except Exception:
-        pass
     # Season scoring windows (Dec 15, 2026 — the light-slate
-    # fix): the board also pools each game's Season scoring
-    # window from its pregame shell — the numbers its game page
-    # prints in the Team scoring table. The shells are cached
-    # layers the keeper keeps warm, so this is a read, not a
-    # crawl; a shell that has not landed yet simply contributes
-    # nothing this build and joins the next one.
+    # fix; rebuilt the same night after the live board stood
+    # empty through the live window). The first version read
+    # shells through the blocking pregame() under a 1s
+    # deadline, live games first, after flooding the shared
+    # fetch pool with a 64-game enrich warm: the first game
+    # without a built shell paid the full 2s layer wait, the
+    # deadline broke the gather two or three games in, and the
+    # only shells in the system all evening sat in different
+    # leagues, each pool too small to deal a row. The board
+    # build is now a pure read of provider caches, whole slate,
+    # no deadline and no warm flood (the keeper and the warmer
+    # do the building, off this path):
+    #   * a cached pregame shell's Season row first — it is the
+    #     game page's own number;
+    #   * else the game's light scoring window (the board's
+    #     own results-only build, kept warm by the warmer —
+    #     see provider.scoring_window);
+    #   * a game with neither is kicked so its light build
+    #     starts now and joins the next board build.
+    # Glance stats ride along on the slate dicts exactly as
+    # before, whenever enrichment has landed them.
     windows = {}
-    pregame = getattr(provider, "pregame", None)
-    if pregame is not None:
-        import time as _time
-        w_deadline = _time.time() + _EDGE_WINDOWS_DEADLINE_S
-        pool_order = (ordered
-                      + [g for g in games if g["status"] == "final"])
-        for g in pool_order[:_EDGE_ENRICH_CAP]:
-            if _time.time() > w_deadline:
-                break
+    shell_cached = getattr(provider, "pregame_cached", None)
+    window_cached = getattr(provider, "scoring_window_cached", None)
+    window_kick = getattr(provider, "scoring_window_kick", None)
+    for g in games:
+        w = None
+        if shell_cached is not None:
             try:
-                w = season_scoring(pregame(g["id"]))
+                w = season_scoring(shell_cached(g["id"]))
             except Exception:
                 w = None
-            if w:
-                windows[g["id"]] = w
+        if w is None and window_cached is not None:
+            try:
+                w = window_cached(g["id"])
+            except Exception:
+                w = None
+        if w:
+            windows[g["id"]] = w
+        elif window_kick is not None:
+            try:
+                window_kick(g["id"])
+            except Exception:
+                pass
     if windows:
         try:
             return provider.hawks_edge(games, windows=windows)

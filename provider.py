@@ -856,6 +856,23 @@ def _team_groups(players):
 #     carry still fill the board — same measure, same ranking.
 #   * Gaps under EDGE_MIN_GAP_PCT are noise, not mismatches,
 #     and never take a row.
+#
+# Dec 15, 2026 (night) — why the board still stood empty after
+# the light-slate fix, and what changed. The windows above were
+# gathered through the BLOCKING pregame() under a 1-second
+# deadline, live games first: the first game without a built
+# shell paid the full 2s layer wait, the deadline broke the
+# loop after two or three games, and the two shells that did
+# exist all evening sat in different leagues with pools too
+# small to deal a row. Worse, the full shell is the heaviest
+# build in the system, so during the live window most games
+# have no shell at all. Now the windows have their own light
+# build (RealProviderMixin.scoring_window: the team-form
+# results half only — no leaders, no season logs), the warmer
+# keeps it warm for the whole slate, and the board build reads
+# caches only (shell first — it is the game page's own number —
+# then the light window), kicking light builds for the games
+# it could not read. The board never waits on a build again.
 # ---------------------------------------------------------------------------
 
 EDGE_MIN_GAMES = 2      # games per league/label before a gap counts
@@ -1178,6 +1195,21 @@ class SportProvider:
                           "abbr": abbr, "leaders": leaders[:4],
                           "team_windows": None})
         return _pregame_shell(game, self.sport, teams)
+
+    # Hawk's Edge light scoring windows: the mock base has no
+    # team results to score from (see pregame above), so every
+    # surface reads as no window. RealProviderMixin overrides.
+    def scoring_window(self, game_id):
+        return None
+
+    def scoring_window_cached(self, game_id):
+        return None
+
+    def scoring_window_kick(self, game_id):
+        return None
+
+    def pregame_cached(self, game_id):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1708,6 +1740,18 @@ class RealProviderMixin:
         self._enrich_inflight = set()   # (game id, part) fetches out
         self._players_inflight = set()  # game ids, props build out
         self._pregame_inflight = set()  # game ids, pregame build out
+        self._scoring_cache = {}    # game id -> (epoch, window|None):
+        #                             the Hawk's Edge light season
+        #                             scoring windows (see
+        #                             scoring_window) — built from a
+        #                             results-only team form, never
+        #                             the full pregame crawl
+        self._scoring_ttl = {}      # game id -> cache seconds for
+        #                             the stored scoring build
+        self._scoring_degraded = {}  # game id -> True when the last
+        #                             scoring build's team form was
+        #                             decided on unprobed games
+        self._scoring_inflight = set()  # game ids, scoring build out
         self._slate_building = False
         self._slate_lock = threading.Lock()
 
@@ -1903,6 +1947,12 @@ class RealProviderMixin:
                     self.game(gid)
                     self.players_for_game(gid)
                     self.pregame(gid)
+                    # The Edge board's light windows ride the
+                    # same cadence (Dec 15, 2026): they are the
+                    # board's night-proof source, and this is
+                    # what keeps them warm for the whole slate
+                    # instead of only for games someone viewed.
+                    self.scoring_window(gid)
                 except Exception:
                     pass
                 self._warm_seen[gid] = time.time()
@@ -2153,6 +2203,126 @@ class RealProviderMixin:
             print(f"[aobe-stats] {self.sport} pregame fetch failed: "
                   f"{exc}", flush=True)
             return None
+
+    # -- Hawk's Edge light scoring windows --------------------------
+    # The board's Season scoring source, decoupled from the full
+    # pregame shell (Dec 15, 2026, night fix). The shell build is
+    # the heaviest build in the system — per team a scoped /games
+    # crawl, up to 40 box-score probes and eight player season
+    # logs — and under evening load it lands many minutes after
+    # the games it describes have tipped, so a board that reads
+    # shells has nothing to read for most of the night (verified
+    # live Dec 15: at 20:41 the only shells in the system were
+    # the two games worked by hand that day, in different
+    # leagues, and /edge stood empty with live games on). The
+    # board needs only four numbers per game — each side's
+    # season points for/against per game — so it gets its own
+    # build: the team-form RESULTS half only (the same scoped
+    # /games answer the shell build starts from, client-cached
+    # and shared with it), no leaders, no season logs. The
+    # warmer keeps these warm for the whole slate, and the board
+    # build itself only ever reads the cache (see app.py).
+
+    def _fetch_scoring_window(self, game, meta):
+        """Per-family hook: (away_pf, away_pa, home_pf, home_pa)
+        floats from a results-only team form, or None."""
+        return None
+
+    def _submit_scoring_build(self, g, meta):
+        game_id = g["id"]
+        fut = _FETCH_POOL.submit(self._fetch_scoring_window, g, meta)
+        self._scoring_inflight.add(game_id)
+
+        def _land(f, gid=game_id):
+            self._scoring_inflight.discard(gid)
+            try:
+                built = f.result()
+            except Exception as exc:  # a bug here starves one
+                # game's window, never the board or the page
+                print(f"[aobe-stats] {self.sport} scoring window "
+                      f"build failed: {exc}", flush=True)
+                built = None
+            self._scoring_ttl[gid] = (
+                self.DEGRADED_TTL_S
+                if self._scoring_degraded.pop(gid, False)
+                else TTL_PLAYERS)
+            self._scoring_cache[gid] = (time.time(), built)
+
+        fut.add_done_callback(_land)
+        return fut
+
+    def scoring_window(self, game_id):
+        """The game's light season scoring window, or None. Same
+        serve-stale contract as pregame(): a fresh cache entry
+        answers at once, a stale one answers while its refresh
+        builds behind it, and a first build is waited on for at
+        most LAYER_WAIT_S. Used by the warmer; the board build
+        itself reads scoring_window_cached and kicks the rest."""
+        if not self.api_key:
+            return None
+        self._ensure_slate()
+        meta = self._meta.get(game_id)
+        if meta is None:
+            return None
+        now = time.time()
+        cached = self._scoring_cache.get(game_id)
+        if cached and now - cached[0] < self._scoring_ttl.get(
+                game_id, TTL_PLAYERS):
+            return cached[1]
+        if game_id in self._scoring_inflight:
+            return cached[1] if cached else None
+        g = next((x for x in (self._slate or []) if x["id"] == game_id),
+                 None)
+        if g is None:
+            return None
+        fut = self._submit_scoring_build(g, meta)
+        if cached:
+            return cached[1]
+        try:
+            return fut.result(timeout=self.LAYER_WAIT_S)
+        except TimeoutError:
+            return None
+        except Exception as exc:
+            print(f"[aobe-stats] {self.sport} scoring window "
+                  f"build failed: {exc}", flush=True)
+            return None
+
+    def scoring_window_cached(self, game_id):
+        """Cache-only read for the Edge board build: the stored
+        window (fresh or stale) or None. Never submits, never
+        waits — the board is a ranking served inside the speed
+        rule, not a page that can pay a build."""
+        entry = self._scoring_cache.get(game_id)
+        return entry[1] if entry else None
+
+    def scoring_window_kick(self, game_id):
+        """Start the light build if this provider owns the game
+        and its window is missing or stale and not already
+        building; never waits. The board build calls this for
+        every game it could not read, so a cold window starts
+        filling without the board paying for it."""
+        if not self.api_key or game_id not in self._meta:
+            return
+        now = time.time()
+        cached = self._scoring_cache.get(game_id)
+        if cached and now - cached[0] < self._scoring_ttl.get(
+                game_id, TTL_PLAYERS):
+            return
+        if game_id in self._scoring_inflight:
+            return
+        self._ensure_slate()
+        g = next((x for x in (self._slate or []) if x["id"] == game_id),
+                 None)
+        if g is not None:
+            self._submit_scoring_build(g, self._meta[game_id])
+
+    def pregame_cached(self, game_id):
+        """Cache-only read of the full pregame shell (fresh or
+        stale) or None — the Edge board's preferred window source
+        when a shell has landed, since the shell's Season row is
+        the game page's own number. Never submits, never waits."""
+        entry = self._pregame_cache.get(game_id)
+        return entry[1] if entry else None
 
     def featured_props(self):
         if not self.api_key:
@@ -3076,6 +3246,37 @@ class FootballProvider(RealProviderMixin, SportProvider):
         self._pregame_degraded[game["id"]] = any(degraded.values())
         return _pregame_shell(game, "football", teams)
 
+    def _fetch_scoring_window(self, game, meta):
+        """Season scoring window for the Edge board from the
+        results half of _af_team_form — the full merged-record
+        machinery (scoped answer, box verdicts, the armed
+        filter), exactly as the shell build computes it; only
+        the leaders and their season logs are skipped, since
+        the board never reads them. A side the form cannot
+        describe keeps the whole game out, same as the shell."""
+        per_side = {}
+        degraded = False
+        for side in ("away", "home"):
+            tid = meta[f"{side}_id"]
+            if tid is None:
+                return None
+            results, _logs = self._af_team_form(
+                tid, meta,
+                team_name=self._feed_team_name(game, meta, side))
+            degraded = degraded or bool(
+                self._af_form_degraded.get(tid))
+            season = (team_windows(results) or {}).get("season")
+            if not season:
+                return None
+            pf = _stat_value(season.get("pf"))
+            pa = _stat_value(season.get("pa"))
+            if pf is None or pa is None:
+                return None
+            per_side[side] = (pf, pa)
+        self._scoring_degraded[game["id"]] = degraded
+        return (per_side["away"][0], per_side["away"][1],
+                per_side["home"][0], per_side["home"][1])
+
 
 class BasketballProvider(RealProviderMixin, SportProvider):
     sport = "basketball"
@@ -3687,6 +3888,69 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                         for g in sorted(by_game, reverse=True)]
         return None
 
+    # A full season's plausible finals count, by league: the NBA
+    # plays 82 plus playoffs; a college or WNBA season tops out
+    # in the low 40s. A deduped answer longer than this is not a
+    # season — it is a merged team record (the football feed's
+    # Buffalo case), and a results-only build must refuse it
+    # rather than average two schools together; the full shell
+    # build's box-probe exclusion is what sorts such a record
+    # out, and the board reads the shell when it lands.
+    _BB_MAX_PLAUSIBLE_FINALS = {12: 105}
+    _BB_MAX_PLAUSIBLE_FINALS_DEFAULT = 45
+
+    def _bb_team_results(self, team_id, meta, team_name=None):
+        """Results-only team form for the Edge board's light
+        windows: the same scoped, league-stamped finals groups
+        _bb_team_form builds from (_bb_finals_groups applies
+        _team_games_answer's competition scope and the
+        _row_league_matches stamp filter — the separators for a
+        foreign block from another competition), scored with
+        _finals_group_result, WITHOUT the box-score probes.
+        What the probes add in the full build is the exclusion
+        of a same-competition foreign block on positive box
+        evidence, plus the player logs; the board's season
+        scoring does not wait for either, and it prefers the
+        full shell's row whenever a shell has landed, so any
+        difference resolves toward the game page's own number.
+        An impossible season length refuses outright (see the
+        plausibility cap above) rather than posing as a rate."""
+        groups = self._bb_finals_groups(team_id, meta["season"],
+                                        meta.get("league_id"))
+        cap = self._BB_MAX_PLAUSIBLE_FINALS.get(
+            meta.get("league_id"),
+            self._BB_MAX_PLAUSIBLE_FINALS_DEFAULT)
+        if len(groups) > cap:
+            return []
+        results = []
+        for group in groups:
+            score = _finals_group_result(group, team_id, team_name)
+            if score is not None:
+                results.append(score)
+        return results
+
+    def _fetch_scoring_window(self, game, meta):
+        """Season scoring window for the Edge board from
+        _bb_team_results — see its docstring for what the light
+        path keeps and what it deliberately skips."""
+        per_side = {}
+        for side in ("away", "home"):
+            tid = meta[f"{side}_id"]
+            if tid is None:
+                return None
+            results = self._bb_team_results(
+                tid, meta, team_name=game[side])
+            season = (team_windows(results) or {}).get("season")
+            if not season:
+                return None
+            pf = _stat_value(season.get("pf"))
+            pa = _stat_value(season.get("pa"))
+            if pf is None or pa is None:
+                return None
+            per_side[side] = (pf, pa)
+        return (per_side["away"][0], per_side["away"][1],
+                per_side["home"][0], per_side["home"][1])
+
     def _fetch_pregame(self, game, meta):
         def build_team(side):
             tid = meta[f"{side}_id"]
@@ -3949,6 +4213,54 @@ class AllSportsProvider:
             return None
         fn = getattr(self.providers[g["sport"]], "pregame", None)
         return fn(game_id) if fn else None
+
+    def _cached_read(self, method, game_id):
+        """Cache-only read across the sport providers, for the
+        Edge board build: the provider that owns the game (its
+        id is in the provider's slate meta) answers first; any
+        other provider's cache is only a fallback. Never routes
+        through game() — that would pay an enrich wait, which is
+        exactly what the board build must not do."""
+        fallback = None
+        for sport in PROVIDER_SPORT_ORDER:
+            sp = self.providers[sport]
+            fn = getattr(sp, method, None)
+            if fn is None:
+                continue
+            try:
+                value = fn(game_id)
+            except Exception:
+                value = None
+            if value is None:
+                continue
+            if game_id in (getattr(sp, "_meta", None) or {}):
+                return value
+            if fallback is None:
+                fallback = value
+        return fallback
+
+    def pregame_cached(self, game_id):
+        """The game's cached pregame shell or None — cache-only,
+        no build triggered, no wait (see _cached_read)."""
+        return self._cached_read("pregame_cached", game_id)
+
+    def scoring_window_cached(self, game_id):
+        """The game's cached light scoring window or None —
+        cache-only (see _cached_read)."""
+        return self._cached_read("scoring_window_cached", game_id)
+
+    def scoring_window_kick(self, game_id):
+        """Ask whichever provider owns the game to start its
+        light scoring build if the window is missing; never
+        waits. Providers that do not own the game ignore it."""
+        for sport in PROVIDER_SPORT_ORDER:
+            fn = getattr(self.providers[sport],
+                         "scoring_window_kick", None)
+            if fn is not None:
+                try:
+                    fn(game_id)
+                except Exception:
+                    pass
 
     def player(self, slug):
         for sport in PROVIDER_SPORT_ORDER:
