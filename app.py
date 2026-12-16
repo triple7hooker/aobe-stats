@@ -2164,6 +2164,7 @@ HEADER = """
   <a class="{{ 'on' if request.path == '/edge' else '' }}" href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
   <a class="{{ 'on' if request.path in ('/slip', '/ticket') else '' }}" href="{{ url_for('slip_page') if viewer_pro else url_for('pro_page') }}">My Ticket</a>
   <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">{% if paywall_on %}Pro{% else %}Advertise{% endif %}</a>
+  <a class="{{ 'on' if request.path == '/sponsors' else '' }}" href="{{ url_for('sponsors_page') }}">Sponsors</a>
   <span class="footlogo"><img src="{{ url_for('static', filename='emblem-gold.png') }}" alt="AOBE"></span>
 </nav>
 <div class="acctbar">
@@ -3287,6 +3288,21 @@ PRO = """<!doctype html>
 </div>
 
 <div class="move" style="margin-top:14px">
+  <div class="ttl">What sponsors get</div>
+  <div class="note">
+    <ul>
+      <li>Every sponsor gets a place on our
+      <a href="{{ url_for('sponsors_page') }}" style="color:#0070f0; font-weight:800">Sponsors
+      page</a> — your name and your link, where every fan can see
+      who stands with AOBE Stats.</li>
+      <li>Your banner where the fans are: game pages are the
+      most-viewed pages on this site, so that is where sponsor
+      banners live.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="move" style="margin-top:14px">
   <div class="ttl">Start here</div>
   <div class="note">One email is the whole process:
   <b>{{ support_email }}</b>. Tell us who you are and what you want
@@ -3294,6 +3310,90 @@ PRO = """<!doctype html>
   straight prices. No fine print — one price does the deal.</div>
 </div>
 """ + FOOTER + """
+</div></body></html>
+"""
+
+# ---------------------------------------------------------------------------
+# Sponsors (Dec 15, 2026): the businesses standing with AOBE Stats.
+# Data-driven on purpose: when a real sponsor signs, add one entry
+# here — name, logo (a file in static/), one-line blurb, link — and
+# it shows on /sponsors. The list is EMPTY on purpose today: there
+# are no sponsors yet, and this site never invents one. The founding
+# spots below are what is for sale (prices live on /pro and are
+# locked: $49 Sideline / $99 Starter / $199 Featured / $349 Title,
+# per month — do not restate prices here).
+# ---------------------------------------------------------------------------
+SPONSORS = []
+
+FOUNDING_SPOTS = [
+    {"tier": "Founding Title Sponsor",
+     "blurb": "The top name on this page, and the top sponsor "
+              "spot on the whole site."},
+    {"tier": "Founding Featured Sponsor",
+     "blurb": "A big place on this page, and a banner fans see "
+              "every day."},
+    {"tier": "Founding Starter Sponsor",
+     "blurb": "Your name and your link on this page, in front of "
+              "real fans."},
+    {"tier": "Founding Sideline Sponsor",
+     "blurb": "A place on this page — one of the first names "
+              "fans will know."},
+]
+
+SPONSORS_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
+<title>Our Sponsors — AOBE Stats</title>
+<meta name="description" content="The businesses standing with AOBE Stats. Founding sponsor spots are open — be one of the first names here.">
+<link rel="canonical" href="https://aobestats.com/sponsors">
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Our Sponsors</h3>
+<div class="move">
+  <div class="note">These are the businesses standing with AOBE
+  Stats. Their support keeps every stat on this site free for
+  everybody. When you can, give them your business — and tell them
+  AOBE Stats sent you.</div>
+</div>
+{% if sponsors %}
+{% for s in sponsors %}
+<div class="move" style="margin-top:14px">
+  {% if s.logo %}<p style="text-align:center; margin:0 0 10px;"><img src="{{ url_for('static', filename=s.logo) }}" alt="{{ s.name }}" style="max-width:220px; width:100%; height:auto;"></p>{% endif %}
+  <div class="ttl" style="text-align:center;">{{ s.name }}</div>
+  <div class="note" style="text-align:center;">{{ s.blurb }}</div>
+  <p style="text-align:center; margin-top:12px;"><a class="probtn" href="{{ s.url }}" target="_blank" rel="noopener">Visit {{ s.name }}</a></p>
+</div>
+{% endfor %}
+{% else %}
+<div class="move" style="margin-top:14px">
+  <div class="ttl">Be the first name here</div>
+  <div class="note">This page is new, and it is empty on purpose —
+  we will not make up sponsors we do not have. The founding spots
+  below are open right now. The businesses that take them will be
+  the first names on this page, and fans remember who stood here
+  first.</div>
+</div>
+{% endif %}
+
+<h3 class="block">Founding spots — open now</h3>
+{% for spot in founding_spots %}
+<div class="adslot">
+  <p class="adslot-tag">OPEN SPOT</p>
+  <p style="font-weight:900; font-size:18px; color:#16283f; margin:0 0 4px;">{{ spot.tier }}</p>
+  <p class="adslot-pitch">{{ spot.blurb }} <b>This spot is open.</b></p>
+</div>
+{% endfor %}
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">Claim a founding spot</div>
+  <div class="note">See the spots and the straight prices on our
+  Advertise page. One price does the deal — no fine print.</div>
+  <a class="probtn big" href="{{ url_for('pro_page') }}">See spots &amp; prices</a>
+</div>
+""" + STORE_AD + FOOTER + """
 </div></body></html>
 """
 
@@ -3814,13 +3914,24 @@ def pro_page():
     return render_template_string(PRO)
 
 
+@app.route("/sponsors")
+def sponsors_page():
+    # The businesses standing with AOBE Stats, from the SPONSORS
+    # list in code (empty today — honestly empty, never invented),
+    # plus the founding spots that are open for sale.
+    return render_template_string(
+        SPONSORS_PAGE, sponsors=SPONSORS,
+        founding_spots=FOUNDING_SPOTS)
+
+
 @app.route("/sitemap.xml")
 def sitemap():
     """Every public page a search engine should know: the boards,
     the league boards, and today's game pages. Built from the live
     slate, so it never lists a game that is not there."""
     urls = [f"{SITE_URL}/", f"{SITE_URL}/props", f"{SITE_URL}/edge",
-            f"{SITE_URL}/pro"]
+            f"{SITE_URL}/pro", f"{SITE_URL}/sponsors",
+            f"{SITE_URL}/privacy"]
     for lg in DATA_LEAGUES:
         sport = LEAGUE_SPORT.get(lg)
         if sport:
