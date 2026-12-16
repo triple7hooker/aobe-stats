@@ -1093,6 +1093,94 @@ def _guard_mark(key):
     _guard_dirty.add(key)
 
 
+# ---------------------------------------------------------------------------
+# Durable upcoming-fixtures store (Dec 16, 2026 — the Tonight board).
+#
+# The slate itself lives in process memory: a restart, a deploy, or
+# a day whose fetch budget is already spent leaves the home board
+# with nothing at all, even when tonight's games are real and were
+# fetched hours earlier. Upcoming fixtures therefore also persist
+# in the SAME durable store as the guard state (guard_state table,
+# api = "__fixtures__", one row per sport family), written by the
+# background warmer while the budget is healthy. A restart or an
+# exhausted budget can then never blank the board: the home page's
+# Tonight fallback renders matchups + start times from these rows,
+# with season numbers only where the corrected pipeline has
+# already cached them. Rows carry the normalized game dict and its
+# slate meta (so a fixture's game page can be served too); payloads
+# are plain JSON of feed-derived values — never invented data.
+# Store failures are silent, exactly like the guard store: the
+# in-memory copy keeps serving and the next refresh retries.
+# ---------------------------------------------------------------------------
+
+FIXTURES_API = "__fixtures__"
+
+
+def save_fixtures(key, rows):
+    """Persist one sport family's upcoming fixtures (a list of
+    {"game": ..., "meta": ...} dicts) under `key`. Returns True
+    when the row landed in the durable store."""
+    if not _guard_store_configured():
+        return False
+    conn = None
+    try:
+        conn = _guard_connect()
+        if conn is None:
+            return False
+        conn.execute(_GUARD_TABLE_DDL)
+        conn.execute(
+            "INSERT OR REPLACE INTO guard_state "
+            "(api, game_id, payload, updated_at) VALUES (?, ?, ?, ?)",
+            (FIXTURES_API, str(key), json.dumps(rows or []),
+             time.time()))
+        conn.commit()
+        return True
+    except Exception as exc:
+        print(f"[aobe-stats] fixtures save failed "
+              f"({exc.__class__.__name__}); continuing in-memory",
+              flush=True)
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def load_fixtures(key):
+    """One sport family's persisted upcoming fixtures, or [] when
+    the store is unconfigured, the row is absent, or it cannot be
+    read (the caller then simply has no fallback board)."""
+    if not _guard_store_configured():
+        return []
+    conn = None
+    try:
+        conn = _guard_connect()
+        if conn is None:
+            return []
+        conn.execute(_GUARD_TABLE_DDL)
+        row = conn.execute(
+            "SELECT payload FROM guard_state "
+            "WHERE api = ? AND game_id = ?",
+            (FIXTURES_API, str(key))).fetchone()
+        if not row:
+            return []
+        rows = json.loads(row[0])
+        return rows if isinstance(rows, list) else []
+    except Exception as exc:
+        print(f"[aobe-stats] fixtures load failed "
+              f"({exc.__class__.__name__}); continuing in-memory",
+              flush=True)
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _reset_guard_state():
     """Drop every in-memory tracker (persisted rows are kept),
     so the next guard call rehydrates from the store. This is

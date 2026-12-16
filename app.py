@@ -2267,6 +2267,25 @@ HOME = """<!doctype html>
   </a>
   {% endfor %}
 {% endfor %}
+{% if tonight %}
+  <h2 class="league">{{ tonight.label }}</h2>
+  {% for block in tonight.leagues %}
+  <h3 class="league">{{ league_names[block.league] }}</h3>
+  {% for t in block.games %}
+  <a class="card" href="{{ url_for('game_page', game_id=t.id) }}">
+    <div class="row"><span class="team">{{ t.away }}</span></div>
+    <div class="row"><span class="team">{{ t.home }}</span></div>
+    <div class="meta">
+      <span>Upcoming · {{ t.time }} MT</span>
+    </div>
+    {% if t.numbers %}
+    <div class="meta"><span>{{ t.away }} — {{ t.numbers.away }}</span></div>
+    <div class="meta"><span>{{ t.home }} — {{ t.numbers.home }}</span></div>
+    {% endif %}
+  </a>
+  {% endfor %}
+  {% endfor %}
+{% endif %}
 <div class="adslot" data-ad-slot="home-1">
   <p class="adslot-tag">AD</p>
   <p class="adslot-pitch">This spot is open. Your banner could be
@@ -3698,6 +3717,103 @@ ADMIN_STATS = """<!doctype html>
 # Routes
 # ---------------------------------------------------------------------------
 
+def _tonight_numbers(game_id):
+    """Season scoring lines for one Tonight matchup, read ONLY
+    from the corrected pipeline's caches (the game page's own
+    pregame shell first, then the light scoring window — the same
+    order the Edge board reads). Returns {"away": "...", "home":
+    "..."} formatted lines, or None when neither cache holds the
+    game: the matchup then renders cleanly with no numbers rather
+    than waiting on — or inventing — a build."""
+    w = None
+    shell_cached = getattr(provider, "pregame_cached", None)
+    if shell_cached is not None:
+        try:
+            w = season_scoring(shell_cached(game_id))
+        except Exception:
+            w = None
+    if w is None:
+        window_cached = getattr(provider, "scoring_window_cached",
+                                None)
+        if window_cached is not None:
+            try:
+                w = window_cached(game_id)
+            except Exception:
+                w = None
+    if not w:
+        return None
+    apf, apa, hpf, hpa = w
+    return {
+        "away": f"{apf:.1f} scored · {apa:.1f} allowed per game",
+        "home": f"{hpf:.1f} scored · {hpa:.1f} allowed per game",
+    }
+
+
+def _tonight_board(sport="", league=""):
+    """The home page's empty-board fallback (Dec 16, 2026): when
+    no live or final games are on the board, show the persisted
+    upcoming fixtures — matchups + Denver start times, each
+    linking to its game page, season numbers only where the
+    corrected pipeline has already cached them. Today's remaining
+    games under a "Tonight" heading; when today has none left, the
+    next day that has games, labeled with its day and date. Pure
+    read of the durable fixtures — no fetch, no wait, and never a
+    score or a live label on a game that has not started. Returns
+    None when no fixtures are persisted (the page then renders its
+    clean empty state, exactly as before)."""
+    try:
+        fixtures = provider.upcoming_games()
+    except Exception:
+        return None
+    now = datetime.now(DENVER)
+    days = {}
+    for g in fixtures:
+        if g.get("league") not in DATA_LEAGUES:
+            continue
+        if sport and g.get("sport") != sport:
+            continue
+        if league and g.get("league") != league:
+            continue
+        ts = g.get("start_ts")
+        if not ts:
+            continue
+        try:
+            start = datetime.fromtimestamp(float(ts), tz=DENVER)
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+        if start <= now:
+            continue  # already tipped: never present as upcoming
+        days.setdefault(start.date(), []).append((start, g))
+    if not days:
+        return None
+    day = min(days)
+    entries = sorted(days[day], key=lambda p: p[0])
+    if day == now.date():
+        label = "Tonight"
+    elif day == (now + timedelta(days=1)).date():
+        label = f"Tomorrow — {day.strftime('%a %b %-d')}"
+    else:
+        label = day.strftime("%a %b %-d")
+    leagues = []
+    for start, g in entries:
+        entry = {
+            "id": g["id"], "league": g["league"],
+            "away": g["away"], "home": g["home"],
+            "time": start.strftime("%-I:%M %p"),
+            "numbers": _tonight_numbers(g["id"]),
+        }
+        for block in leagues:
+            if block["league"] == g["league"]:
+                block["games"].append(entry)
+                break
+        else:
+            leagues.append({"league": g["league"],
+                            "games": [entry]})
+    order = {name: i for i, name in enumerate(LEAGUE_ORDER)}
+    leagues.sort(key=lambda b: order.get(b["league"], 99))
+    return {"label": label, "leagues": leagues}
+
+
 @app.route("/")
 def home():
     games = provider.todays_games()
@@ -3790,6 +3906,13 @@ def home():
         leagues = [lg for lg in LEAGUE_ORDER if any(g["league"] == lg for g in view)]
     # Home is scores only (owner direction, Dec 13 2026 restructure):
     # no featured-props strip, no teasers — props live on /props.
+    # Empty board (Dec 16, 2026): fall back to the Tonight board —
+    # persisted upcoming matchups + start times — so a daytime
+    # visitor or a sponsor prospect never lands on a bare page.
+    # When games exist, this stays None and the page is unchanged.
+    tonight = None
+    if not view:
+        tonight = _tonight_board(sport=sport, league=league)
     canon = SITE_URL + "/"
     qs = []
     if sport:
@@ -3806,6 +3929,7 @@ def home():
         sport_items=sport_items,
         league_items=league_items,
         canonical=canon,
+        tonight=tonight,
     )
 
 

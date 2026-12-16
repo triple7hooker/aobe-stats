@@ -1763,6 +1763,13 @@ class RealProviderMixin:
         self._scoring_inflight = set()  # game ids, scoring build out
         self._slate_building = False
         self._slate_lock = threading.Lock()
+        self._fixtures = {}     # game id -> (game dict, meta) for
+        #                             upcoming games, merged from the
+        #                             slate builds and the durable
+        #                             fixtures store (Tonight board,
+        #                             Dec 16, 2026)
+        self._fixtures_loaded = False  # durable rows read this process
+        self._fixtures_refresh_at = 0.0  # epoch of last fixture crawl
 
     def _client(self, name, base):
         if name not in self._clients:
@@ -1771,7 +1778,7 @@ class RealProviderMixin:
         return self._clients[name]
 
     # -- hooks, implemented per family --------------------------------
-    def _fetch_slate(self):
+    def _fetch_slate(self, date_iso=None):
         raise NotImplementedError
 
     def _fetch_stats(self, game, meta):
@@ -1897,8 +1904,109 @@ class RealProviderMixin:
             self._slate, self._meta = built
             for g in self._slate:
                 self._apply_snapshots(g)
+            # Tonight board: today's upcoming games join the
+            # durable fixtures the moment a slate build lands
+            # them, and the throttled crawl behind keeps tomorrow's
+            # slate persisted too — so a restart or a spent budget
+            # can never blank the home board (Dec 16, 2026).
+            self._persist_upcoming(
+                [(g, self._meta.get(g["id"])) for g in self._slate
+                 if g["status"] == "upcoming"])
+            self._refresh_fixtures(now)
         self._slate_at = now
         self._maybe_warm_live()
+
+    # -- durable upcoming fixtures (Tonight board) -------------------
+    FIXTURE_REFRESH_S = 1800   # the today+tomorrow fixture crawl
+    #                            runs at most twice an hour, and only
+    #                            while the warmer's budget gate is open
+
+    def _persist_upcoming(self, pairs):
+        """Merge (game, meta) pairs into the in-memory fixtures
+        and write the whole set through to the durable store.
+        Games whose start has passed drop out — a fixture is only
+        a promise about a game that has not started."""
+        now = time.time()
+        changed = False
+        for g, m in pairs:
+            if g is None or m is None:
+                continue
+            ts = g.get("start_ts")
+            if ts is not None and float(ts) < now - 3600:
+                continue
+            if self._fixtures.get(g["id"]) != (g, m):
+                self._fixtures[g["id"]] = (g, m)
+                changed = True
+        stale = [gid for gid, (g, _m) in self._fixtures.items()
+                 if g.get("start_ts") is not None
+                 and float(g["start_ts"]) < now - 86400]
+        for gid in stale:
+            del self._fixtures[gid]
+            changed = True
+        if changed:
+            apisports.save_fixtures(
+                self.sport,
+                [{"game": g, "meta": m}
+                 for g, m in self._fixtures.values()])
+
+    def _load_fixtures(self):
+        """Read the durable fixtures into memory once per process
+        (a restart must find tonight's games already here)."""
+        if self._fixtures_loaded:
+            return
+        self._fixtures_loaded = True
+        for row in apisports.load_fixtures(self.sport):
+            try:
+                g, m = row.get("game"), row.get("meta")
+            except AttributeError:
+                continue
+            if g and m and g.get("id") is not None:
+                self._fixtures.setdefault(g["id"], (g, m))
+
+    def _refresh_fixtures(self, now):
+        """The background fixture crawl: fetch today + tomorrow
+        for this family and persist every upcoming game. Serving
+        app only (AOBE_WARM_LIVE, like the warmer), throttled, and
+        gated by the same daily-budget ceiling as the warmer —
+        fixture calls are one /games call per league per day, and
+        the client's own budget guard is the hard stop beneath
+        that. A failed day (budget spent) simply leaves the last
+        persisted fixtures standing."""
+        if not self.api_key or _allow_mock():
+            return
+        if os.environ.get("AOBE_WARM_LIVE") != "1":
+            return
+        if now - self._fixtures_refresh_at < self.FIXTURE_REFRESH_S:
+            return
+        if not self._warm_budget_ok():
+            return
+        self._fixtures_refresh_at = now
+        today = apisports.denver_today()
+        for offset in (0, 1):
+            day = (today + timedelta(days=offset)).isoformat()
+            try:
+                built = self._fetch_slate(day)
+            except Exception as exc:
+                print(f"[aobe-stats] {self.sport} fixture fetch "
+                      f"failed for {day}: {exc}", flush=True)
+                built = None
+            if not built:
+                continue
+            games, meta = built
+            self._persist_upcoming(
+                [(g, meta.get(g["id"])) for g in games
+                 if g["status"] == "upcoming"])
+
+    def upcoming_games(self):
+        """Persisted upcoming games for this family (copies, in
+        start order) — the Tonight board's source. Pure read of
+        memory + the durable store: no fetch, no wait."""
+        self._load_fixtures()
+        out = [dict(g) for g, _m in self._fixtures.values()
+               if g.get("status") == "upcoming"]
+        out.sort(key=lambda g: (g.get("start_ts") is None,
+                                g.get("start_ts") or 0))
+        return out
 
     # -- live-game detail warmer ------------------------------------
     def _warm_budget_ok(self):
@@ -2006,7 +2114,18 @@ class RealProviderMixin:
         g = next((x for x in (self._slate or []) if x["id"] == game_id),
                  None)
         if g is None:
-            return None
+            # Tonight board links must land: a persisted upcoming
+            # fixture (tomorrow's game, or today's game on a day
+            # the slate build failed) serves its page from the
+            # durable fixtures, with its meta registered so the
+            # normal enrichment path describes it.
+            self._load_fixtures()
+            pair = self._fixtures.get(game_id)
+            if pair is None:
+                return None
+            g, m = dict(pair[0]), pair[1]
+            self._meta.setdefault(game_id, m)
+            self._apply_snapshots(g)
         self._enrich(g)
         return g
 
@@ -2489,11 +2608,11 @@ class FootballProvider(RealProviderMixin, SportProvider):
         return any(_entry_side(e, join_game, meta) is not None
                    for e in entries)
 
-    def _fetch_slate(self):
+    def _fetch_slate(self, date_iso=None):
         client = self._af()
         games, meta = [], {}
         any_success = False
-        today = apisports.denver_today().isoformat()
+        today = date_iso or apisports.denver_today().isoformat()
         for league_name, league_id in self.AF_LEAGUES:
             raw = None
             for season in (apisports.current_season_year(),
@@ -3363,7 +3482,7 @@ class BasketballProvider(RealProviderMixin, SportProvider):
     def _bb(self):
         return self._client("basketball", self.api_base)
 
-    def _fetch_slate(self):
+    def _fetch_slate(self, date_iso=None):
         # Both leagues come from API-Basketball v1 on Denver's date
         # (the v1 "date" + "timezone" parameters do the day-slicing
         # server-side, exactly as the NCAA path always worked). Any
@@ -3371,7 +3490,7 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         # slate only — never the whole sport.
         games, meta = [], {}
         any_success = False
-        today = apisports.denver_today().isoformat()
+        today = date_iso or apisports.denver_today().isoformat()
         for league_name, league_id, code_table in self.BB_LEAGUES:
             raw = None
             seasons = self._bb_seasons(league_name)
@@ -4216,6 +4335,22 @@ class AllSportsProvider:
         games = []
         for sport in PROVIDER_SPORT_ORDER:
             games.extend(self.providers[sport].todays_games())
+        return games
+
+    def upcoming_games(self):
+        """Persisted upcoming fixtures across the real families
+        (Tonight board) — cache/store reads only, never a fetch."""
+        games = []
+        for sport in PROVIDER_SPORT_ORDER:
+            fn = getattr(self.providers[sport], "upcoming_games",
+                         None)
+            if fn is not None:
+                try:
+                    games.extend(fn())
+                except Exception:
+                    pass
+        games.sort(key=lambda g: (g.get("start_ts") is None,
+                                  g.get("start_ts") or 0))
         return games
 
     def game(self, game_id):
