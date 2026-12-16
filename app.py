@@ -57,6 +57,7 @@ MAINTENANCE_PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>AOBE Stats — Back Momentarily</title>
 <style>
   body { margin: 0; min-height: 100vh; display: flex; align-items: center;
@@ -2241,6 +2242,7 @@ HOME = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 {% if games | selectattr('status', 'equalto', 'live') | list %}<meta http-equiv="refresh" content="15">{% endif %}
 <title>AOBE Stats — Educated bets, not educated guesses.</title>
 <meta name="description" content="Live scores, team stats, player props and Hawk's Edge mismatches for NFL, college football, NBA and college basketball. Free for everybody — no paywall.">
@@ -2279,6 +2281,7 @@ SOON = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>{{ soon.title }} — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -2309,6 +2312,7 @@ UFC_PAGE = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <meta http-equiv="refresh" content="15">
 <title>{{ event.name }} — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -2366,6 +2370,7 @@ FIGHT_PAGE = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 {% if fight.bout.status == 'live' %}<meta http-equiv="refresh" content="15">{% endif %}
 <title>{{ fight.bout.a }} vs {{ fight.bout.b }} — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -2438,6 +2443,7 @@ GAME = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>{{ g.away }} vs {{ g.home }}: Live Score, Team Stats & Line — AOBE Stats</title>
 <meta name="description" content="{{ meta_desc }}">
 <link rel="canonical" href="https://aobestats.com/game/{{ g.id }}">
@@ -2750,6 +2756,7 @@ PLAYER = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>{{ p.name }} — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -2834,6 +2841,7 @@ PROPS = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>Player Props Board — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -2901,6 +2909,7 @@ PROPS_TEAM = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>{{ grp.team }} props — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -2943,6 +2952,7 @@ EDGE = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 {% if rows | selectattr('status', 'equalto', 'live') | list %}<meta http-equiv="refresh" content="30">{% endif %}
 <title>Hawk's Edge — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -2996,6 +3006,7 @@ ACCOUNT = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>Your account — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -3062,6 +3073,7 @@ PRO_LEGACY = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>Go Pro — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -3210,6 +3222,7 @@ PRO = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>Advertise on AOBE Stats — Sponsors & Partners</title>
 <meta name="description" content="Put your brand in front of real sports fans. AOBE Stats is free for everybody — sponsors and affiliate partners keep it that way.">
 <link rel="canonical" href="https://aobestats.com/pro">
@@ -3279,12 +3292,77 @@ PRO = """<!doctype html>
 </div></body></html>
 """
 
+PRIVACY = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
+<title>Privacy Policy — AOBE Stats</title>
+<meta name="description" content="What AOBE Stats collects, why, and what we never do with it — in plain words.">
+<link rel="canonical" href="https://aobestats.com/privacy">
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Privacy Policy</h3>
+<div class="move">
+  <div class="note">Plain words, no fine print. This page says what
+  AOBE Stats collects, why we collect it, and what we never do with
+  it. Last updated December 15, 2026.</div>
+</div>
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">What we collect</div>
+  <div class="note">
+    <ul>
+      <li>Your email address, if you make an account. That is how
+      you sign in.</li>
+      <li>Your password, stored scrambled. We cannot read it.</li>
+      <li>Visit counts. We count which pages fans open, and how
+      many, so we know what is working and what is not.</li>
+      <li>If you email us, we keep that email so we can answer
+      you.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">Cookies</div>
+  <div class="note">Cookies here do two jobs: keep you signed in,
+  and keep the site working right. Nothing else. We do not use
+  cookies to follow you around other sites.</div>
+</div>
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">What we never do</div>
+  <div class="note">
+    <ul>
+      <li>We never sell your personal information. Not to anyone,
+      not ever.</li>
+      <li>We do not take bets. AOBE Stats is not a sportsbook.</li>
+      <li>The site is free, and we do not take payments on it. No
+      card numbers and no bank details — we never see them and
+      never store them.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">Your choices</div>
+  <div class="note">Want your account and your information deleted?
+  Email us at <b>{{ support_email }}</b> and we will take care of
+  it. Questions about this page? Same email — we answer fast.</div>
+</div>
+""" + FOOTER + """
+</div></body></html>
+"""
+
 SLIP = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 {% if any_live %}<meta http-equiv="refresh" content="30">{% endif %}
 <title>My Ticket — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
@@ -3390,6 +3468,7 @@ LOGIN = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>Sign in — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -3417,6 +3496,7 @@ SIGNUP = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>Create free account — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -3448,6 +3528,7 @@ ADMIN_STATS = """<!doctype html>
 <meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
 <title>Visit counts — AOBE Stats admin</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
@@ -3763,6 +3844,54 @@ def robots_txt():
         f"Sitemap: {SITE_URL}/sitemap.xml\n")
     resp.headers["Content-Type"] = "text/plain"
     return resp
+
+
+@app.route("/manifest.json")
+def manifest():
+    """Web app manifest for the Android app (TWA) build. The
+    background color is the app icon's own electric blue, so the
+    launch screen and the icon match; the theme color is the
+    site's primary electric blue (#0090f0)."""
+    body = {
+        "name": "AOBE Stats",
+        "short_name": "AOBE Stats",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#007ad6",
+        "theme_color": "#0090f0",
+        "icons": [
+            {"src": "/static/icon-192.png", "sizes": "192x192",
+             "type": "image/png", "purpose": "any"},
+            {"src": "/static/icon-512.png", "sizes": "512x512",
+             "type": "image/png", "purpose": "any"},
+        ],
+    }
+    resp = make_response(json.dumps(body, indent=2))
+    resp.headers["Content-Type"] = "application/manifest+json"
+    return resp
+
+
+@app.route("/.well-known/assetlinks.json")
+def assetlinks():
+    """Digital Asset Links for the Android app (TWA): proves the
+    app and this site belong together, so the app opens full
+    screen with no browser bar. The contents live in
+    data/assetlinks.json so the Play signing fingerprint can be
+    filled in later without a code change."""
+    path = os.path.join(app.root_path, "data", "assetlinks.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            body = fh.read()
+    except OSError:
+        abort(404)
+    resp = make_response(body)
+    resp.headers["Content-Type"] = "application/json"
+    return resp
+
+
+@app.route("/privacy")
+def privacy_page():
+    return render_template_string(PRIVACY)
 
 
 # ---------------------------------------------------------------------------
