@@ -3298,7 +3298,32 @@ PRO = """<!doctype html>
       <li>Your banner where the fans are: game pages are the
       most-viewed pages on this site, so that is where sponsor
       banners live.</li>
+      <li>The biggest spot of all: <b>the Whole Page</b> — one
+      page on this site that belongs to your business alone. Your
+      name at the top, your story, your offers, your links. Nobody
+      else on it.</li>
     </ul>
+  </div>
+</div>
+
+<div class="move" style="margin-top:14px">
+  <div class="ttl">Prices — plain and simple</div>
+  <div class="note">
+    <ul>
+      <li><b>Sideline — $49 a month.</b> Your banner in the
+      rotation on game pages.</li>
+      <li><b>Starter — $99 a month.</b> A banner, plus your name
+      on our Sponsors page.</li>
+      <li><b>Featured — $199 a month.</b> A bigger banner that
+      shows more often, home page included.</li>
+      <li><b>Title Sponsor — $349 a month.</b> The top spot on
+      the site, first position everywhere banners run.</li>
+      <li><b>The Whole Page — $499 a month.</b> An entire page
+      that is yours alone.</li>
+    </ul>
+    <p>One price does the deal. No fine print. Spots are sold by
+    the season — three months to start, then month to month, and
+    you can stop with 30 days' notice.</p>
   </div>
 </div>
 
@@ -3320,12 +3345,15 @@ PRO = """<!doctype html>
 # it shows on /sponsors. The list is EMPTY on purpose today: there
 # are no sponsors yet, and this site never invents one. The founding
 # spots below are what is for sale (prices live on /pro and are
-# locked: $49 Sideline / $99 Starter / $199 Featured / $349 Title,
-# per month — do not restate prices here).
+# locked: $49 Sideline / $99 Starter / $199 Featured / $349 Title /
+# $499 Whole Page, per month — do not restate prices here).
 # ---------------------------------------------------------------------------
 SPONSORS = []
 
 FOUNDING_SPOTS = [
+    {"tier": "Founding Whole Page Sponsor",
+     "blurb": "An entire page on this site that belongs to your "
+              "business alone — your name, your story, your offers."},
     {"tier": "Founding Title Sponsor",
      "blurb": "The top name on this page, and the top sponsor "
               "spot on the whole site."},
