@@ -1628,7 +1628,19 @@ def movement(game):
 
 
 def card_line(game):
-    return f"{fmt_spread(game, game['spread_now'])} · O/U {game['total_now']:g}"
+    """The home-card line. A game whose odds have not landed yet
+    carries spread/total 0.0 defaults — printing those reads as a
+    real pick'em with a total of zero, which misleads. Say plainly
+    that the line is not posted yet; show whichever half is real
+    when only one half has landed. A true pick'em (spread 0 with a
+    real total) still prints PK."""
+    spread = game.get("spread_now") or 0
+    total = game.get("total_now") or 0
+    if total:
+        return f"{fmt_spread(game, spread)} · O/U {total:g}"
+    if spread:
+        return fmt_spread(game, spread)
+    return "Line not posted yet"
 
 
 # ---------------------------------------------------------------------------
