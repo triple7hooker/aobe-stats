@@ -2329,6 +2329,7 @@ UFC_PAGE = """<!doctype html>
     <span>Main Card 7:00 PM MST</span>
   </div>
 </section>
+""" + STORE_AD + """
 <div class="ufc-cover">{{ event.coverage }}
   <a href="{{ url_for('pro_page') }}">See AOBE Stats Pro →</a></div>
 {% for section in event.sections %}
@@ -2385,6 +2386,7 @@ FIGHT_PAGE = """<!doctype html>
   <div class="ufc-name">{{ fight.bout.a }} vs {{ fight.bout.b }}</div>
   <div class="ufc-venue">{{ fight.bout.division }} · {{ fight.section.time }} · {{ fight.event.date_label }}</div>
 </section>
+""" + STORE_AD + """
 <div class="fightsec">
   <div class="fight-meta">
     {% if fight.bout.status == 'live' %}
@@ -2478,7 +2480,7 @@ GAME = """<!doctype html>
     </div>
   </div>
 </div>
-
+""" + STORE_AD + """
 {% if g.total_now %}
 <div class="linestrip">
   <div class="linecell">
@@ -2780,7 +2782,7 @@ PLAYER = """<!doctype html>
   </div>
   <div class="seaslab">Season averages</div>
 </div>
-
+""" + STORE_AD + """
 <h3 class="block" id="props">Prop hit rates</h3>
 {% for prop in p.props %}
 <div class="move">
@@ -2852,6 +2854,7 @@ PROPS = """<!doctype html>
 <p class="factnote" style="margin-bottom:14px">Every player prop on
 today's board, ranked by how often the player has beaten the line in
 his last 10 games. Past results — facts, not a prediction.</p>
+""" + STORE_AD + """
 {% if entries %}
 {% for e in entries %}
 <div class="propcard">
@@ -2923,6 +2926,7 @@ PROPS_TEAM = """<!doctype html>
 <p class="factnote" style="margin-bottom:14px">{{ grp.league }} ·
 {{ grp.matchup }} tonight. Pick a player for his full page — hit
 rates, last-10 log, and the matchup.</p>
+""" + STORE_AD + """
 {% for p in grp.players %}
 <div class="propcard">
   <div class="proprow"><a class="pname" href="{{ url_for('player_page', slug=p.slug) }}">{{ p.name }}</a>
@@ -2965,6 +2969,7 @@ EDGE = """<!doctype html>
 between a team's number and its league's average — the same numbers
 on the game pages, ranked. Facts about games and season rates,
 not picks and not a promise.</p>
+""" + STORE_AD + """
 {% if rows %}
 {% for r in rows %}
 <a class="card" href="{{ url_for('game_page', game_id=r.game_id) }}">
@@ -3237,7 +3242,7 @@ PRO = """<!doctype html>
   no paywall, no card, no sign-in needed to read it. Sponsors and
   partners are how it stays that way.</div>
 </div>
-
+""" + STORE_AD + """
 <div class="move" style="margin-top:14px">
   <div class="ttl">Who you reach</div>
   <div class="note">Real fans checking real numbers before they bet —
@@ -3373,6 +3378,7 @@ SLIP = """<!doctype html>
 <p class="factnote" style="margin-bottom:14px">My Ticket — your planning
 ticket. AOBE Stats doesn't take bets; build your parlay here, then copy
 it into your sportsbook app.</p>
+""" + STORE_AD + """
 {% if viewer_pro %}
 <p class="factnote" style="margin-bottom:14px">Tap <b>OVER</b> or
 <b>UNDER</b> on any player to add a leg. This ticket is for planning —
@@ -3886,6 +3892,18 @@ def assetlinks():
         abort(404)
     resp = make_response(body)
     resp.headers["Content-Type"] = "application/json"
+    return resp
+
+
+@app.route("/google5f7637d7ef94e813.html")
+def google_site_verification():
+    """Google Search Console ownership verification file. Google
+    checks this exact path and body to prove aobestats.com belongs
+    to Randy's Google account. Do not remove: Search Console must
+    stay verified."""
+    resp = make_response(
+        "google-site-verification: google5f7637d7ef94e813.html")
+    resp.headers["Content-Type"] = "text/html; charset=utf-8"
     return resp
 
 
