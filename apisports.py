@@ -80,6 +80,7 @@ live key; each is also flagged at its call site):
   and return None/{} when the labels do not match.
 """
 
+import collections
 import json
 import os
 import re
@@ -125,6 +126,30 @@ BASKETBALL_DAILY_BUDGET = 70000  # API-Basketball moved to the Ultra
                        # same margin logic as DAILY_BUDGET. Football
                        # and MMA stay on Pro and keep DAILY_BUDGET.
 HTTP_TIMEOUT = 6       # seconds
+
+# Outbound pacing (Dec 16, 2026): the vendor also enforces a
+# PER-MINUTE rate limit, and the daily budgets above say nothing
+# about bursts. The warmer's parallel chains (a 12-thread fetch
+# pool, per-player history crawls fanned out 10 at a time) fired
+# hundreds of requests inside a minute, the vendor answered with
+# rate-limit failures, and the failed builds came back empty —
+# boards starved while the day's budget sat mostly unspent.
+# Every client therefore paces its request STARTS through a
+# rolling-window limiter with the vendor's own semantics: at
+# most PACE_RATE_PER_MIN starts inside any PACE_WINDOW_S-second
+# window. A single page build or slate crawl (tens of calls)
+# still fires at full parallel speed; only a sustained crawl
+# feels the cap. Both knobs are env-tunable for the day a plan's
+# documented per-minute limit is known exactly.
+PACE_RATE_PER_MIN = 100
+PACE_WINDOW_S = 60.0
+
+
+def _pace_env(name, default):
+    try:
+        return float(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return float(default)
 
 
 def live_slate_ttl(live_leagues):
@@ -259,6 +284,16 @@ class ApiSportsClient:
         self._budget_saved = 0       # count last written to the store
         self._budget_save_at = 0.0   # epoch of the last store write
         self._key_locks = {}  # cache key -> Lock serializing twin fetches
+        # Rolling-window pacing state (see PACE_RATE_PER_MIN
+        # above): the monotonic start times of this client's
+        # recent fetches, pruned to the window on every take.
+        # A limit of 0 disables pacing.
+        self._pace_limit = _pace_env(
+            "AOBE_API_RATE_PER_MIN", PACE_RATE_PER_MIN)
+        self._pace_window = _pace_env("AOBE_API_WINDOW_S",
+                                      PACE_WINDOW_S)
+        self._pace_starts = collections.deque()
+        self._pace_lock = threading.Lock()
 
     def _key_lock(self, key):
         with _LOCK:
@@ -355,6 +390,31 @@ class ApiSportsClient:
     def requests_today(self):
         return self._counts.get(self._budget_day(), 0)
 
+    def _pace_wait(self):
+        """Take a start slot in this client's rolling window,
+        sleeping until one frees. The window mirrors the vendor's
+        per-minute rule (see PACE_RATE_PER_MIN): under the limit
+        the take is instant, so a page's parallel build never
+        feels it; a sustained crawl queues at the window's edge
+        instead of tripping the vendor's limiter — the failure
+        pattern behind Dec 16, 2026's empty boards. Cache hits
+        never call this; only real fetches take a slot."""
+        if self._pace_limit <= 0:
+            return
+        while True:
+            with self._pace_lock:
+                now = time.monotonic()
+                cutoff = now - self._pace_window
+                while self._pace_starts \
+                        and self._pace_starts[0] <= cutoff:
+                    self._pace_starts.popleft()
+                if len(self._pace_starts) < self._pace_limit:
+                    self._pace_starts.append(now)
+                    return
+                wait = self._pace_starts[0] + self._pace_window - now
+            if wait > 0:
+                time.sleep(min(wait, 1.0))
+
     def get(self, path, params=None, ttl=TTL_SLATE):
         if not self.api_key:
             return None
@@ -392,6 +452,10 @@ class ApiSportsClient:
             if count - self._budget_saved >= 20 \
                     or now - self._budget_save_at >= 30:
                 self._budget_save(count)
+            # Pace the start of the actual fetch (see _pace_wait):
+            # the daily budget guards the day; this guards the
+            # minute, which is where the vendor was refusing us.
+            self._pace_wait()
             url = self.base + path
             if params:
                 url += "?" + urllib.parse.urlencode(params)
@@ -432,40 +496,91 @@ class ApiSportsClient:
 # now = last point. Falls back cleanly when the file does not exist.
 # ---------------------------------------------------------------------------
 
-def _load_snapshots():
+# The snapshot store is cached in memory, keyed by the file's
+# (path, mtime, size): this process is the file's only writer, so
+# the cache is authoritative between its own writes, and the
+# signature check keeps a swapped SNAPSHOT_PATH (tests) or an
+# externally replaced file honest. Before Dec 16, 2026 every
+# _apply_snapshots on every game-page render re-read the whole
+# JSON file, and every odds poll rewrote it in full under the
+# global lock — on a 66-game slate with live odds polling every
+# minute, renders and the warmer spent the evening queuing on
+# file IO that almost never changed anything.
+_SNAP_CACHE = {"path": None, "sig": None, "data": None}
+
+
+def _snap_sig(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _load_snapshots_locked():
+    """_load_snapshots with _LOCK already held (record_line_snapshot
+    works inside the lock). The file read itself happens under the
+    lock: it is rare now (first load, or the file changed on disk),
+    and keeping it inside keeps the cache swap atomic."""
+    sig = _snap_sig(SNAPSHOT_PATH)
+    if _SNAP_CACHE["data"] is not None \
+            and _SNAP_CACHE["path"] == SNAPSHOT_PATH \
+            and _SNAP_CACHE["sig"] == sig:
+        return _SNAP_CACHE["data"]
     try:
         with open(SNAPSHOT_PATH, encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
     except Exception:
-        return {}
+        data = {}
+    _SNAP_CACHE.update(path=SNAPSHOT_PATH, sig=sig, data=data)
+    return data
+
+
+def _load_snapshots():
+    """The snapshot store dict. Callers must not mutate the
+    returned dict except through record_line_snapshot."""
+    with _LOCK:
+        return _load_snapshots_locked()
 
 
 def record_line_snapshot(game_id, league, spread, total):
     """Append {ts, spread, total} for a game when it is new or changed.
-    Returns the game's full snapshot list."""
+    Returns the game's full snapshot list. A poll whose line is
+    unchanged (and prunes nothing) writes nothing — the file is
+    rewritten only when the store actually changed."""
     with _LOCK:
-        store = _load_snapshots()
+        store = _load_snapshots_locked()
         entry = store.setdefault(str(game_id), {"league": league, "snapshots": []})
         snaps = entry["snapshots"]
+        changed = False
         if not snaps or snaps[-1]["spread"] != spread or snaps[-1]["total"] != total:
             snaps.append({
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "spread": spread, "total": total,
             })
             entry["snapshots"] = snaps[-200:]
+            changed = True
         # Prune games whose last snapshot is over a week old.
         cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-        store = {gid: e for gid, e in store.items()
-                 if e["snapshots"] and e["snapshots"][-1]["ts"] >= cutoff}
-        try:
-            os.makedirs(DATA_DIR, exist_ok=True)
-            tmp = SNAPSHOT_PATH + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(store, fh)
-            os.replace(tmp, SNAPSHOT_PATH)
-        except Exception as exc:
-            print(f"[aobe-stats] snapshot write failed: {exc}", flush=True)
+        pruned = {gid: e for gid, e in store.items()
+                  if e["snapshots"] and e["snapshots"][-1]["ts"] >= cutoff}
+        if len(pruned) != len(store):
+            store = pruned
+            changed = True
+        if changed:
+            try:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                tmp = SNAPSHOT_PATH + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(store, fh)
+                os.replace(tmp, SNAPSHOT_PATH)
+                _SNAP_CACHE.update(path=SNAPSHOT_PATH,
+                                   sig=_snap_sig(SNAPSHOT_PATH),
+                                   data=store)
+            except Exception as exc:
+                print(f"[aobe-stats] snapshot write failed: {exc}", flush=True)
         return store.get(str(game_id), entry)["snapshots"]
 
 

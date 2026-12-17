@@ -1644,9 +1644,25 @@ def spread_favorite(game, value):
 
 def movement(game):
     """Build the line-movement view model: opening vs current, with marker
-    positions (percent along a track) for the visual meter."""
-    s_open, s_now = game["spread_open"], game["spread_now"]
-    t_open, t_now = game["total_open"], game["total_now"]
+    positions (percent along a track) for the visual meter.
+
+    A game whose odds have not landed yet carries 0.0 defaults for
+    all four fields, and printing them reads "PK · O/U 0" — a fake
+    pick'em with a total of zero, the same placeholder the home
+    cards were fixed for (card_line). The rule here is the same:
+    no real line at all -> return None and the template shows
+    "Line not posted yet" for the whole section; a total that has
+    not landed while a spread has is flagged posted=False and the
+    template says the same for that half. A true pick'em (spread
+    0 with a real total) is posted and still prints PK."""
+    s_open = game.get("spread_open") or 0
+    s_now = game.get("spread_now") or 0
+    t_open = game.get("total_open") or 0
+    t_now = game.get("total_now") or 0
+    total_posted = bool(t_now or t_open)
+    spread_posted = bool(s_now or s_open) or total_posted
+    if not spread_posted and not total_posted:
+        return None
 
     def pct(value, lo, hi):
         p = (value - lo) / (hi - lo) * 100
@@ -1668,6 +1684,25 @@ def movement(game):
     else:
         t_text = "Total unchanged since open"
 
+    total_vm = {
+        "open_label": f"O/U {t_open:g}",
+        "now_label": f"O/U {t_now:g}",
+        "open_pct": pct(t_open, t_open - 10, t_open + 10),
+        "now_pct": pct(t_now, t_open - 10, t_open + 10),
+        "text": t_text,
+        "delta": f"{abs(t_delta):g}",
+        "arrow": "▲" if t_now > t_open else "▼" if t_now < t_open else "",
+        "posted": total_posted,
+    }
+    if not total_posted:
+        # Never let an unlanded total print as "O/U 0": the
+        # template shows "Line not posted yet" for this half.
+        total_vm.update({
+            "open_label": "Line not posted yet",
+            "now_label": "Line not posted yet",
+            "open_pct": 50.0, "now_pct": 50.0,
+            "text": "Line not posted yet", "delta": "0", "arrow": "",
+        })
     return {
         "spread": {
             "open_label": fmt_spread(game, s_open),
@@ -1677,16 +1712,9 @@ def movement(game):
             "text": s_text,
             "delta": f"{abs(s_delta):g}",
             "arrow": "▲" if s_now > s_open else "▼" if s_now < s_open else "",
+            "posted": spread_posted,
         },
-        "total": {
-            "open_label": f"O/U {t_open:g}",
-            "now_label": f"O/U {t_now:g}",
-            "open_pct": pct(t_open, t_open - 10, t_open + 10),
-            "now_pct": pct(t_now, t_open - 10, t_open + 10),
-            "text": t_text,
-            "delta": f"{abs(t_delta):g}",
-            "arrow": "▲" if t_now > t_open else "▼" if t_now < t_open else "",
-        },
+        "total": total_vm,
     }
 
 
@@ -2743,6 +2771,7 @@ GAME = """<!doctype html>
 {% endfor %}
 {% endif %}
 
+{% if mv %}
 <h3 class="block">Line movement</h3>
 <div class="move">
   <div class="ttl">Spread</div>
@@ -2767,6 +2796,7 @@ GAME = """<!doctype html>
     {% endif %}
   </div>
 </div>
+{% if mv.total.posted %}
 <div class="move">
   <div class="ttl">Total (Over/Under)</div>
   <div class="bignow"><span class="bignum">{{ mv.total.now_label }}</span>{% if mv.total.arrow %}<span class="bigdelta">{{ mv.total.arrow }} {{ mv.total.delta }} since open</span>{% endif %}</div>
@@ -2790,6 +2820,18 @@ GAME = """<!doctype html>
     {% endif %}
   </div>
 </div>
+{% else %}
+<div class="move">
+  <div class="ttl">Total (Over/Under)</div>
+  <div class="note">Line not posted yet</div>
+</div>
+{% endif %}
+{% else %}
+<h3 class="block">Line movement</h3>
+<div class="move">
+  <div class="note">Line not posted yet</div>
+</div>
+{% endif %}
 
 <h3 class="block">Line movement history<span class="protag">PRO</span></h3>
 {% if viewer_pro %}

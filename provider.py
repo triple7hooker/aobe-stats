@@ -1710,6 +1710,13 @@ class RealProviderMixin:
     # game pages hung 25s+ when the feeds answered slowly).
     ENRICH_WAIT_S = 2.0
     LAYER_WAIT_S = 2.0
+    # An EMPTY player build (a crawl that failed or raced a
+    # rate limit) is cached only this long, not the full player
+    # TTL: before Dec 16, 2026 a failed pass froze a live game's
+    # props layer empty for 15 minutes at a time, and the /props
+    # board — which reads only these caches — never recovered
+    # during the evening slate.
+    EMPTY_PLAYER_TTL_S = 120
     # A pregame build whose team form was decided while some games
     # were unprobed (failed fetches) is provisional: it is cached
     # for this long, not the full player TTL, so the next look
@@ -2062,28 +2069,40 @@ class RealProviderMixin:
         if not self._warm_budget_ok():
             return
         now = time.time()
-        due = [g["id"] for g in (self._slate or [])
-               if g["status"] == "live"
-               and now - self._warm_seen.get(g["id"], 0) >= TTL_PLAYERS]
+        live = [g for g in (self._slate or [])
+                if g["status"] == "live"
+                and now - self._warm_seen.get(g["id"], 0) >= TTL_PLAYERS]
         # Upcoming games too (Dec 13, 2026): a first tap on a
         # pre-game page was the coldest click on the site — it is
         # the click a passenger gets shown. Finals too (Dec 15,
         # 2026): their pages are static once built, so one warm
         # build per 6 hours keeps post-game clicks instant.
-        # Bounded per cycle — live first, then upcoming on a
-        # slower cadence, then finals — and the warmed marks
-        # rotate the picks, so across cycles the WHOLE day's
-        # slate stays warm while the client's daily budget stays
-        # in charge. The serving app's keeper (app.py) calls this
-        # every tick, not only when the slate rebuilds, so the
-        # props layer behind /props fills in without a click.
-        upcoming = [g["id"] for g in (self._slate or [])
+        upcoming = [g for g in (self._slate or [])
                     if g["status"] == "upcoming"
                     and now - self._warm_seen.get(g["id"], 0) >= 1800]
-        finals = [g["id"] for g in (self._slate or [])
+        finals = [g for g in (self._slate or [])
                   if g["status"] == "final"
                   and now - self._warm_seen.get(g["id"], 0) >= 21600]
-        due = (due + upcoming[:12] + finals[:6])[:24]
+        # Full-slate rotation (Dec 16, 2026): the cycle used to
+        # cap itself at 12 upcoming games and 24 total, so on a
+        # 66-game slate most games were NEVER warmed — and /props,
+        # which reads only the player caches the warmer fills,
+        # stood empty all evening while games were live. Every
+        # non-final game is now a candidate every cycle: live
+        # first (oldest-warmed first), then upcoming by start
+        # time, then a few finals. The spend stays honest through
+        # the layers underneath — the client's per-minute pacing
+        # and daily budget, and the warm ceiling checked above
+        # and again inside the worker. The serving app's keeper
+        # (app.py) calls this every tick, not only when the slate
+        # rebuilds, so the props layer behind /props fills in
+        # without a click.
+        live.sort(key=lambda g: self._warm_seen.get(g["id"], 0))
+        upcoming.sort(key=lambda g: (g.get("start_ts") is None,
+                                     g.get("start_ts") or 0,
+                                     self._warm_seen.get(g["id"], 0)))
+        due = [g["id"] for g in live + upcoming] + \
+              [g["id"] for g in finals[:6]]
         if not due:
             return
         with self._warm_lock:
@@ -2093,12 +2112,32 @@ class RealProviderMixin:
         threading.Thread(target=self._warm_worker, args=(due,),
                          daemon=True, name="aobe-warm").start()
 
+    # A warm pass whose props build came back empty for a game
+    # that is not final (a rate-limited or failed crawl — an
+    # upcoming game honestly has no box score yet, but a LIVE
+    # game should) earns a retry this soon instead of waiting
+    # out the full cadence mark (Dec 16, 2026).
+    WARM_RETRY_S = 150
+
     def _warm_worker(self, game_ids):
         try:
             for gid in game_ids:
+                if not self._warm_budget_ok():
+                    # The ceiling moved mid-pass (a long full-
+                    # slate rotation): stop spending and let the
+                    # unbuilt games lead the next cycle — their
+                    # warm marks were never touched.
+                    break
+                players = []
                 try:
+                    # The props build goes FIRST (Dec 16, 2026):
+                    # /props reads only the player caches, and
+                    # when it waited behind the enrichment, the
+                    # pre-game form crawl and the Edge windows,
+                    # a rate-limited pass spent itself before a
+                    # single prop landed.
+                    players = self.players_for_game(gid) or []
                     self.game(gid)
-                    self.players_for_game(gid)
                     self.pregame(gid)
                     # The Edge board's light windows ride the
                     # same cadence (Dec 15, 2026): they are the
@@ -2109,6 +2148,14 @@ class RealProviderMixin:
                 except Exception:
                     pass
                 self._warm_seen[gid] = time.time()
+                if not players:
+                    g = next((x for x in (self._slate or [])
+                              if x["id"] == gid), None)
+                    if g is not None and g["status"] != "final":
+                        cadence = TTL_PLAYERS \
+                            if g["status"] == "live" else 1800
+                        self._warm_seen[gid] = time.time() - max(
+                            0, cadence - self.WARM_RETRY_S)
         finally:
             with self._warm_lock:
                 self._warm_busy = False
@@ -2258,7 +2305,8 @@ class RealProviderMixin:
                 if _allow_mock() else []
         now = time.time()
         cached = self._player_cache.get(game_id)
-        if cached and now - cached[0] < TTL_PLAYERS:
+        if cached and now - cached[0] < (
+                TTL_PLAYERS if cached[1] else self.EMPTY_PLAYER_TTL_S):
             return cached[1]
         if game_id in self._players_inflight:
             # A build is already running and will store its result
