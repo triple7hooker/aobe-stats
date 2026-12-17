@@ -21,6 +21,8 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -431,8 +433,12 @@ def _trial_state(user):
 def inject_user():
     u = current_user()
     free_open = _free_pro_open()
+    _bb_text, _bb_kind, _bb_lead, _bb_url = _billboard_current()
     return {"user": u,
-            "billboard": _billboard_get(),
+            "billboard": _bb_text,
+            "billboard_kind": _bb_kind,
+            "billboard_lead": _bb_lead,
+            "billboard_url": _bb_url,
             "stripe_monthly": STRIPE_PRO_MONTHLY,
             "stripe_yearly": STRIPE_PRO_YEARLY,
             "stripe_founding_monthly": STRIPE_FOUNDING_MONTHLY,
@@ -733,19 +739,432 @@ def _billboard_set(message):
     _billboard_cache.update(value=message, at=time.time())
 
 
+def _bb_setting_set(key, value):
+    conn = _db()
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value))
+    conn.commit()
+    conn.close()
+
+
+def _bb_setting_get(key):
+    try:
+        conn = _db()
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (key,)).fetchone()
+        conn.close()
+        return (row["value"] or "") if row else ""
+    except Exception:
+        return ""
+
+
 @app.route("/admin/billboard", methods=["GET", "POST"])
 def admin_billboard():
     key = request.args.get("key", "")
     if not _admin_ok(key):
         abort(403)
     if request.method == "POST":
-        if request.form.get("action") == "clear":
+        action = request.form.get("action")
+        if action == "clear":
             _billboard_set("")
+        elif action == "test_start":
+            _alert_test_start()
+        elif action == "test_stop":
+            _alert_test_stop()
         else:
             _billboard_set(request.form.get("message", ""))
         return redirect(url_for("admin_billboard", key=key))
     return render_template_string(
-        ADMIN_BILLBOARD, current=_billboard_get(force=True), key=key)
+        ADMIN_BILLBOARD, current=_billboard_get(force=True), key=key,
+        alerts=_alert_admin_state(), effective=_billboard_current())
+
+
+# ---------------------------------------------------------------------------
+# Billboard alert layer (Dec 16, 2026) — phase 2 of the billboard.
+#
+# Randy's order: "I want AMBER alerts built in and I want weather
+# alerts built in" — the billboard doubles as a community alert
+# board, something no other stats site has. When a qualifying
+# alert is active it OVERRIDES the owner's message (AMBER outranks
+# weather); when the alert expires or leaves the feed, the owner's
+# message comes back on its own. Alert headlines are shown
+# VERBATIM from the official feed — never edited, never
+# paraphrased — with a Details link to the official record.
+#
+# Sources (both verified live on Dec 16, 2026):
+# * Weather: the National Weather Service API,
+#   https://api.weather.gov/alerts/active?area=CO — free, no key.
+#   Qualifying = status Actual, severity Severe or Extreme, and
+#   the event is a Warning (Tornado, Flash Flood, Severe
+#   Thunderstorm, Winter Storm, Blizzard, Flood, Extreme Wind…).
+# * AMBER: FEMA IPAWS. NCMEC (missingkids.org) publishes no live
+#   AMBER-alert feed — its RSS is missing-child cases ("These are
+#   not AMBER Alerts") and its poster search is a case database,
+#   not an alert stream — and the IPAWS /recent/ endpoints answer
+#   200 with an empty alert list. What works in production is the
+#   IPAWS EAS Atom feed, https://apps.fema.gov/IPAWSOPEN_EAS_
+#   SERVICE/rest/feed : it lists current EAS activations with
+#   their SAME event code and state FIPS. AMBER activations go
+#   out over EAS with event code CAE; a Colorado entry (state
+#   FIPS 08) links to the full CAP message, whose headline we
+#   show verbatim. Details link = that official CAP record.
+#
+# Polling rides the keeper thread (a gated step in _keeper_tick,
+# ~every 5 minutes, off the request path) and results are cached
+# in process — page requests NEVER touch these feeds.
+#
+# Test mode: /admin/billboard can put the board into alert mode
+# with the fixed TEST text for 20 minutes (auto-clear, or clear
+# early from the same page). A monthly test is driven by an
+# external cron hitting the same trigger; every test run is
+# logged (stdout + a settings row the admin page shows).
+# ---------------------------------------------------------------------------
+
+_ALERT_POLL_S = 300.0
+_ALERT_UA = "AOBEStats/1.0 (aobestats.com billboard alerts)"
+_NWS_ALERTS_URL = "https://api.weather.gov/alerts/active?area=CO"
+_IPAWS_FEED_URL = ("https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE"
+                   "/rest/feed")
+_ALERT_TEST_TEXT = (
+    "THIS IS A TEST \u2014 This is a test of the AOBE Stats "
+    "community alert billboard. If this were a real emergency, "
+    "official information would appear here. This is only a test.")
+_ALERT_TEST_SECONDS = 20 * 60
+_TEST_UNTIL_KEY = "billboard_test_until"
+_TEST_LOG_KEY = "billboard_test_log"
+
+_alert_lock = threading.Lock()
+_alert_state = {"amber": None, "weather": None, "amber_count": 0,
+                "weather_count": 0, "last_poll": 0.0, "last_ok": 0.0,
+                "last_errors": ""}
+# Boot grace: the first poll comes one cadence after startup, so
+# a cold start never stacks a feed fetch on the first hits (the
+# render path's no-sync-fetch rule covers the keeper too).
+_alert_state["last_poll"] = time.time()
+_alert_poll_lock = threading.Lock()
+_alert_polling = False
+_test_cache = {"until": 0.0, "at": 0.0}
+
+
+def _alert_fetch(url, timeout=12):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": _ALERT_UA, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def _alert_parse_ts(value):
+    """ISO-8601 string -> epoch seconds, or None."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _alert_expired(alert, now):
+    exp = (alert or {}).get("expires")
+    return bool(exp and exp <= now)
+
+
+# --- Weather (National Weather Service) ------------------------------------
+
+def _alerts_from_nws(payload):
+    """Qualifying Colorado warnings from an api.weather.gov
+    /alerts/active payload, best first (Extreme before Severe,
+    then most recently sent). Headlines pass through verbatim."""
+    out = []
+    for feat in (payload or {}).get("features") or []:
+        p = feat.get("properties") or {}
+        if (p.get("status") or "").lower() != "actual":
+            continue
+        if p.get("severity") not in ("Severe", "Extreme"):
+            continue
+        event = p.get("event") or ""
+        if not event.endswith("Warning"):
+            continue
+        headline = p.get("headline") or ""
+        if not headline:
+            continue
+        out.append({
+            "headline": headline,
+            "url": p.get("@id") or feat.get("id") or "",
+            "expires": _alert_parse_ts(p.get("expires")
+                                       or p.get("ends")),
+            "event": event,
+            "severity": p.get("severity"),
+            "sent": _alert_parse_ts(p.get("sent")) or 0.0})
+    out.sort(key=lambda a: (0 if a["severity"] == "Extreme" else 1,
+                            -a["sent"]))
+    return out
+
+
+# --- AMBER (FEMA IPAWS EAS feed -> CAP message) -----------------------------
+
+_ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
+
+
+def _ipaws_entries(xml_text):
+    """Entries of the IPAWS EAS Atom feed: event code, state FIPS
+    list, and the link to the full CAP message."""
+    root = ET.fromstring(xml_text)
+    entries = []
+    for e in root.findall("a:entry", _ATOM_NS):
+        link_el = e.find("a:link", _ATOM_NS)
+        states = [c.get("term") for c in e.findall("a:category",
+                                                   _ATOM_NS)
+                  if c.get("label") == "statefips"]
+        entries.append({
+            "event": (e.findtext("a:title", default="",
+                                 namespaces=_ATOM_NS) or "").strip(),
+            "link": link_el.get("href") if link_el is not None else "",
+            "states": states})
+    return entries
+
+
+def _cap_text(root, name):
+    for el in root.iter():
+        if el.tag.rsplit("}", 1)[-1] == name:
+            return (el.text or "").strip()
+    return ""
+
+
+def _alert_from_cap(xml_text):
+    """One CAP message -> an AMBER alert dict, or None when the
+    message is not a live child-abduction alert (wrong status,
+    a cancel, no CAE event code, no Colorado geocode, or no
+    headline to show verbatim)."""
+    root = ET.fromstring(xml_text)
+    if _cap_text(root, "status") != "Actual":
+        return None
+    if _cap_text(root, "msgType") not in ("Alert", "Update"):
+        return None
+    info = None
+    for el in root.iter():
+        if el.tag.rsplit("}", 1)[-1] == "info":
+            info = el
+            break
+    if info is None:
+        return None
+
+    def info_text(name):
+        for el in info.iter():
+            if el.tag.rsplit("}", 1)[-1] == name:
+                return (el.text or "").strip()
+        return ""
+
+    codes, geos = [], []
+    for el in info.iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag == "eventCode":
+            vn = vv = ""
+            for child in el:
+                ctag = child.tag.rsplit("}", 1)[-1]
+                if ctag == "valueName":
+                    vn = (child.text or "").strip()
+                elif ctag == "value":
+                    vv = (child.text or "").strip()
+            if vn == "SAME":
+                codes.append(vv)
+        elif tag == "geocode":
+            vn = vv = ""
+            for child in el:
+                ctag = child.tag.rsplit("}", 1)[-1]
+                if ctag == "valueName":
+                    vn = (child.text or "").strip()
+                elif ctag == "value":
+                    vv = (child.text or "").strip()
+            if vn == "SAME":
+                geos.append(vv)
+    if "CAE" not in codes:
+        return None
+    if not any(g.startswith("008") for g in geos):
+        return None
+    headline = info_text("headline")
+    if not headline:
+        return None
+    return {"headline": headline,
+            "url": "",
+            "expires": _alert_parse_ts(info_text("expires")),
+            "event": info_text("event") or "Child Abduction Emergency",
+            "severity": info_text("severity") or "",
+            "sent": _alert_parse_ts(_cap_text(root, "sent")) or 0.0,
+            "identifier": _cap_text(root, "identifier")}
+
+
+# --- Polling -----------------------------------------------------------------
+
+def _alerts_poll(fetch=None):
+    """One poll of both feeds -> refresh the cached alert state.
+    Best-effort per feed: a failure keeps the last good state for
+    that feed out of the way (the cached entry is cleared only on
+    a successful poll) and is noted for the admin page."""
+    fetch = fetch or _alert_fetch
+    now = time.time()
+    errors = []
+    weather, weather_count = _alert_state["weather"], 0
+    amber, amber_count = _alert_state["amber"], 0
+    try:
+        payload = json.loads(fetch(_NWS_ALERTS_URL))
+        live = [a for a in _alerts_from_nws(payload)
+                if not _alert_expired(a, now)]
+        weather_count = len(live)
+        weather = live[0] if live else None
+    except Exception as exc:
+        errors.append(f"weather: {exc}")
+    try:
+        entries = _ipaws_entries(fetch(_IPAWS_FEED_URL))
+        cands = [e for e in entries
+                 if e["event"] == "CAE" and "08" in e["states"]
+                 and e["link"]]
+        amber_found = None
+        for e in cands[:3]:
+            try:
+                cap = _alert_from_cap(fetch(e["link"]))
+            except Exception:
+                cap = None
+            if cap and not _alert_expired(cap, now):
+                cap["url"] = e["link"]
+                amber_found = cap
+                break
+        amber = amber_found
+        amber_count = 1 if amber_found else 0
+    except Exception as exc:
+        errors.append(f"amber: {exc}")
+    with _alert_lock:
+        _alert_state.update(
+            amber=amber, weather=weather, amber_count=amber_count,
+            weather_count=weather_count, last_poll=now,
+            last_errors="; ".join(errors))
+        if not errors:
+            _alert_state["last_ok"] = now
+    return dict(_alert_state)
+
+
+def _alerts_maybe_poll():
+    """Keeper step: start a background poll when one is due
+    (~every 5 minutes). Never blocks the keeper tick."""
+    global _alert_polling
+    now = time.time()
+    with _alert_lock:
+        if now - _alert_state["last_poll"] < _ALERT_POLL_S:
+            return
+        _alert_state["last_poll"] = now
+    with _alert_poll_lock:
+        if _alert_polling:
+            return
+        _alert_polling = True
+
+    def _run():
+        global _alert_polling
+        try:
+            _alerts_poll()
+        except Exception:
+            pass
+        finally:
+            with _alert_poll_lock:
+                _alert_polling = False
+
+    threading.Thread(target=_run, daemon=True,
+                     name="aobe-alerts").start()
+
+
+# --- Test mode ---------------------------------------------------------------
+
+def _alert_test_until(force=False):
+    now = time.time()
+    if not force and now - _test_cache["at"] < 5.0:
+        return _test_cache["until"]
+    until = 0.0
+    try:
+        until = float(_bb_setting_get(_TEST_UNTIL_KEY) or 0.0)
+    except (TypeError, ValueError):
+        until = 0.0
+    _test_cache.update(until=until, at=now)
+    return until
+
+
+def _alert_test_active(now=None):
+    return _alert_test_until() > (now or time.time())
+
+
+def _alert_test_start():
+    until = time.time() + _ALERT_TEST_SECONDS
+    _bb_setting_set(_TEST_UNTIL_KEY, repr(until))
+    stamp = datetime.now(DENVER).strftime("%b %d, %Y · %I:%M %p %Z")
+    _bb_setting_set(_TEST_LOG_KEY, stamp)
+    _test_cache.update(until=until, at=time.time())
+    print(f"[billboard] ALERT TEST started {stamp} "
+          f"(auto-clears in {_ALERT_TEST_SECONDS // 60} min)",
+          flush=True)
+
+
+def _alert_test_stop():
+    _bb_setting_set(_TEST_UNTIL_KEY, "0")
+    _test_cache.update(until=0.0, at=time.time())
+    print("[billboard] ALERT TEST cleared from admin", flush=True)
+
+
+# --- What the billboard shows -------------------------------------------------
+
+def _billboard_current(now=None):
+    """(text, kind, lead, url) — the billboard's content right
+    now. Priority: test mode, then AMBER, then weather, then the
+    owner's message. Alert headlines are the feed's own words."""
+    now = now or time.time()
+    if _alert_test_active(now):
+        return (_ALERT_TEST_TEXT, "test", "\u26a0 TEST", "")
+    with _alert_lock:
+        amber = _alert_state.get("amber")
+        weather = _alert_state.get("weather")
+    if amber and not _alert_expired(amber, now):
+        return (amber["headline"], "amber", "\u26a0 AMBER ALERT",
+                amber.get("url") or "")
+    if weather and not _alert_expired(weather, now):
+        return (weather["headline"], "weather",
+                "\u26a0 WEATHER ALERT", weather.get("url") or "")
+    return (_billboard_get(), "", "", "")
+
+
+def _alert_admin_state(now=None):
+    """Alert-layer state for /admin/billboard: last poll, what is
+    active, and the test-mode status."""
+    now = now or time.time()
+    with _alert_lock:
+        snap = dict(_alert_state)
+
+    def label(ts):
+        if not ts:
+            return "never"
+        return datetime.fromtimestamp(ts, DENVER).strftime(
+            "%b %d · %I:%M %p")
+
+    def brief(alert):
+        if not alert:
+            return None
+        return {"headline": alert["headline"],
+                "event": alert.get("event") or "",
+                "expires_label": label(alert.get("expires") or 0)}
+
+    test_until = _alert_test_until()
+    return {
+        "last_poll_label": label(snap.get("last_poll") or 0),
+        "last_ok_label": label(snap.get("last_ok") or 0),
+        "errors": snap.get("last_errors") or "",
+        "amber": brief(snap.get("amber")),
+        "weather": brief(snap.get("weather")),
+        "amber_count": snap.get("amber_count") or 0,
+        "weather_count": snap.get("weather_count") or 0,
+        "test_active": test_until > now,
+        "test_until_label": label(test_until),
+        "test_last": _bb_setting_get(_TEST_LOG_KEY) or "never"}
 
 
 def history_rows(g):
@@ -2185,6 +2604,17 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   transform: translateX(calc(-1 * var(--bbshift, 0px)));
   transition: transform var(--bbdur, 6s) linear; }
 .billboard.bb-flash { animation: bbflash 2.9s linear 1; }
+/* Alert layer: an active AMBER / weather alert (or the alert
+   test) takes the same gold board over with a red lead badge and
+   a slightly quicker flash — same brand, unmistakably urgent. */
+.billboard .bb-lead { background:#b00020; color:#ffffff;
+  border-radius:6px; padding:1px 10px; margin-right:4px;
+  white-space:nowrap; }
+.billboard .bb-details { color:#0057c2; white-space:nowrap; }
+.billboard.bb-amber, .billboard.bb-weather, .billboard.bb-test {
+  border-bottom: 4px solid #b00020; }
+.billboard.bb-amber.bb-flash, .billboard.bb-weather.bb-flash,
+.billboard.bb-test.bb-flash { animation-duration: 2.2s; }
 @keyframes bbflash {
   0% { opacity:1; } 12% { opacity:.1; } 24% { opacity:1; }
   36% { opacity:.1; } 48% { opacity:1; } 60% { opacity:.1; }
@@ -2383,7 +2813,7 @@ HEADER = """
   {% endif %}
 </div>
 {% if billboard %}
-<div class="billboard"><span class="bb-in">{{ billboard }}</span></div>
+<div class="billboard{% if billboard_kind %} bb-{{ billboard_kind }}{% endif %}"><span class="bb-in">{% if billboard_lead %}<span class="bb-lead">{{ billboard_lead }}</span> {% endif %}{{ billboard }}{% if billboard_url %} <a class="bb-details" href="{{ billboard_url }}" target="_blank" rel="noopener">Details</a>{% endif %}</span></div>
 <script>
 (function(){var b=document.querySelector('.billboard');if(!b)return;
 var i=b.querySelector('.bb-in');if(!i)return;
@@ -3992,6 +4422,50 @@ ADMIN_BILLBOARD = """<!doctype html>
   <div class="note">Changes go live right away and stay up through
   restarts and redeploys until you clear them.</div>
 </div>
+<div class="move">
+  <div class="ttl">Community alert layer — AMBER + weather</div>
+  <p>When a real alert is active for Colorado, it <b>takes the
+  billboard over</b> — AMBER alerts first, then severe weather
+  warnings — with the official headline word for word. When the
+  alert ends, your message above comes back on its own. Weather
+  comes from the National Weather Service; AMBER alerts come
+  from FEMA IPAWS (the EAS feed). Both are checked about every
+  5 minutes.</p>
+  <p>Last check: <b>{{ alerts.last_poll_label }}</b>
+  (last full success: {{ alerts.last_ok_label }})<br>
+  {% if alerts.amber %}
+  AMBER: <b>{{ alerts.amber.headline }}</b>
+  (until {{ alerts.amber.expires_label }})<br>
+  {% else %}AMBER: none active<br>{% endif %}
+  {% if alerts.weather %}
+  Weather: <b>{{ alerts.weather.headline }}</b>
+  ({{ alerts.weather_count }} qualifying warning(s),
+  until {{ alerts.weather.expires_label }})<br>
+  {% else %}Weather: no qualifying warning<br>{% endif %}
+  {% if alerts.errors %}Last check had trouble:
+  {{ alerts.errors }}<br>{% endif %}
+  {% if effective and effective[1] %}
+  On the board right now: <b>{{ effective[2] }}</b> —
+  {{ effective[0] }}
+  {% endif %}</p>
+  <div class="ttl">Alert test</div>
+  <p>The test puts the board into alert mode with a clearly
+  marked TEST message for 20 minutes, then clears itself. Run
+  it about once a month so the board is proven, not just
+  promised. Last test run: <b>{{ alerts.test_last }}</b>.</p>
+  {% if alerts.test_active %}
+  <p><b>A test is running now</b> — it clears itself at
+  {{ alerts.test_until_label }}, or stop it early:</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('admin_billboard', key=key) }}">
+    <p>
+      <button type="submit" name="action" value="test_start"
+        style="font-size:16px; font-weight:800; padding:10px 18px;">Start alert test</button>
+      <button type="submit" name="action" value="test_stop"
+        style="font-size:16px; font-weight:800; padding:10px 18px;">Stop test</button>
+    </p>
+  </form>
+</div>
 """ + FOOTER + """
 </div></body></html>
 """
@@ -4680,6 +5154,12 @@ def _keeper_tick():
             rows, at = _edge_cache["rows"], _edge_cache["at"]
         if rows is None or _time.time() - at >= _EDGE_CACHE_TTL_S:
             _edge_kick()
+    except Exception:
+        pass
+    try:
+        # Billboard alert layer: poll the NWS + IPAWS feeds on
+        # their own ~5-minute gate, off the request path.
+        _alerts_maybe_poll()
     except Exception:
         pass
 
