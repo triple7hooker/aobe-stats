@@ -3544,9 +3544,19 @@ FOOTER = """
 """
 
 STORE_AD = """
+<style>
+@keyframes doorflash { from { opacity:.15; transform:scale(.82);} to { opacity:1; transform:scale(1.12);} }
+.doorarrow { color:#ffc933; font-size:clamp(30px,7vw,52px); font-weight:900; line-height:1; text-shadow:0 0 14px rgba(255,201,51,.95), 0 0 34px rgba(255,201,51,.55); animation:doorflash .55s ease-in-out infinite alternate; flex:0 0 auto; }
+.doorarrow.flip { transform:scaleX(-1); animation-name:doorflashflip; }
+@keyframes doorflashflip { from { opacity:.15; transform:scaleX(-1) scale(.82);} to { opacity:1; transform:scaleX(-1) scale(1.12);} }
+@media (prefers-reduced-motion: reduce) { .doorarrow { animation:none; } }
+</style>
 <div style="background:#16283f; border:3px solid #ffc933; border-radius:16px; padding:20px 16px; text-align:center; margin:26px 0 6px;">
-  <p style="color:#ffc933; font-weight:900; letter-spacing:.22em; font-size:13px; margin:0 0 4px;">THE AOBE STORE</p>
-  <p style="color:#ffffff; font-weight:900; font-size:34px; margin:0 0 14px; letter-spacing:.02em;">GEAR UP.</p>
+  <div style="display:flex; align-items:center; justify-content:center; gap:6px; margin:0 0 14px;">
+    <span class="doorarrow" aria-hidden="true">&#10148;</span>
+    <a href="{{ url_for('store_go', key='home') }}" target="_blank" rel="noopener" style="flex:1 1 auto; max-width:640px; min-width:0;"><img src="{{ url_for('static', filename='store-door.jpg') }}" alt="The AOBE Shop — shop now" style="width:100%; border-radius:12px; display:block; border:2px solid #ffc933;"></a>
+    <span class="doorarrow flip" aria-hidden="true">&#10148;</span>
+  </div>
   <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:14px;">
     <a href="{{ url_for('store_go', key='hoodie') }}" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-hoodie.jpg') }}" alt="AOBE Stats hoodie" style="width:100%; border-radius:10px; display:block;"></a>
     <a href="{{ url_for('store_go', key='badge') }}" target="_blank" rel="noopener" style="flex:0 1 190px; width:31%; min-width:96px;"><img src="{{ url_for('static', filename='store-ad-badge.jpg') }}" alt="AOBE Publishing badge hoodie" style="width:100%; border-radius:10px; display:block;"></a>
