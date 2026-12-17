@@ -300,6 +300,80 @@ class _TursoConn:
             pass
 
 
+# Schema + guarded migrations run ONCE per database target
+# per process (Dec 17, 2026 — the slowness fix). _db() used
+# to re-run 6 CREATE TABLEs + 2 PRAGMA probes on EVERY call;
+# with Turso each statement is a remote round trip, so every
+# page view paid ~10 sequential round trips before its real
+# query — the toll behind the all-pages-slow-at-once spikes.
+# The target key (Turso URL or DB_PATH) keeps tests that
+# re-point DB_PATH mid-process correct: a new target gets
+# its schema on first use, exactly as before.
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_TARGET = {"key": None}
+
+
+def _apply_schema(conn, target):
+    with _SCHEMA_LOCK:
+        if _SCHEMA_TARGET["key"] == target:
+            return
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS users ("
+            "id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, "
+            "pw_hash TEXT NOT NULL, pro INTEGER NOT NULL DEFAULT 0, "
+            "created_at TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            "token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, "
+            "created_at TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS visits ("
+            "day TEXT NOT NULL, page TEXT NOT NULL, "
+            "count INTEGER NOT NULL DEFAULT 0, "
+            "PRIMARY KEY (day, page))")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS store_taps ("
+            "day TEXT PRIMARY KEY, "
+            "count INTEGER NOT NULL DEFAULT 0)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS settings ("
+            "key TEXT PRIMARY KEY, "
+            "value TEXT NOT NULL DEFAULT '')")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS slip_items ("
+            "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, "
+            "created_at TEXT NOT NULL, label TEXT NOT NULL, "
+            "detail TEXT NOT NULL DEFAULT '', "
+            "game_label TEXT NOT NULL DEFAULT '', "
+            "source_url TEXT NOT NULL DEFAULT '', "
+            "market TEXT NOT NULL DEFAULT '', "
+            "stat_key TEXT NOT NULL DEFAULT '', "
+            "line REAL, "
+            "side TEXT NOT NULL DEFAULT '', "
+            "game_id INTEGER, "
+            "player_key TEXT NOT NULL DEFAULT '')")
+        # My Ticket upgrade: a leg is a real bet (market + line + side,
+        # tied to a game and a player), not just a label/detail pair.
+        # Guarded migration so existing databases gain the columns in
+        # place; old rows keep empty bet fields and still render.
+        existing = {r["name"] for r in
+                    conn.execute("PRAGMA table_info(slip_items)")}
+        for name, decl in _SLIP_ADDED_COLUMNS:
+            if name not in existing:
+                conn.execute(
+                    f"ALTER TABLE slip_items ADD COLUMN {name} {decl}")
+        # Trial tracking on the user row (Dec 13, 2026): when the
+        # member's free week ends, which plan it converts to, and
+        # whether the day-6 reminder has gone out. Same guarded
+        # migration; existing members keep NULL/0 — no trial.
+        user_cols = {r["name"] for r in
+                     conn.execute("PRAGMA table_info(users)")}
+        for name, decl in _USER_ADDED_COLUMNS:
+            if name not in user_cols:
+                conn.execute(
+                    f"ALTER TABLE users ADD COLUMN {name} {decl}")
+        _SCHEMA_TARGET["key"] = target
+
 def _db():
     if TURSO_URL:
         import libsql
@@ -312,61 +386,9 @@ def _db():
         os.makedirs(DATA_DIR, exist_ok=True)
         conn = sqlite3.connect(DB_PATH)
         conn.row_factory = sqlite3.Row
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS users ("
-        "id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, "
-        "pw_hash TEXT NOT NULL, pro INTEGER NOT NULL DEFAULT 0, "
-        "created_at TEXT NOT NULL)")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS sessions ("
-        "token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, "
-        "created_at TEXT NOT NULL)")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS visits ("
-        "day TEXT NOT NULL, page TEXT NOT NULL, "
-        "count INTEGER NOT NULL DEFAULT 0, "
-        "PRIMARY KEY (day, page))")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS store_taps ("
-        "day TEXT PRIMARY KEY, "
-        "count INTEGER NOT NULL DEFAULT 0)")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS settings ("
-        "key TEXT PRIMARY KEY, "
-        "value TEXT NOT NULL DEFAULT '')")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS slip_items ("
-        "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, "
-        "created_at TEXT NOT NULL, label TEXT NOT NULL, "
-        "detail TEXT NOT NULL DEFAULT '', "
-        "game_label TEXT NOT NULL DEFAULT '', "
-        "source_url TEXT NOT NULL DEFAULT '', "
-        "market TEXT NOT NULL DEFAULT '', "
-        "stat_key TEXT NOT NULL DEFAULT '', "
-        "line REAL, "
-        "side TEXT NOT NULL DEFAULT '', "
-        "game_id INTEGER, "
-        "player_key TEXT NOT NULL DEFAULT '')")
-    # My Ticket upgrade: a leg is a real bet (market + line + side,
-    # tied to a game and a player), not just a label/detail pair.
-    # Guarded migration so existing databases gain the columns in
-    # place; old rows keep empty bet fields and still render.
-    existing = {r["name"] for r in
-                conn.execute("PRAGMA table_info(slip_items)")}
-    for name, decl in _SLIP_ADDED_COLUMNS:
-        if name not in existing:
-            conn.execute(
-                f"ALTER TABLE slip_items ADD COLUMN {name} {decl}")
-    # Trial tracking on the user row (Dec 13, 2026): when the
-    # member's free week ends, which plan it converts to, and
-    # whether the day-6 reminder has gone out. Same guarded
-    # migration; existing members keep NULL/0 — no trial.
-    user_cols = {r["name"] for r in
-                 conn.execute("PRAGMA table_info(users)")}
-    for name, decl in _USER_ADDED_COLUMNS:
-        if name not in user_cols:
-            conn.execute(
-                f"ALTER TABLE users ADD COLUMN {name} {decl}")
+    target = TURSO_URL or DB_PATH
+    if _SCHEMA_TARGET["key"] != target:
+        _apply_schema(conn, target)
     return conn
 
 
