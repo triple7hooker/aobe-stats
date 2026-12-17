@@ -3616,10 +3616,12 @@ HOME = """<!doctype html>
   {% endfor %}
   {% endfor %}
 {% endif %}
-<div class="adslot" data-ad-slot="home-1">
+<div class="adslot" data-ad-slot="home-1" style="border-style:solid; border-color:#ffc933; background:#fffdf4;">
   <p class="adslot-tag">AD</p>
-  <p class="adslot-pitch">This spot is open. Your banner could be
-  here — <a href="{{ url_for('pro_page') }}">advertise on AOBE Stats</a>.</p>
+  <p style="margin:0 0 4px; font-size:26px; font-weight:900; letter-spacing:.04em; color:#16283f;">FIXMYCOVER</p>
+  <p style="margin:0 0 6px; color:#16283f; font-size:17px;">Publishing a book on Amazon? We check your cover before KDP can reject it — and fix it until it is accepted.</p>
+  <p style="margin:0 0 12px; color:#44586e;">$17.99 per book · Unlimited fixes until KDP says yes</p>
+  <p style="margin:0;"><a href="https://fixmycover.com" target="_blank" rel="noopener sponsored" style="background:#ffc933; color:#16283f; font-weight:900; font-size:17px; padding:10px 26px; border-radius:10px; text-decoration:none; display:inline-block;">CHECK MY COVER</a></p>
 </div>
 """ + STORE_AD + FOOTER + """
 </div></body></html>
