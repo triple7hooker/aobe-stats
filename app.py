@@ -724,6 +724,218 @@ def admin_stats():
 
 
 # ---------------------------------------------------------------------------
+# Odds-market diagnostic (Dec 17, 2026).
+#
+# Randy ordered the empty /props board fixed; the working diagnosis
+# (Dec 16) is that player-prop LINES never arrive — but nobody had
+# ever captured what markets a real /odds payload actually carries,
+# because the keys live only in the Render env and every fetch goes
+# through the app's own client. This read-only admin probe closes
+# that gap from inside the app: for a few of today's games per
+# league it makes the EXACT odds call the player builders make
+# (client.get("/odds", {"game": id}, ttl=TTL_ODDS) — same cache,
+# same budget guard, same pacing) and reports every bet/market name
+# in the raw payload, how many values each carries, a few example
+# value labels, and what the current parsers make of it — including
+# the markets the parsers ignore. It changes nothing: no parsing,
+# rendering, budget, or billboard behavior. Behind the same admin
+# key as /admin/stats; fails closed (403) without it.
+# ---------------------------------------------------------------------------
+
+_ODDS_DIAG_PER_LEAGUE = 3     # games sampled per league per run
+_ODDS_DIAG_EXAMPLES = 3       # example value labels kept per market
+
+
+def _odds_diag_markets(raw):
+    """Aggregate one raw /odds payload by bet name: value counts,
+    example labels, and how the player-prop parser sees each bet —
+    which _PROP_MARKETS keyword (if any) the bet name trips, and how
+    many of its value labels match the prop label regex. Markets the
+    parser ignores are reported too: that is the point of the probe."""
+    markets = {}
+    bookmakers = set()
+    total_values = 0
+    for entry in raw or []:
+        if not isinstance(entry, dict):
+            continue
+        for book in entry.get("bookmakers") or []:
+            if not isinstance(book, dict):
+                continue
+            bookmakers.add(str(book.get("name") or "?"))
+            for bet in book.get("bets") or []:
+                if not isinstance(bet, dict):
+                    continue
+                name = str(bet.get("name") or "")
+                slot = markets.setdefault(name, {
+                    "values": 0, "labels_matching_prop_format": 0,
+                    "examples": []})
+                for v in bet.get("values") or []:
+                    label = ""
+                    if isinstance(v, dict):
+                        label = str(v.get("value", "")).strip()
+                    slot["values"] += 1
+                    total_values += 1
+                    if label and apisports._PROP_VALUE_RE.match(label):
+                        slot["labels_matching_prop_format"] += 1
+                    if label and label not in slot["examples"] \
+                            and len(slot["examples"]) < _ODDS_DIAG_EXAMPLES:
+                        slot["examples"].append(label)
+    out = []
+    for name in sorted(markets):
+        slot = markets[name]
+        keyword = next((mk[0] for mk in apisports._PROP_MARKETS
+                        if mk[0] in name.lower()), None)
+        out.append({
+            "name": name,
+            "values": slot["values"],
+            "examples": slot["examples"],
+            "prop_keyword": keyword,
+            "labels_matching_prop_format":
+                slot["labels_matching_prop_format"],
+        })
+    return {"bookmakers": sorted(bookmakers), "markets": out,
+            "total_values": total_values}
+
+
+def _odds_diag_game(client, game):
+    """One game's odds payload, summarized. Rides the app's normal
+    odds call, so a warm cache makes the probe free and a cold one
+    costs exactly one budgeted, paced request — the same request
+    the player builders would make for this game."""
+    rec = {"game_id": game.get("id"),
+           "matchup": f"{game.get('away', '?')} @ {game.get('home', '?')}",
+           "status": game.get("status")}
+    raw = None
+    error = None
+    try:
+        raw = client.get("/odds", {"game": game.get("id")},
+                         ttl=apisports.TTL_ODDS)
+    except Exception as exc:  # a probe must never 500 the admin page
+        error = exc.__class__.__name__
+    if raw is None:
+        rec["odds"] = ("unavailable (fetch failed, no key, "
+                       "or budget out)")
+        if error:
+            rec["error"] = error
+        return rec
+    summary = _odds_diag_markets(raw)
+    props = apisports.parse_player_prop_lines(raw)
+    spread, total = apisports.parse_soccer_style_lines(raw)
+    rec.update({
+        "odds_entries": len(raw),
+        "bookmakers": summary["bookmakers"],
+        "markets": summary["markets"],
+        "total_values": summary["total_values"],
+        "parser_extracts": {
+            "prop_players": len(props),
+            "prop_lines": sum(len(v) for v in props.values()),
+            "prop_sample": {slug: [list(t) for t in lines[:3]]
+                            for slug, lines
+                            in list(props.items())[:3]},
+            "spread": spread,
+            "total": total,
+        },
+    })
+    return rec
+
+
+def _odds_diag_merge(records):
+    """One league's markets across its sampled games: totals,
+    in how many sampled games each market appeared, examples."""
+    merged = {}
+    for rec in records:
+        for m in rec.get("markets") or []:
+            slot = merged.setdefault(m["name"], {
+                "values": 0, "labels_matching_prop_format": 0,
+                "games": 0, "examples": [],
+                "prop_keyword": m["prop_keyword"]})
+            slot["values"] += m["values"]
+            slot["labels_matching_prop_format"] += \
+                m["labels_matching_prop_format"]
+            slot["games"] += 1
+            for ex in m["examples"]:
+                if ex not in slot["examples"] and \
+                        len(slot["examples"]) < _ODDS_DIAG_EXAMPLES:
+                    slot["examples"].append(ex)
+    return [dict(name=name, **merged[name]) for name in sorted(merged)]
+
+
+@app.route("/admin/odds-markets")
+def admin_odds_markets():
+    if not _admin_ok(request.args.get("key", "")):
+        abort(403)
+    try:
+        per_league = int(request.args.get("n", _ODDS_DIAG_PER_LEAGUE))
+    except (TypeError, ValueError):
+        per_league = _ODDS_DIAG_PER_LEAGUE
+    per_league = max(1, min(5, per_league))
+    league_filter = (request.args.get("league") or "").strip().lower()
+    sports = {}
+    subs = getattr(provider, "providers", {}) or {}
+    for sport, client_attr in (("football", "_af"),
+                               ("basketball", "_bb")):
+        sub = subs.get(sport)
+        if sub is None:
+            continue
+        entry = {"api_key_configured": bool(getattr(sub, "api_key", None))}
+        client = None
+        try:
+            client = getattr(sub, client_attr)()
+            entry["requests_today"] = client.requests_today()
+            entry["daily_budget"] = client.daily_budget
+        except Exception:
+            client = None
+        try:
+            games = sub.todays_games()
+        except Exception:
+            games = []
+        by_league = {}
+        for g in games or []:
+            by_league.setdefault(str(g.get("league") or "?"),
+                                 []).append(g)
+        leagues = {}
+        for league in sorted(by_league):
+            if league_filter and league_filter not in league.lower():
+                continue
+            ranked = sorted(
+                by_league[league],
+                key=lambda g: 0 if g.get("status") == "live"
+                else 2 if g.get("status") == "final" else 1)
+            records = []
+            if client is not None:
+                for g in ranked[:per_league]:
+                    records.append(_odds_diag_game(client, g))
+            leagues[league] = {
+                "games_on_slate": len(by_league[league]),
+                "games_sampled": len(records),
+                "markets_all_sampled_games": _odds_diag_merge(records),
+                "games": records,
+            }
+        entry["leagues"] = leagues
+        sports[sport] = entry
+    return jsonify({
+        "generated_at": datetime.now(DENVER).isoformat(timespec="seconds"),
+        "note": "Read-only probe: raw /odds payloads for a few of "
+                "today's games, fetched through the app's own "
+                "client (cache + budget + pacing apply). 'markets' "
+                "lists EVERY bet name received, including ones the "
+                "parsers ignore.",
+        "parser_expects": {
+            "payload_shape": "response[] -> bookmakers[] -> "
+                             "bets[{name, values[{value, odd}]}]",
+            "prop_bet_name_must_contain_one_of":
+                [mk[0] for mk in apisports._PROP_MARKETS],
+            "prop_value_label_format":
+                '"<Player Name> Over <line>" or "<Player Name> '
+                'Under <line>", anchored at the start of the '
+                "label (regex ^(.+?)\\s+(?:over|under)\\s+"
+                "(\\d+(?:\\.\\d+)?), case-insensitive)",
+        },
+        "sports": sports,
+    })
+
+
+# ---------------------------------------------------------------------------
 # Billboard — the owner's headline banner (Dec 16, 2026).
 #
 # Randy asked for "a place to send live messages from us like a
