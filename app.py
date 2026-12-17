@@ -20,6 +20,7 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -328,6 +329,10 @@ def _db():
         "day TEXT PRIMARY KEY, "
         "count INTEGER NOT NULL DEFAULT 0)")
     conn.execute(
+        "CREATE TABLE IF NOT EXISTS settings ("
+        "key TEXT PRIMARY KEY, "
+        "value TEXT NOT NULL DEFAULT '')")
+    conn.execute(
         "CREATE TABLE IF NOT EXISTS slip_items ("
         "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, "
         "created_at TEXT NOT NULL, label TEXT NOT NULL, "
@@ -427,6 +432,7 @@ def inject_user():
     u = current_user()
     free_open = _free_pro_open()
     return {"user": u,
+            "billboard": _billboard_get(),
             "stripe_monthly": STRIPE_PRO_MONTHLY,
             "stripe_yearly": STRIPE_PRO_YEARLY,
             "stripe_founding_monthly": STRIPE_FOUNDING_MONTHLY,
@@ -672,6 +678,74 @@ def admin_stats():
         today_counts=today_counts, today_total=days[0]["total"],
         today_store=store_by_day.get(today.isoformat(), 0),
         all_time=all_time)
+
+
+# ---------------------------------------------------------------------------
+# Billboard — the owner's headline banner (Dec 16, 2026).
+#
+# Randy asked for "a place to send live messages from us like a
+# billboard": one headline in front of every visitor — a thank-you,
+# a game-night headline ("Thursday Night Football: full numbers
+# live"), or a service apology when something is down. The message
+# lives in the durable store (the settings table — Turso in
+# production, the same home as accounts and store_taps), so it
+# survives restarts and redeploys. It renders in HEADER on every
+# page, bright gold with electric-blue headline type, only while a
+# message is set, and runs the flash / run / sit-still attention
+# cycle defined in BASE_CSS. Set or cleared from /admin/billboard
+# behind the same admin key as /admin/stats. Reads go through a
+# short in-process cache so page loads never wait on the store;
+# setting or clearing refreshes the cache on the spot.
+# ---------------------------------------------------------------------------
+
+_BILLBOARD_KEY = "billboard_message"
+_BILLBOARD_TTL = 20.0
+_billboard_cache = {"value": "", "at": 0.0}
+
+
+def _billboard_get(force=False):
+    now = time.time()
+    if not force and now - _billboard_cache["at"] < _BILLBOARD_TTL:
+        return _billboard_cache["value"]
+    value = _billboard_cache["value"]
+    try:
+        conn = _db()
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (_BILLBOARD_KEY,)).fetchone()
+        conn.close()
+        value = (row["value"] or "") if row else ""
+    except Exception:
+        pass
+    _billboard_cache.update(value=value, at=now)
+    return value
+
+
+def _billboard_set(message):
+    message = (message or "").strip()[:300]
+    conn = _db()
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (_BILLBOARD_KEY, message))
+    conn.commit()
+    conn.close()
+    _billboard_cache.update(value=message, at=time.time())
+
+
+@app.route("/admin/billboard", methods=["GET", "POST"])
+def admin_billboard():
+    key = request.args.get("key", "")
+    if not _admin_ok(key):
+        abort(403)
+    if request.method == "POST":
+        if request.form.get("action") == "clear":
+            _billboard_set("")
+        else:
+            _billboard_set(request.form.get("message", ""))
+        return redirect(url_for("admin_billboard", key=key))
+    return render_template_string(
+        ADMIN_BILLBOARD, current=_billboard_get(force=True), key=key)
 
 
 def history_rows(g):
@@ -2091,6 +2165,32 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   justify-content:center; padding: 10px 12px 2px; font-size: 15px;
   font-weight: 700; color:#44586e; text-align:center; }
 .acctbar a { color:#0a7cff; font-weight: 800; }
+/* Billboard (owner direction, Dec 16 2026): the owner's headline
+   banner, set from /admin/billboard — bright gold, electric-blue
+   headline type, on every page while a message is set. The cycle
+   is paced by the small script in HEADER — NO SPEED READING: a
+   short flash burst to grab the eye, then the message runs
+   (sitting still if it fits; scrolling left at a slow walking
+   pace only if it is wider than the bar), then a long still hold
+   (10s base plus ~1s per 2-3 words) before the next burst. The
+   bar's box never changes size, so nothing on the page shifts. */
+.billboard { background: linear-gradient(180deg,#ffe066 0%,#ffc933 55%,#f5a300 100%);
+  color:#0070f0; text-align:center; font-weight:900;
+  font-size: clamp(20px, 4.6vw, 32px); line-height:1.22;
+  letter-spacing:.01em; padding: 14px 18px; overflow:hidden;
+  border-bottom: 3px solid #b97e00; }
+.billboard .bb-in { display:inline-block; white-space:nowrap;
+  will-change: transform; }
+.billboard.bb-run .bb-in {
+  transform: translateX(calc(-1 * var(--bbshift, 0px)));
+  transition: transform var(--bbdur, 6s) linear; }
+.billboard.bb-flash { animation: bbflash 2.9s linear 1; }
+@keyframes bbflash {
+  0% { opacity:1; } 12% { opacity:.1; } 24% { opacity:1; }
+  36% { opacity:.1; } 48% { opacity:1; } 60% { opacity:.1; }
+  72% { opacity:1; } 84% { opacity:.1; } 96%, 100% { opacity:1; } }
+@media (prefers-reduced-motion: reduce) {
+  .billboard, .billboard .bb-in { animation: none; transition: none; } }
 /* One menu on every page (owner direction, Dec 13 2026 restructure):
    Scores · Props · Hawk's Edge · My Ticket · Pro. Blue leads; the
    current page's item is filled. Same row, same order, everywhere. */
@@ -2282,6 +2382,29 @@ HEADER = """
     <a href="{{ url_for('signup') }}">Create free account</a>
   {% endif %}
 </div>
+{% if billboard %}
+<div class="billboard"><span class="bb-in">{{ billboard }}</span></div>
+<script>
+(function(){var b=document.querySelector('.billboard');if(!b)return;
+var i=b.querySelector('.bb-in');if(!i)return;
+if(window.matchMedia&&
+matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+var words=(i.textContent||'').trim().split(/\\s+/).filter(Boolean).length;
+var hold=10000+Math.round(words/2.5)*1000;
+var over=i.offsetWidth-(b.clientWidth-36);
+var shift=0,dur=0;
+if(over>0){shift=over+10;dur=Math.max(4000,Math.round(shift/35)*1000);
+b.style.textAlign='left';
+b.style.setProperty('--bbshift',shift+'px');
+b.style.setProperty('--bbdur',(dur/1000)+'s');}
+function flash(){b.classList.remove('bb-run');void b.offsetWidth;
+b.classList.add('bb-flash');setTimeout(run,2900);}
+function run(){b.classList.remove('bb-flash');
+if(shift>0){void b.offsetWidth;b.classList.add('bb-run');}
+setTimeout(flash,dur+hold);}
+flash();})();
+</script>
+{% endif %}
 """
 
 SPORT_NAV = """
@@ -3826,6 +3949,49 @@ ADMIN_STATS = """<!doctype html>
 </table>
 </div>
 <p class="factnote">Counts only — no IPs and no visitor details are stored.</p>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+ADMIN_BILLBOARD = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
+<title>Billboard — AOBE Stats admin</title>
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Billboard — the headline on every page</h3>
+<div class="move">
+  <div class="ttl">What the billboard is for</div>
+  <p>Whatever you type here shows at the top of <b>every page</b> on
+  the site — big, gold, headline-style — until you clear it. Use it
+  for a headline ("1,000 visits today — thank you!"), a game-night
+  note ("Thursday Night Football: full numbers live"), or a service
+  apology when something is down. One or two short lines read best.
+  It flashes a few times to catch the eye, then stays up long
+  enough to read at an easy pace — no speed reading — on a loop.</p>
+  {% if current %}
+  <div class="ttl">Now showing</div>
+  <p><b>{{ current }}</b></p>
+  {% else %}
+  <p><b>The billboard is blank right now</b> — nothing is showing
+  on the site.</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('admin_billboard', key=key) }}">
+    <p><textarea name="message" rows="3" maxlength="300"
+      style="width:100%; font-size:17px; padding:10px; box-sizing:border-box;">{{ current }}</textarea></p>
+    <p>
+      <button type="submit" name="action" value="set"
+        style="font-size:16px; font-weight:800; padding:10px 18px;">Set billboard</button>
+      <button type="submit" name="action" value="clear"
+        style="font-size:16px; font-weight:800; padding:10px 18px;">Clear billboard</button>
+    </p>
+  </form>
+  <div class="note">Changes go live right away and stay up through
+  restarts and redeploys until you clear them.</div>
+</div>
 """ + FOOTER + """
 </div></body></html>
 """
