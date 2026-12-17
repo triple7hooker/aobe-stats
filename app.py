@@ -835,6 +835,7 @@ _ALERT_TEST_TEXT = (
 _ALERT_TEST_SECONDS = 20 * 60
 _TEST_UNTIL_KEY = "billboard_test_until"
 _TEST_LOG_KEY = "billboard_test_log"
+_ALERT_LAST_OK_KEY = "billboard_alert_last_ok"
 
 _alert_lock = threading.Lock()
 _alert_state = {"amber": None, "weather": None, "amber_count": 0,
@@ -842,8 +843,13 @@ _alert_state = {"amber": None, "weather": None, "amber_count": 0,
                 "last_errors": ""}
 # Boot grace: the first poll comes one cadence after startup, so
 # a cold start never stacks a feed fetch on the first hits (the
-# render path's no-sync-fetch rule covers the keeper too).
-_alert_state["last_poll"] = time.time()
+# render path's no-sync-fetch rule covers the keeper too). The
+# cadence gate is its own clock: _alert_state["last_poll"] is a
+# display stamp that only a real, completed poll may set — a
+# freshly booted process honestly shows "never" for Last check
+# until its first poll lands, instead of dressing the boot time
+# up as a check.
+_alert_last_gate = time.time()
 _alert_poll_lock = threading.Lock()
 _alert_polling = False
 _test_cache = {"until": 0.0, "at": 0.0}
@@ -1001,6 +1007,18 @@ def _alert_from_cap(xml_text):
 
 # --- Polling -----------------------------------------------------------------
 
+def _alert_last_ok_persisted():
+    """The durable record of the last full-success poll, kept in
+    the settings store next to the billboard message itself. The
+    in-memory stamp resets on every restart; without this, the
+    admin page claims a full success has "never" happened after
+    every deploy until the first post-boot poll lands."""
+    try:
+        return float(_bb_setting_get(_ALERT_LAST_OK_KEY) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _alerts_poll(fetch=None):
     """One poll of both feeds -> refresh the cached alert state.
     Best-effort per feed: a failure keeps the last good state for
@@ -1045,18 +1063,21 @@ def _alerts_poll(fetch=None):
             last_errors="; ".join(errors))
         if not errors:
             _alert_state["last_ok"] = now
+            try:
+                _bb_setting_set(_ALERT_LAST_OK_KEY, repr(now))
+            except Exception:
+                pass
     return dict(_alert_state)
 
 
 def _alerts_maybe_poll():
     """Keeper step: start a background poll when one is due
     (~every 5 minutes). Never blocks the keeper tick."""
-    global _alert_polling
+    global _alert_polling, _alert_last_gate
     now = time.time()
-    with _alert_lock:
-        if now - _alert_state["last_poll"] < _ALERT_POLL_S:
-            return
-        _alert_state["last_poll"] = now
+    if now - _alert_last_gate < _ALERT_POLL_S:
+        return
+    _alert_last_gate = now
     with _alert_poll_lock:
         if _alert_polling:
             return
@@ -1139,6 +1160,11 @@ def _alert_admin_state(now=None):
     now = now or time.time()
     with _alert_lock:
         snap = dict(_alert_state)
+    if not snap.get("last_ok"):
+        # This process has not seen a full success yet (fresh
+        # boot); fall back to the durable record before claiming
+        # "never" on the admin page.
+        snap["last_ok"] = _alert_last_ok_persisted()
 
     def label(ts):
         if not ts:
