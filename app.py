@@ -3618,7 +3618,7 @@ HOME = """<!doctype html>
 {% endif %}
 <div class="adslot" data-ad-slot="home-1" style="border-style:solid; border-color:#ffc933; background:#fffdf4;">
   <p class="adslot-tag">AD</p>
-    <p style="margin:0 0 4px; font-size:26px; font-weight:900; letter-spacing:.04em; color:#16283f;">AOBE PUBLISHING</p>
+    <p style="margin:0 0 6px;"><a href="https://aobepublishing.com" target="_blank" rel="noopener sponsored"><img src="{{ url_for('static', filename='aobe-publishing-letterpress.jpg') }}" alt="AOBE Publishing" style="width:100%; max-width:660px; display:block; margin:0 auto; border-radius:10px;"></a></p>
   <p style="margin:0 0 6px; color:#16283f; font-size:17px;">Your book, published everywhere — not just Amazon. Cover rejected by KDP? We fix it until they say yes.</p>
   <p style="margin:0 0 12px; color:#44586e;">The Works $499 flat · Cover fix $17.99</p>
   <p style="margin:0;"><a href="https://aobepublishing.com" target="_blank" rel="noopener sponsored" style="background:#ffc933; color:#16283f; font-weight:900; font-size:17px; padding:10px 26px; border-radius:10px; text-decoration:none; display:inline-block;">SEE HOW IT WORKS</a></p>
