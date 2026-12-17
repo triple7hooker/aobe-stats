@@ -433,12 +433,20 @@ def _trial_state(user):
 def inject_user():
     u = current_user()
     free_open = _free_pro_open()
-    _bb_text, _bb_kind, _bb_lead, _bb_url = _billboard_current()
+    try:
+        _bb_text, _bb_kind, _bb_lead, _bb_url = _billboard_current()
+    except Exception:
+        # The billboard must never take a page down with it:
+        # any failure in the billboard/alert path degrades to
+        # no banner at all, and the page renders as it would
+        # with the board blank.
+        _bb_text, _bb_kind, _bb_lead, _bb_url = "", "", "", ""
     return {"user": u,
             "billboard": _bb_text,
             "billboard_kind": _bb_kind,
             "billboard_lead": _bb_lead,
             "billboard_url": _bb_url,
+            "billboard_logo": _billboard_logo_ok(),
             "stripe_monthly": STRIPE_PRO_MONTHLY,
             "stripe_yearly": STRIPE_PRO_YEARLY,
             "stripe_founding_monthly": STRIPE_FOUNDING_MONTHLY,
@@ -708,6 +716,30 @@ _BILLBOARD_KEY = "billboard_message"
 _BILLBOARD_TTL = 20.0
 _billboard_cache = {"value": "", "at": 0.0}
 
+# AOBE Alert logo bookends (owner rule, Dec 16 2026 — NOT
+# negotiable): Randy's AOBE Alert logo sits at the BEGINNING and
+# the END of the billboard, full height of the banner, on every
+# page and in every state (owner message, alert, test). The file
+# ships at the repo root next to app.py and is served by the
+# /aobe-alert-logo.webp route below. If the asset is ever missing
+# the banner simply renders without the caps — the billboard must
+# never break or take a page down with it.
+_BILLBOARD_LOGO_FILE = "aobe-alert-logo.webp"
+_billboard_logo_cache = {"ok": False, "at": 0.0}
+
+
+def _billboard_logo_ok():
+    now = time.time()
+    if now - _billboard_logo_cache["at"] < _BILLBOARD_TTL:
+        return _billboard_logo_cache["ok"]
+    try:
+        ok = os.path.isfile(os.path.join(
+            app.root_path, _BILLBOARD_LOGO_FILE))
+    except Exception:
+        ok = False
+    _billboard_logo_cache.update(ok=ok, at=now)
+    return ok
+
 
 def _billboard_get(force=False):
     now = time.time()
@@ -777,9 +809,15 @@ def admin_billboard():
         else:
             _billboard_set(request.form.get("message", ""))
         return redirect(url_for("admin_billboard", key=key))
+    state = _alert_admin_state()
+    if state.get("poller_stale") and _keeper_wanted():
+        # The watch itself is down: kick the poller from here.
+        # This only starts the background poll thread — this
+        # page never fetches a feed itself.
+        _alerts_maybe_poll()
     return render_template_string(
         ADMIN_BILLBOARD, current=_billboard_get(force=True), key=key,
-        alerts=_alert_admin_state(), effective=_billboard_current())
+        alerts=state, effective=_billboard_current())
 
 
 # ---------------------------------------------------------------------------
@@ -824,6 +862,20 @@ def admin_billboard():
 # ---------------------------------------------------------------------------
 
 _ALERT_POLL_S = 300.0
+# Fail-proofing (Dec 16, 2026, Randy's standard: "the whole site
+# can go down but the safeguards in this WILL NOT FAIL"):
+# * the FIRST poll after a boot comes ~30s in, not one cadence —
+#   a restart must not leave a 5-minute blind window. The poll
+#   runs on its own thread, off the request path, so this does
+#   not touch the render path's no-sync-fetch rule.
+_ALERT_FIRST_POLL_S = 30.0
+# * every feed fetch gets one immediate retry — a single
+#   transient blip must not cost a whole cadence.
+_ALERT_RETRY_PAUSE_S = 2.0
+# * the watch watches itself: no completed poll in 15 minutes
+#   (three missed cadences) is STALE and says so, loudly, on the
+#   admin page — never silently.
+_ALERT_STALE_S = 900.0
 _ALERT_UA = "AOBEStats/1.0 (aobestats.com billboard alerts)"
 _NWS_ALERTS_URL = "https://api.weather.gov/alerts/active?area=CO"
 _IPAWS_FEED_URL = ("https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE"
@@ -836,22 +888,33 @@ _ALERT_TEST_SECONDS = 20 * 60
 _TEST_UNTIL_KEY = "billboard_test_until"
 _TEST_LOG_KEY = "billboard_test_log"
 _ALERT_LAST_OK_KEY = "billboard_alert_last_ok"
+_ALERT_LAST_POLL_KEY = "billboard_alert_last_poll"
+_ALERT_SNAPSHOT_KEY = "billboard_alert_snapshot"
+# A persisted alert snapshot is adopted after a restart only
+# while it is fresh — at most two cadences old. Older than that
+# it is history, not a live alert, and the board waits for the
+# first post-boot poll instead.
+_ALERT_SNAPSHOT_MAX_AGE_S = 2 * _ALERT_POLL_S
 
 _alert_lock = threading.Lock()
 _alert_state = {"amber": None, "weather": None, "amber_count": 0,
                 "weather_count": 0, "last_poll": 0.0, "last_ok": 0.0,
                 "last_errors": ""}
-# Boot grace: the first poll comes one cadence after startup, so
-# a cold start never stacks a feed fetch on the first hits (the
-# render path's no-sync-fetch rule covers the keeper too). The
-# cadence gate is its own clock: _alert_state["last_poll"] is a
-# display stamp that only a real, completed poll may set — a
-# freshly booted process honestly shows "never" for Last check
-# until its first poll lands, instead of dressing the boot time
-# up as a check.
-_alert_last_gate = time.time()
+# Boot grace, shortened (Dec 16 hardening): the first poll comes
+# _ALERT_FIRST_POLL_S after startup — long enough to stay clear
+# of the boot burst, short enough that a restart's blind window
+# is ~30 seconds, not a full cadence. The poll runs on its own
+# thread, off the request path. The cadence gate is its own
+# clock: _alert_state["last_poll"] is a display stamp that only
+# a real, completed poll may set — a freshly booted process
+# honestly shows "never" for Last check until its first poll
+# lands, instead of dressing the boot time up as a check.
+_alert_last_gate = time.time() - (_ALERT_POLL_S
+                                  - _ALERT_FIRST_POLL_S)
 _alert_poll_lock = threading.Lock()
 _alert_polling = False
+_alert_rehydrated = False
+_ALERT_BOOTED_AT = time.time()
 _test_cache = {"until": 0.0, "at": 0.0}
 
 
@@ -860,6 +923,19 @@ def _alert_fetch(url, timeout=12):
         url, headers={"User-Agent": _ALERT_UA, "Accept": "*/*"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", "replace")
+
+
+def _alert_fetch_retry(url, fetch):
+    """Fetch with one immediate retry. A single transient blip
+    (connection reset, a 503) must not fail a whole leg for a
+    full 5-minute cadence — the second attempt lands seconds
+    later, still inside the same poll."""
+    try:
+        return fetch(url)
+    except Exception:
+        if _ALERT_RETRY_PAUSE_S:
+            time.sleep(_ALERT_RETRY_PAUSE_S)
+        return fetch(url)
 
 
 def _alert_parse_ts(value):
@@ -1019,18 +1095,93 @@ def _alert_last_ok_persisted():
         return 0.0
 
 
+def _alert_last_poll_persisted():
+    """The durable record of the last COMPLETED poll (clean or
+    not — a poll that ran proves the watch is alive). Kept next
+    to the last-ok stamp so poller staleness can be judged
+    across restarts, not just inside one process."""
+    try:
+        return float(_bb_setting_get(_ALERT_LAST_POLL_KEY) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _alert_poller_stale(now=None):
+    """(stale, minutes) — is the alert watch itself down? The
+    watch is stale when no poll has completed in _ALERT_STALE_S
+    (three missed cadences). Measured from the later of the
+    last completed poll (memory or the durable record) and
+    this process's boot: a just-booted process is "starting",
+    not stale — its first poll lands ~30s in."""
+    now = now or time.time()
+    with _alert_lock:
+        last = _alert_state.get("last_poll") or 0.0
+    last = max(last, _alert_last_poll_persisted())
+    ref = max(last, _ALERT_BOOTED_AT)
+    return (now - ref) > _ALERT_STALE_S, int((now - ref) // 60)
+
+
+def _alert_maybe_rehydrate():
+    """Adopt the last persisted alert snapshot, once per
+    process, before the first post-boot poll lands — so a
+    restart in the middle of a live alert does not blank the
+    board back to the owner's message while the first poll is
+    still ~30s out. Only the alerts are adopted, never the
+    stamps (Last check stays honestly "never" until a real
+    poll completes), and only while the snapshot is fresh
+    (<= _ALERT_SNAPSHOT_MAX_AGE_S old): older than that it is
+    history, not a live alert. The first real poll then
+    confirms or clears what was adopted. Best-effort: any
+    failure leaves the in-memory state exactly as it was."""
+    global _alert_rehydrated
+    if _alert_rehydrated:
+        return
+    _alert_rehydrated = True
+    try:
+        with _alert_lock:
+            if _alert_state.get("last_poll"):
+                return
+        raw = _bb_setting_get(_ALERT_SNAPSHOT_KEY)
+        if not raw:
+            return
+        snap = json.loads(raw)
+        if (time.time() - float(snap.get("at") or 0.0)
+                > _ALERT_SNAPSHOT_MAX_AGE_S):
+            return
+        with _alert_lock:
+            if _alert_state.get("last_poll"):
+                return
+            _alert_state.update(
+                amber=snap.get("amber"),
+                weather=snap.get("weather"),
+                amber_count=snap.get("amber_count") or 0,
+                weather_count=snap.get("weather_count") or 0)
+    except Exception:
+        pass
+
+
 def _alerts_poll(fetch=None):
     """One poll of both feeds -> refresh the cached alert state.
-    Best-effort per feed: a failure keeps the last good state for
-    that feed out of the way (the cached entry is cleared only on
-    a successful poll) and is noted for the admin page."""
+    The legs are isolated and best-effort: one feed failing
+    never blocks the other's alerts, a failed leg keeps its
+    last verified state (alert AND count), and every failure is
+    noted for the admin page. Every fetch gets one retry inside
+    the cycle. A completed poll — clean or not — stamps
+    last_poll in memory AND in the durable store, and persists
+    an alert snapshot, so the watch's liveness and its current
+    alerts both survive a restart."""
     fetch = fetch or _alert_fetch
     now = time.time()
     errors = []
-    weather, weather_count = _alert_state["weather"], 0
-    amber, amber_count = _alert_state["amber"], 0
+    with _alert_lock:
+        prior = dict(_alert_state)
+    weather = prior.get("weather")
+    weather_count = prior.get("weather_count") or 0
+    amber = prior.get("amber")
+    amber_count = prior.get("amber_count") or 0
     try:
-        payload = json.loads(fetch(_NWS_ALERTS_URL))
+        payload = json.loads(_alert_fetch_retry(_NWS_ALERTS_URL,
+                                                fetch))
         live = [a for a in _alerts_from_nws(payload)
                 if not _alert_expired(a, now)]
         weather_count = len(live)
@@ -1038,22 +1189,52 @@ def _alerts_poll(fetch=None):
     except Exception as exc:
         errors.append(f"weather: {exc}")
     try:
-        entries = _ipaws_entries(fetch(_IPAWS_FEED_URL))
+        entries = _ipaws_entries(
+            _alert_fetch_retry(_IPAWS_FEED_URL, fetch))
         cands = [e for e in entries
                  if e["event"] == "CAE" and "08" in e["states"]
                  and e["link"]]
         amber_found = None
+        verdicts = 0
         for e in cands[:3]:
             try:
-                cap = _alert_from_cap(fetch(e["link"]))
+                cap = _alert_from_cap(
+                    _alert_fetch_retry(e["link"], fetch))
+                verdicts += 1
             except Exception:
+                # Unreadable (fetch failed twice, or the CAP
+                # would not parse): NO verdict from this entry.
                 cap = None
             if cap and not _alert_expired(cap, now):
                 cap["url"] = e["link"]
                 amber_found = cap
                 break
-        amber = amber_found
-        amber_count = 1 if amber_found else 0
+        if amber_found is not None:
+            amber, amber_count = amber_found, 1
+        elif cands and verdicts < len(cands[:3]):
+            # The feed still lists a Colorado AMBER activation
+            # but at least one listed CAP could not be read at
+            # all, and none verified. NEVER display anything
+            # unverified — and never drop a verified alert over
+            # a network blip either: keep the last verified
+            # alert while its CAP link is still listed (the
+            # next poll retries the fetch), and say so on the
+            # admin page via the error line.
+            errors.append(
+                "amber: a listed CAP could not be fetched; "
+                "keeping the last verified alert, retrying "
+                "next check")
+            if (amber and amber.get("url")
+                    in [e["link"] for e in cands]
+                    and not _alert_expired(amber, now)):
+                amber_count = 1
+            else:
+                amber, amber_count = None, 0
+        else:
+            # The feed was read and every listed CAP gave a
+            # verdict — none is a live Colorado AMBER alert.
+            # Authoritative clear.
+            amber, amber_count = None, 0
     except Exception as exc:
         errors.append(f"amber: {exc}")
     with _alert_lock:
@@ -1063,10 +1244,24 @@ def _alerts_poll(fetch=None):
             last_errors="; ".join(errors))
         if not errors:
             _alert_state["last_ok"] = now
-            try:
-                _bb_setting_set(_ALERT_LAST_OK_KEY, repr(now))
-            except Exception:
-                pass
+    # Durable stamps + snapshot (best-effort; a store failure
+    # must never fail the poll itself).
+    try:
+        _bb_setting_set(_ALERT_LAST_POLL_KEY, repr(now))
+    except Exception:
+        pass
+    if not errors:
+        try:
+            _bb_setting_set(_ALERT_LAST_OK_KEY, repr(now))
+        except Exception:
+            pass
+    try:
+        _bb_setting_set(_ALERT_SNAPSHOT_KEY, json.dumps({
+            "amber": amber, "weather": weather,
+            "amber_count": amber_count,
+            "weather_count": weather_count, "at": now}))
+    except Exception:
+        pass
     return dict(_alert_state)
 
 
@@ -1093,8 +1288,15 @@ def _alerts_maybe_poll():
             with _alert_poll_lock:
                 _alert_polling = False
 
-    threading.Thread(target=_run, daemon=True,
-                     name="aobe-alerts").start()
+    try:
+        threading.Thread(target=_run, daemon=True,
+                         name="aobe-alerts").start()
+    except Exception:
+        # A thread that never started must not wedge the
+        # polling flag — that would stop every future poll,
+        # silently, forever.
+        with _alert_poll_lock:
+            _alert_polling = False
 
 
 # --- Test mode ---------------------------------------------------------------
@@ -1140,6 +1342,7 @@ def _billboard_current(now=None):
     now. Priority: test mode, then AMBER, then weather, then the
     owner's message. Alert headlines are the feed's own words."""
     now = now or time.time()
+    _alert_maybe_rehydrate()
     if _alert_test_active(now):
         return (_ALERT_TEST_TEXT, "test", "\u26a0 TEST", "")
     with _alert_lock:
@@ -1156,8 +1359,11 @@ def _billboard_current(now=None):
 
 def _alert_admin_state(now=None):
     """Alert-layer state for /admin/billboard: last poll, what is
-    active, and the test-mode status."""
+    active, the test-mode status, and whether the poller itself
+    has gone stale (the watch watching itself)."""
     now = now or time.time()
+    _alert_maybe_rehydrate()
+    stale, stale_minutes = _alert_poller_stale(now)
     with _alert_lock:
         snap = dict(_alert_state)
     if not snap.get("last_ok"):
@@ -1183,6 +1389,8 @@ def _alert_admin_state(now=None):
     return {
         "last_poll_label": label(snap.get("last_poll") or 0),
         "last_ok_label": label(snap.get("last_ok") or 0),
+        "poller_stale": stale,
+        "stale_minutes": stale_minutes,
         "errors": snap.get("last_errors") or "",
         "amber": brief(snap.get("amber")),
         "weather": brief(snap.get("weather")),
@@ -2620,10 +2828,22 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
    (10s base plus ~1s per 2-3 words) before the next burst. The
    bar's box never changes size, so nothing on the page shifts. */
 .billboard { background: linear-gradient(180deg,#ffe066 0%,#ffc933 55%,#f5a300 100%);
-  color:#0070f0; text-align:center; font-weight:900;
+  color:#0070f0; font-weight:900;
   font-size: clamp(20px, 4.6vw, 32px); line-height:1.22;
-  letter-spacing:.01em; padding: 14px 18px; overflow:hidden;
-  border-bottom: 3px solid #b97e00; }
+  letter-spacing:.01em; overflow:hidden;
+  border-bottom: 3px solid #b97e00;
+  display:flex; align-items:stretch; padding:0; }
+/* AOBE Alert logo bookends (owner rule, Dec 16 2026 — on every
+   board, not negotiable): the logo caps the BEGINNING and the END
+   of the banner at its full height; the message lives fenced in
+   the middle block and can never run under a cap. The caps are
+   solid black (the logo's own ground), shrink proportionally on
+   narrow screens, and never disappear. */
+.billboard .bb-logo { background:#000; object-fit:contain;
+  align-self:stretch; flex:0 1 auto;
+  width: clamp(72px, 19vw, 190px); min-width:56px; }
+.billboard .bb-mid { flex:1 1 auto; min-width:0; overflow:hidden;
+  text-align:center; padding: 14px 10px; }
 .billboard .bb-in { display:inline-block; white-space:nowrap;
   will-change: transform; }
 .billboard.bb-run .bb-in {
@@ -2839,18 +3059,19 @@ HEADER = """
   {% endif %}
 </div>
 {% if billboard %}
-<div class="billboard{% if billboard_kind %} bb-{{ billboard_kind }}{% endif %}"><span class="bb-in">{% if billboard_lead %}<span class="bb-lead">{{ billboard_lead }}</span> {% endif %}{{ billboard }}{% if billboard_url %} <a class="bb-details" href="{{ billboard_url }}" target="_blank" rel="noopener">Details</a>{% endif %}</span></div>
+<div class="billboard{% if billboard_kind %} bb-{{ billboard_kind }}{% endif %}">{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="AOBE Alert" onerror="this.remove()">{% endif %}<span class="bb-mid"><span class="bb-in">{% if billboard_lead %}<span class="bb-lead">{{ billboard_lead }}</span> {% endif %}{{ billboard }}{% if billboard_url %} <a class="bb-details" href="{{ billboard_url }}" target="_blank" rel="noopener">Details</a>{% endif %}</span></span>{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="" aria-hidden="true" onerror="this.remove()">{% endif %}</div>
 <script>
 (function(){var b=document.querySelector('.billboard');if(!b)return;
 var i=b.querySelector('.bb-in');if(!i)return;
+var m=b.querySelector('.bb-mid');
 if(window.matchMedia&&
 matchMedia('(prefers-reduced-motion: reduce)').matches)return;
 var words=(i.textContent||'').trim().split(/\\s+/).filter(Boolean).length;
 var hold=10000+Math.round(words/2.5)*1000;
-var over=i.offsetWidth-(b.clientWidth-36);
+var over=i.offsetWidth-((m?m.clientWidth:b.clientWidth)-20);
 var shift=0,dur=0;
 if(over>0){shift=over+10;dur=Math.max(4000,Math.round(shift/35)*1000);
-b.style.textAlign='left';
+(m||b).style.textAlign='left';
 b.style.setProperty('--bbshift',shift+'px');
 b.style.setProperty('--bbdur',(dur/1000)+'s');}
 function flash(){b.classList.remove('bb-run');void b.offsetWidth;
@@ -4457,6 +4678,14 @@ ADMIN_BILLBOARD = """<!doctype html>
   comes from the National Weather Service; AMBER alerts come
   from FEMA IPAWS (the EAS feed). Both are checked about every
   5 minutes.</p>
+  {% if alerts.poller_stale %}
+  <p style="color:#b00020; font-weight:800; font-size:17px;">
+  &#9888; ALERT POLLER STALE — no completed check in over
+  {{ alerts.stale_minutes }} minutes. A live alert might not
+  reach the board. The watch re-arms itself as pages load; if
+  this warning is still here in 15 minutes, the server needs
+  a look.</p>
+  {% endif %}
   <p>Last check: <b>{{ alerts.last_poll_label }}</b>
   (last full success: {{ alerts.last_ok_label }})<br>
   {% if alerts.amber %}
@@ -4942,6 +5171,27 @@ def assetlinks():
     return resp
 
 
+@app.route("/aobe-alert-logo.webp")
+def aobe_alert_logo():
+    """The AOBE Alert logo that bookends the billboard (beginning
+    and end, full banner height — owner rule, Dec 16 2026). The
+    file ships at the repo root next to app.py; served here the
+    same way assetlinks.json is, with a long cache lifetime since
+    the mark does not change. A missing file is a plain 404 and
+    the billboard renders without the caps (see _billboard_logo_ok).
+    """
+    path = os.path.join(app.root_path, _BILLBOARD_LOGO_FILE)
+    try:
+        with open(path, "rb") as fh:
+            body = fh.read()
+    except OSError:
+        abort(404)
+    resp = make_response(body)
+    resp.headers["Content-Type"] = "image/webp"
+    resp.headers["Cache-Control"] = "public, max-age=604800"
+    return resp
+
+
 @app.route("/google5f7637d7ef94e813.html")
 def google_site_verification():
     """Google Search Console ownership verification file. Google
@@ -5138,6 +5388,7 @@ def _edge_rows():
 
 _KEEPER_TICK_S = 20
 _keeper_started = False
+_keeper_thread = None
 _keeper_lock = threading.Lock()
 
 
@@ -5201,15 +5452,28 @@ def _keeper_loop():
 
 
 def _start_keeper():
-    global _keeper_started
+    """Start the keeper — and RE-ARM it if its thread has died.
+    The old shape trusted a once-set flag forever: a dead keeper
+    could never come back, and with it the alert poller, the
+    board warmer, everything — silently. Now the thread itself
+    is the truth: before_request calls this on every request,
+    so the next page load after a keeper death revives it."""
+    global _keeper_started, _keeper_thread
     with _keeper_lock:
-        if _keeper_started:
-            return
+        if _keeper_thread is not None:
+            if _keeper_thread.is_alive():
+                return
+            _keeper_thread = None  # died — fall through, re-arm
+        elif _keeper_started:
+            return  # started once, unwanted here (tests/tooling)
         _keeper_started = True
     if not _keeper_wanted():
         return
-    threading.Thread(target=_keeper_loop, daemon=True,
-                     name="aobe-keeper").start()
+    thread = threading.Thread(target=_keeper_loop, daemon=True,
+                              name="aobe-keeper")
+    with _keeper_lock:
+        _keeper_thread = thread
+    thread.start()
 
 
 @app.before_request
