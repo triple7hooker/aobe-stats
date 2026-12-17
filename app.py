@@ -1357,6 +1357,33 @@ def _billboard_current(now=None):
     return (_billboard_get(), "", "", "")
 
 
+@app.route("/billboard.json")
+def billboard_json():
+    """Public, read-only status of the sign (Dec 17, 2026): the
+    same state the HTML billboard is showing right now, as JSON,
+    so other AOBE sites (aobeinc.com first) can carry the same
+    sign. Built ONLY from _billboard_current() — the one source
+    of truth the pages render from — so the JSON can never drift
+    from the sign. The text is exactly what the sign shows,
+    badge wording included (the "Details" link is page furniture,
+    not sign text, and stays out). CORS is open: this is public
+    information, printed on every page of the site."""
+    text, kind, lead, _url = _billboard_current()
+    full = f"{lead} {text}" if lead else text
+    with _alert_lock:
+        last_poll = _alert_state.get("last_poll") or 0.0
+    if not last_poll:
+        last_poll = _alert_last_poll_persisted()
+    updated = (datetime.fromtimestamp(last_poll, timezone.utc)
+               .isoformat(timespec="seconds") if last_poll else "")
+    resp = make_response(jsonify({
+        "state": kind or "message",
+        "text": full,
+        "updated": updated}))
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
 def _alert_admin_state(now=None):
     """Alert-layer state for /admin/billboard: last poll, what is
     active, the test-mode status, and whether the poller itself
