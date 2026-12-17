@@ -12,6 +12,7 @@ Then open http://127.0.0.1:5057
 Data comes from provider.py — mock games until API_SPORTS_KEY is set.
 """
 
+import atexit
 import hashlib
 import json
 import math
@@ -623,6 +624,49 @@ _PAGE_BUCKETS = {"home": "home", "game_page": "game",
 _VISIT_PAGES = ["home", "game", "player", "pro", "props", "edge"]
 
 
+# Dec 17, 2026 (speed fix a2): counts are aggregated in memory
+# and flushed off the response path — by the keeper tick (every
+# _KEEPER_TICK_S), by the /admin/stats read, and at process exit.
+# The diagnosis (stats-slowness-diagnosis-dec17.md) showed the
+# synchronous per-view _db() was the last mandatory remote toll
+# on every page: when the store's latency degraded, every page
+# slowed by exactly that toll. Trade-offs, accepted knowingly:
+# counts in the store can lag one keeper tick, and a hard crash
+# loses the unflushed tail (< one tick, or < _VISIT_FLUSH_MAX).
+_VISIT_PENDING = {}
+_VISIT_PENDING_TOTAL = [0]
+_VISIT_PENDING_LOCK = threading.Lock()
+_VISIT_FLUSH_MAX = 500
+
+
+def _visit_flush():
+    """Write the aggregated in-memory counts to the store with
+    ONE _db() call. Best-effort: on failure the batch goes back
+    into the pending map for the next flush."""
+    with _VISIT_PENDING_LOCK:
+        if not _VISIT_PENDING:
+            return
+        batch = dict(_VISIT_PENDING)
+        _VISIT_PENDING.clear()
+        _VISIT_PENDING_TOTAL[0] = 0
+    try:
+        conn = _db()
+        for (day, page), n in batch.items():
+            conn.execute(
+                "INSERT INTO visits (day, page, count) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(day, page) "
+                "DO UPDATE SET count = count + ?",
+                (day, page, n, n))
+        conn.commit()
+        conn.close()
+    except Exception:
+        with _VISIT_PENDING_LOCK:
+            for key, n in batch.items():
+                _VISIT_PENDING[key] = _VISIT_PENDING.get(key, 0) + n
+                _VISIT_PENDING_TOTAL[0] += n
+
+
 @app.after_request
 def _count_visit(response):
     try:
@@ -630,17 +674,23 @@ def _count_visit(response):
             bucket = _PAGE_BUCKETS.get(request.endpoint or "")
             if bucket:
                 day = datetime.now(DENVER).strftime("%Y-%m-%d")
-                conn = _db()
-                conn.execute(
-                    "INSERT INTO visits (day, page, count) VALUES (?, ?, 1) "
-                    "ON CONFLICT(day, page) "
-                    "DO UPDATE SET count = count + 1",
-                    (day, bucket))
-                conn.commit()
-                conn.close()
+                with _VISIT_PENDING_LOCK:
+                    key = (day, bucket)
+                    _VISIT_PENDING[key] = _VISIT_PENDING.get(key, 0) + 1
+                    _VISIT_PENDING_TOTAL[0] += 1
+                    overflow = _VISIT_PENDING_TOTAL[0] >= _VISIT_FLUSH_MAX
+                if overflow:
+                    # The keeper tick is the normal flusher; this
+                    # bound only fires if it is dead or stalled,
+                    # and it keeps the pending map (and any loss
+                    # window) small.
+                    _visit_flush()
     except Exception:
         pass
     return response
+
+
+atexit.register(_visit_flush)
 
 
 # ---------------------------------------------------------------------------
@@ -693,6 +743,7 @@ def store_go(key):
 def admin_stats():
     if not _admin_ok(request.args.get("key", "")):
         abort(403)
+    _visit_flush()  # the admin read always includes the latest views
     today = datetime.now(DENVER).date()
     conn = _db()
     by_day = {}
@@ -954,7 +1005,12 @@ def admin_odds_markets():
 # ---------------------------------------------------------------------------
 
 _BILLBOARD_KEY = "billboard_message"
-_BILLBOARD_TTL = 20.0
+# 60s (Dec 17 speed fix a3; was 20s): the message set/clear, the
+# tone switch and this cache all live in the one process, and the
+# setters refresh the cache on the spot — a longer TTL only cuts
+# cold-cache store reads at low traffic, where the worst spikes
+# were seen. The same TTL gates the tone and logo caches.
+_BILLBOARD_TTL = 60.0
 _billboard_cache = {"value": "", "at": 0.0}
 
 # AOBE Alert logo bookends (owner rule, Dec 16 2026 — NOT
@@ -1609,7 +1665,9 @@ def _alerts_maybe_poll():
 
 def _alert_test_until(force=False):
     now = time.time()
-    if not force and now - _test_cache["at"] < 5.0:
+    # 30s cache (Dec 17 speed fix a3; was 5s): test start/stop
+    # update this cache in-process, so the longer TTL is safe.
+    if not force and now - _test_cache["at"] < 30.0:
         return _test_cache["until"]
     until = 0.0
     try:
@@ -5814,6 +5872,12 @@ def _keeper_tick():
         # Billboard alert layer: poll the NWS + IPAWS feeds on
         # their own ~5-minute gate, off the request path.
         _alerts_maybe_poll()
+    except Exception:
+        pass
+    try:
+        # Visit counts: flush the in-memory aggregates noted by
+        # _count_visit (the response path itself does no store IO).
+        _visit_flush()
     except Exception:
         pass
 
