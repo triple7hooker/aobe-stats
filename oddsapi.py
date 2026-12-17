@@ -1,0 +1,653 @@
+"""
+AOBE Stats — The Odds API player-prop source (Dec 17, 2026).
+
+Why this module exists: the API-Sports odds products the site
+already pays for carry NO basketball player lines at all and only
+mislabeled football fragments (proven by the live /admin/odds-
+markets probe, Dec 17, 2026 — NBA/NCAAB payloads are team markets
+only; the NFL payload's "rushing" market is rushing ATTEMPTS, which
+the old parser would have served as rushing YARDS). The Odds API
+(the-odds-api.com) is the dedicated prop source: real US-book
+player lines (DraftKings / FanDuel / BetMGM) for the NBA and NFL.
+
+What it does, and only that:
+
+- Feeds the EXISTING props board. Lines come out in exactly the
+  shape apisports.parse_player_prop_lines produces —
+  {player-slug: [(market, stat, line)]} with the same market/stat
+  labels and the same slugify — so board assembly and the Hawk
+  math in provider.py never change. provider.py merges these
+  lines over the vendor's (see merge_props) and the warmer asks
+  for refreshes (see maybe_refresh); page views never call out.
+- NBA (basketball_nba): player_points, player_rebounds,
+  player_assists, player_threes.
+- NFL (americanfootball_nfl): player_pass_yds, player_rush_yds,
+  player_reception_yds, player_receptions. The Odds API also
+  lists player_pass_tds / player_rush_tds, but the board has no
+  stat label or history series for touchdown counts, so those
+  markets are never requested (they would cost credits for
+  lines no card could ever use).
+- Line choice: per game + market, ONE bookmaker — draftkings,
+  then fanduel, then betmgm, then the first book in the payload
+  that offers the market. Within that book, the main line only:
+  alternate points for the same player (when a book lists them
+  in the same market) lose to the point whose Over/Under prices
+  sit closest to the standard -110/-110.
+
+FREE-TIER CREDIT DISCIPLINE (the free plan is 500 credits a
+month, and this module treats them like they're Randy's money):
+
+- One event-odds call costs len(markets) x len(regions) credits
+  = 4 credits here (4 markets, regions=us). The events-list call
+  is free at the vendor and is still cached for an hour.
+- A durable monthly counter (guard_state store, api
+  "__oddsapi__", one row per UTC month — the same store and
+  pattern as the API-Sports budget mirror) stops ALL calls at
+  MONTHLY_CREDIT_CAP = 450 for the month. The count is written
+  through on every spend, before the request is even parsed:
+  a call we made counts against us whether or not it answered.
+- Cadence per game: only games starting within 24 hours, a
+  refresh at most every REFRESH_S (2 hours) pregame, and no
+  calls at all once the game is 15 minutes past its start.
+  Fetched lines live in the durable store (api "oddsapi", one
+  row per OUR game id) with their fetch timestamp, so a restart
+  resumes both the lines and the cadence instead of re-buying
+  them. A failed or empty fetch never overwrites good cached
+  lines: the lines and their timestamp stay, only the cadence
+  stamp moves.
+
+DORMANCY: with THE_ODDS_API_KEY absent or empty the module is
+fully dormant — no calls, no errors, merge_props returns the
+vendor lines untouched and the board behaves exactly as it did
+before this module existed.
+
+Nothing here ever derives a line from a player's averages or
+invents one: a line exists only because a bookmaker published
+it in a payload we fetched.
+"""
+
+import json
+import os
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+import apisports
+
+BASE = "https://api.the-odds-api.com/v4"
+REGIONS = "us"
+HTTP_TIMEOUT = 15
+
+# Free-tier guardrails (see module docstring).
+MONTHLY_CREDIT_CAP = 450     # of the free plan's 500 credits/month
+REFRESH_S = 2 * 3600         # per-game refresh cadence, pregame
+WINDOW_S = 24 * 3600         # only games starting within a day
+AFTER_START_S = 15 * 60      # no calls once a game is this far in
+EVENTS_TTL_S = 3600          # events-list cache (the call is free)
+MATCH_TOLERANCE_S = 3 * 3600  # commence time vs our start_ts
+ATTEMPT_RETRY_S = 1800       # failed/no-match attempt throttle
+
+# Odds API market key -> (market label, stat label). The labels
+# are the board's existing vocabulary (apisports._PROP_MARKETS):
+# a line only becomes a card when the player's history series
+# carries the stat label, so any market without one is excluded.
+NBA_MARKETS = {
+    "player_points": ("Points", "Pts"),
+    "player_rebounds": ("Rebounds", "Reb"),
+    "player_assists": ("Assists", "Ast"),
+    "player_threes": ("Threes", "3PT"),
+}
+NFL_MARKETS = {
+    "player_pass_yds": ("Passing Yards", "Pass Yds"),
+    "player_rush_yds": ("Rushing Yards", "Rush Yds"),
+    "player_reception_yds": ("Receiving Yards", "Rec Yds"),
+    "player_receptions": ("Receptions", "Rec"),
+}
+
+# Our league name -> (Odds API sport key, market map). NBA and
+# NFL only: NCAAB/NCAAF player props barely exist at US books.
+LEAGUES = {
+    "NBA": ("basketball_nba", NBA_MARKETS),
+    "NFL": ("americanfootball_nfl", NFL_MARKETS),
+}
+
+BOOK_PREFERENCE = ("draftkings", "fanduel", "betmgm")
+
+_PROPS_API = "oddsapi"        # guard_state api: per-game prop rows
+_CREDITS_API = "__oddsapi__"  # guard_state api: monthly credit row
+
+_LOCK = threading.Lock()
+_events_cache = {}  # sport key -> (expires epoch, [event, ...])
+_props_mem = {}     # our game id -> durable row dict (mirror)
+_attempts = {}      # our game id -> epoch of last failed attempt
+_credits_mem = {"month": None, "credits": 0, "loaded": False}
+
+
+def _api_key():
+    return os.environ.get("THE_ODDS_API_KEY", "").strip()
+
+
+def enabled():
+    """True only when a key is configured. Everything public in
+    this module checks this first and goes quiet without one."""
+    return bool(_api_key())
+
+
+# ---------------------------------------------------------------------------
+# Durable store helpers — the guard_state table, written and read
+# directly exactly like apisports' fixtures store and budget
+# mirror. Best-effort: any store failure leaves the in-memory
+# mirrors in charge and never raises into the caller.
+# ---------------------------------------------------------------------------
+
+def _store_read(api, game_id):
+    if not apisports._guard_store_configured():
+        return None
+    conn = None
+    try:
+        conn = apisports._guard_connect()
+        if conn is None:
+            return None
+        conn.execute(apisports._GUARD_TABLE_DDL)
+        row = conn.execute(
+            "SELECT payload FROM guard_state "
+            "WHERE api = ? AND game_id = ?",
+            (api, str(game_id))).fetchone()
+        if not row:
+            return None
+        data = json.loads(row[0])
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _store_write(api, game_id, payload):
+    if not apisports._guard_store_configured():
+        return False
+    conn = None
+    try:
+        conn = apisports._guard_connect()
+        if conn is None:
+            return False
+        conn.execute(apisports._GUARD_TABLE_DDL)
+        conn.execute(
+            "INSERT OR REPLACE INTO guard_state "
+            "(api, game_id, payload, updated_at) VALUES (?, ?, ?, ?)",
+            (api, str(game_id), json.dumps(payload), time.time()))
+        conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Monthly credit counter — durable, written through on every
+# spend, keyed to the UTC month. The cap is a hard stop: when it
+# is reached, maybe_refresh makes no calls at all.
+# ---------------------------------------------------------------------------
+
+def _month_key(now=None):
+    now = time.time() if now is None else now
+    return datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m")
+
+
+def _credits_load(now=None):
+    """Fold the durable monthly count into memory, once per
+    process (the max — another incarnation may have spent more).
+    A stored row for the current month is rewritten untouched,
+    which refreshes its updated_at so the guard store's 24-hour
+    prune never eats the counter mid-month."""
+    if _credits_mem["loaded"]:
+        return
+    _credits_mem["loaded"] = True
+    month = _month_key(now)
+    _credits_mem["month"] = month
+    stored = _store_read(_CREDITS_API, "credits-" + month)
+    if stored is not None:
+        try:
+            count = int(stored.get("credits") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count > _credits_mem["credits"]:
+            _credits_mem["credits"] = count
+        _store_write(_CREDITS_API, "credits-" + month,
+                     {"month": month, "credits": _credits_mem["credits"]})
+
+
+def credits_used(now=None):
+    """Credits counted against the current UTC month."""
+    _credits_load(now)
+    if _credits_mem["month"] != _month_key(now):
+        return 0
+    return _credits_mem["credits"]
+
+
+def _credits_spend(cost, now=None):
+    """Count `cost` credits against the month, durably, BEFORE
+    the call they pay for is parsed — a call we issued counts
+    whether or not it answered. Returns False (and spends
+    nothing) when the spend would cross MONTHLY_CREDIT_CAP."""
+    month = _month_key(now)
+    with _LOCK:
+        _credits_load(now)
+        if _credits_mem["month"] != month:
+            _credits_mem["month"] = month
+            _credits_mem["credits"] = 0
+        if _credits_mem["credits"] + cost > MONTHLY_CREDIT_CAP:
+            print(f"[aobe-stats] odds-api: monthly credit cap "
+                  f"reached ({_credits_mem['credits']}/"
+                  f"{MONTHLY_CREDIT_CAP}); no calls until next "
+                  f"month", flush=True)
+            return False
+        _credits_mem["credits"] += cost
+        total = _credits_mem["credits"]
+    _store_write(_CREDITS_API, "credits-" + month,
+                 {"month": month, "credits": total})
+    return True
+
+
+# ---------------------------------------------------------------------------
+# HTTP — one small GET helper. Returns the parsed JSON body, or
+# None on ANY failure (HTTP error, timeout, bad JSON). The
+# vendor's own usage headers are logged when present so the
+# live key's real allowance can be compared with our counter.
+# ---------------------------------------------------------------------------
+
+def _fetch_json(url):
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/json",
+        "User-Agent": "aobe-stats/1.0 (oddsapi props)"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            headers = getattr(resp, "headers", None)
+            if headers is not None:
+                try:
+                    used = headers.get("x-requests-used")
+                    left = headers.get("x-requests-remaining")
+                    if used is not None or left is not None:
+                        print(f"[aobe-stats] odds-api: vendor usage "
+                              f"used={used} remaining={left}",
+                              flush=True)
+                except Exception:
+                    pass
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        print(f"[aobe-stats] odds-api: GET failed "
+              f"({exc.__class__.__name__})", flush=True)
+        return None
+
+
+def _events(sport_key, now):
+    """The sport's event list, cached EVENTS_TTL_S. The vendor
+    charges nothing for this call; the cache exists so the
+    warmer's cadence never hammers it. None on failure (and
+    failures are not cached)."""
+    with _LOCK:
+        hit = _events_cache.get(sport_key)
+        if hit and hit[0] > now:
+            return hit[1]
+    url = (f"{BASE}/sports/{sport_key}/events?"
+           + urllib.parse.urlencode({"apiKey": _api_key()}))
+    data = _fetch_json(url)
+    if not isinstance(data, list):
+        return None
+    with _LOCK:
+        _events_cache[sport_key] = (now + EVENTS_TTL_S, data)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Event matching — our game dict (API-Sports team names + start
+# epoch) to an Odds API event (their team names + commence_time).
+# Conservative on purpose: BOTH teams must match (in either
+# orientation — neutral-site games flip home/away between feeds)
+# and the start must agree within MATCH_TOLERANCE_S. Anything
+# short of exactly one matching event is a skip: never guess.
+# ---------------------------------------------------------------------------
+
+_TOKEN_EXPANSIONS = {
+    "la": ("los", "angeles"),
+    "ny": ("new", "york"),
+}
+
+
+def _team_parts(name):
+    """(city token set, mascot token) for a team name, with the
+    common city abbreviations expanded. ("Los Angeles Lakers"
+    and "LA Lakers" both -> ({los, angeles}, lakers).)"""
+    toks = [t for t in apisports.slugify(name or "").split("-") if t]
+    expanded = []
+    for tok in toks:
+        expanded.extend(_TOKEN_EXPANSIONS.get(tok, (tok,)))
+    if not expanded:
+        return frozenset(), ""
+    return frozenset(expanded[:-1]), expanded[-1]
+
+
+def _teams_match(ours, theirs):
+    our_city, our_mascot = _team_parts(ours)
+    their_city, their_mascot = _team_parts(theirs)
+    if not our_mascot or our_mascot != their_mascot:
+        return False
+    if not our_city or not their_city:
+        return False
+    return bool(our_city & their_city)
+
+
+def _commence_ts(value):
+    """An Odds API commence_time ("2026-12-17T00:00:00Z") as an
+    epoch, or None when it does not parse."""
+    if not value:
+        return None
+    try:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def match_event(events, game):
+    """The one Odds API event for our game, or None — including
+    when two events match (ambiguous) or none does."""
+    start = game.get("start_ts")
+    if not start:
+        return None
+    matches = []
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        commence = _commence_ts(event.get("commence_time"))
+        if commence is None or abs(commence - float(start)) \
+                > MATCH_TOLERANCE_S:
+            continue
+        home_ok = _teams_match(game.get("home"),
+                               event.get("home_team")) \
+            and _teams_match(game.get("away"),
+                             event.get("away_team"))
+        swapped_ok = _teams_match(game.get("home"),
+                                  event.get("away_team")) \
+            and _teams_match(game.get("away"),
+                             event.get("home_team"))
+        if home_ok or swapped_ok:
+            matches.append(event)
+    return matches[0] if len(matches) == 1 else None
+
+
+# ---------------------------------------------------------------------------
+# Payload parsing — an event-odds response into the board's
+# shape. Pure function of the payload (unit-testable), no I/O.
+# ---------------------------------------------------------------------------
+
+def _book_rank(book, index):
+    key = (book or {}).get("key") or ""
+    if key in BOOK_PREFERENCE:
+        return (BOOK_PREFERENCE.index(key), index)
+    return (len(BOOK_PREFERENCE), index)
+
+
+def _main_lines(outcomes):
+    """{player-slug: main line} from one book's market outcomes.
+
+    Outcomes group by player (description) and point; a point is
+    a candidate only when the book offers its Over. The main
+    line is the candidate whose prices sit closest to -110 on
+    both sides — alternates are priced away from the main line,
+    which is exactly what makes them alternates. A one-sided
+    point (Over with no Under at the same point) scores as an
+    alternate by nature and only wins when nothing else exists.
+    """
+    by_player = {}
+    for outcome in outcomes or []:
+        if not isinstance(outcome, dict):
+            continue
+        player = str(outcome.get("description") or "").strip()
+        side = str(outcome.get("name") or "").strip().lower()
+        point = outcome.get("point")
+        if not player or side not in ("over", "under") \
+                or point is None:
+            continue
+        try:
+            point = float(point)
+        except (TypeError, ValueError):
+            continue
+        price = outcome.get("price")
+        by_player.setdefault(player, {}).setdefault(point, {})[side] \
+            = price
+    out = {}
+    for player, points in by_player.items():
+        best = None
+        for point, sides in points.items():
+            if "over" not in sides:
+                continue
+            over = sides.get("over")
+            score = abs((over if isinstance(over, (int, float))
+                         else -110) + 110)
+            under = sides.get("under")
+            if isinstance(under, (int, float)):
+                score += abs(under + 110)
+            else:
+                score += 1000  # one-sided: an alternate by nature
+            candidate = (score, point)
+            if best is None or candidate < best:
+                best = candidate
+        if best is not None:
+            out[apisports.slugify(player)] = best[1]
+    return out
+
+
+def parse_event_props(payload, market_map):
+    """{player-slug: [(market, stat, line)]} from one event-odds
+    payload. Per market, the highest-preference bookmaker that
+    offers it supplies every line — a (market, player) line
+    always comes from exactly one book."""
+    out = {}
+    books = [b for b in (payload or {}).get("bookmakers") or []
+             if isinstance(b, dict)]
+    ordered = [book for _rank, book in sorted(
+        enumerate(books), key=lambda t: _book_rank(t[1], t[0]))]
+    for market_key, (market, stat) in market_map.items():
+        for book in ordered:
+            markets = [m for m in book.get("markets") or []
+                       if isinstance(m, dict)]
+            found = next((m for m in markets
+                          if m.get("key") == market_key), None)
+            if found is None:
+                continue
+            lines = _main_lines(found.get("outcomes"))
+            if not lines:
+                continue
+            for slug, line in lines.items():
+                props = out.setdefault(slug, [])
+                if (market, stat, line) not in props:
+                    props.append((market, stat, line))
+            break  # one book per market
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Per-game prop rows — the durable cache the board reads. A row:
+# {"fetched_at": epoch of the last successful event-odds fetch,
+#  "lines_at": epoch the current lines were fetched,
+#  "lines": {slug: [[market, stat, line], ...]},
+#  "event_id": ..., "sport": ...}
+# fetched_at drives the cadence; lines_at is the honesty stamp
+# the board could show. A successful fetch that yields no lines
+# moves fetched_at only — the prior lines stay untouched.
+# ---------------------------------------------------------------------------
+
+def _props_load(game_id):
+    if game_id in _props_mem:
+        return _props_mem[game_id]
+    row = _store_read(_PROPS_API, game_id)
+    if row is not None:
+        _props_mem[game_id] = row
+    return row
+
+
+def _props_store(game_id, row):
+    _props_mem[game_id] = row
+    _store_write(_PROPS_API, game_id, row)
+
+
+def cached_props(game_id):
+    """({player-slug: [(market, stat, line)]}, lines_at) from the
+    durable cache — read-only, never fetches, never raises.
+    ({}, None) when nothing is cached."""
+    if game_id is None:
+        return {}, None
+    try:
+        row = _props_load(game_id)
+    except Exception:
+        return {}, None
+    if not row:
+        return {}, None
+    lines = {}
+    for slug, entries in (row.get("lines") or {}).items():
+        converted = []
+        for entry in entries or []:
+            try:
+                market, stat, line = entry
+                converted.append((market, stat, float(line)))
+            except (TypeError, ValueError):
+                continue
+        if converted:
+            lines[slug] = converted
+    return lines, row.get("lines_at")
+
+
+def merge_props(prop_lines, game):
+    """Overlay this game's cached Odds API lines onto the vendor
+    lines (the exact integration point provider.py calls after
+    apisports.parse_player_prop_lines). Odds API wins per
+    (player, stat): a vendor entry for a stat we now have from a
+    real book is dropped — the vendor's football fragments are
+    mislabeled often enough that the two must never coexist on
+    one card. Vendor stats the Odds API does not cover survive.
+    Dormant (no key) or uncached: the vendor dict, unchanged."""
+    if not enabled() or not game:
+        return prop_lines
+    cached, _lines_at = cached_props(game.get("id"))
+    if not cached:
+        return prop_lines
+    merged = {slug: list(entries)
+              for slug, entries in (prop_lines or {}).items()}
+    for slug, entries in cached.items():
+        stats = {stat for _market, stat, _line in entries}
+        kept = [e for e in merged.get(slug, []) if e[1] not in stats]
+        for entry in entries:
+            if entry not in kept:
+                kept.append(entry)
+        merged[slug] = kept
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Refresh — called ONLY by the provider warmer, never by a page
+# view. Every gate is cheap and local until the event-odds call
+# itself: dormancy, league, start window, cadence, credit cap.
+# ---------------------------------------------------------------------------
+
+def maybe_refresh(game, now=None):
+    """Fetch (or don't) fresh prop lines for one of our games.
+    Returns True when an event-odds call was made and parsed.
+    All the reasons to NOT call return False quietly."""
+    if not enabled() or not game:
+        return False
+    spec = LEAGUES.get(game.get("league") or "")
+    if spec is None:
+        return False
+    sport_key, market_map = spec
+    start = game.get("start_ts")
+    if not start:
+        return False
+    now = time.time() if now is None else now
+    start = float(start)
+    if start - now > WINDOW_S:
+        return False  # not within a day of the start
+    if now > start + AFTER_START_S:
+        return False  # the game is underway/past: lines are dead
+    game_id = game.get("id")
+    row = _props_load(game_id)
+    if row and row.get("fetched_at") \
+            and now - float(row["fetched_at"]) < REFRESH_S:
+        return False  # refreshed inside the cadence window
+    with _LOCK:
+        last_try = _attempts.get(game_id, 0)
+    if now - last_try < ATTEMPT_RETRY_S:
+        return False  # a recent attempt failed or found no match
+    events = _events(sport_key, now)
+    if events is None:
+        _stamp_attempt(game_id, now)
+        return False
+    event = match_event(events, game)
+    if event is None:
+        _stamp_attempt(game_id, now)
+        return False
+    cost = len(market_map) * len(REGIONS.split(","))
+    if not _credits_spend(cost, now):
+        return False  # the monthly cap is a hard stop
+    url = (f"{BASE}/sports/{sport_key}/events/"
+           f"{urllib.parse.quote(str(event.get('id')), safe='')}"
+           f"/odds?" + urllib.parse.urlencode({
+               "apiKey": _api_key(),
+               "regions": REGIONS,
+               "markets": ",".join(market_map.keys()),
+               "oddsFormat": "american",
+           }))
+    payload = _fetch_json(url)
+    if not isinstance(payload, dict):
+        # The credits are spent (the call was issued); the prior
+        # cached lines, if any, stay exactly as they were.
+        _stamp_attempt(game_id, now)
+        return False
+    lines = parse_event_props(payload, market_map)
+    row = dict(row or {})
+    if lines:
+        row["lines"] = {slug: [[market, stat, line]
+                                for market, stat, line in entries]
+                        for slug, entries in lines.items()}
+        row["lines_at"] = now
+    row["fetched_at"] = now
+    row["event_id"] = event.get("id")
+    row["sport"] = sport_key
+    _props_store(game_id, row)
+    print(f"[aobe-stats] odds-api: {sport_key} game {game_id}: "
+          f"{sum(len(v) for v in lines.values())} prop lines from "
+          f"{len(lines)} players ({cost} credits, "
+          f"{credits_used(now)}/{MONTHLY_CREDIT_CAP} this month)",
+          flush=True)
+    return True
+
+
+def _stamp_attempt(game_id, now):
+    with _LOCK:
+        _attempts[game_id] = now
+
+
+def _reset_memory():
+    """Drop every in-memory mirror (durable rows are kept), so
+    the next call re-reads the store. This is exactly what a
+    host restart does to the process; the test suite uses it to
+    prove the counter, the lines and the cadence survive one."""
+    with _LOCK:
+        _events_cache.clear()
+        _props_mem.clear()
+        _attempts.clear()
+        _credits_mem.update({"month": None, "credits": 0,
+                             "loaded": False})

@@ -52,6 +52,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import apisports
+import oddsapi
 from apisports import (
     TTL_GAME_STATS,
     TTL_INJURIES,
@@ -2130,6 +2131,22 @@ class RealProviderMixin:
                     break
                 players = []
                 try:
+                    # The Odds API prop refresh rides the warm
+                    # pass (Dec 17, 2026): it is the ONLY caller
+                    # of oddsapi.maybe_refresh, so a page view can
+                    # never trigger a call — the module self-gates
+                    # on its key, the league (NBA/NFL), the 24h
+                    # window, its 2h cadence and the durable
+                    # monthly credit cap, and the props build
+                    # below then reads the lines from its cache.
+                    warm_game = next(
+                        (x for x in (self._slate or [])
+                         if x["id"] == gid), None)
+                    if warm_game is not None:
+                        try:
+                            oddsapi.maybe_refresh(warm_game)
+                        except Exception:
+                            pass
                     # The props build goes FIRST (Dec 16, 2026):
                     # /props reads only the player caches, and
                     # when it waited behind the enrichment, the
@@ -2856,6 +2873,9 @@ class FootballProvider(RealProviderMixin, SportProvider):
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
             if odds_raw else {}
+        # The Odds API overlay (Dec 17, 2026): cached real-book
+        # lines win per (player, stat) over the vendor's fragments.
+        prop_lines = oddsapi.merge_props(prop_lines, game)
         by_side = {}
         join_game = self._join_game(game, meta)
         for entry in entries:
@@ -3780,6 +3800,10 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
             if odds_raw else {}
+        # The Odds API overlay (Dec 17, 2026): the vendor carries
+        # no basketball player lines at all, so this is the only
+        # source that can fill an NBA card's props.
+        prop_lines = oddsapi.merge_props(prop_lines, game)
         by_side = {}
         for entry in entries:
             line = apisports.bb_player_statline(entry)
