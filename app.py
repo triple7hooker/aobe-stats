@@ -3384,12 +3384,12 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   letter-spacing:.1em; color:#16283f; border-radius: 6px; padding: 2px 7px;
   vertical-align: middle; margin-left: 8px;
   background: linear-gradient(180deg,#ffe066,#ffc933 55%,#f5a300); }
-.adslot { background:#ffffff; border:2px dashed #b9c9d8; border-radius:16px;
+.sponsorbox { background:#ffffff; border:2px dashed #b9c9d8; border-radius:16px;
   padding:18px 16px; text-align:center; margin:18px 0; }
-.adslot .adslot-tag { font-size:11px; font-weight:900; letter-spacing:.25em;
+.sponsorbox .sponsorbox-tag { font-size:11px; font-weight:900; letter-spacing:.25em;
   color:#7d93a8; margin:0 0 6px; }
-.adslot .adslot-pitch { color:#44586e; margin:0; }
-.adslot .adslot-pitch a { color:#0070f0; font-weight:800; }
+.sponsorbox .sponsorbox-pitch { color:#44586e; margin:0; }
+.sponsorbox .sponsorbox-pitch a { color:#0070f0; font-weight:800; }
 .locked { background:#ffffff; border:2px dashed #d8cfae; border-radius:16px;
   padding: 18px 16px; text-align:center; box-shadow: 0 2px 8px rgba(22,40,63,.06); }
 .locked .big { font-size: 19px; font-weight: 900; color:#16283f; }
@@ -3661,8 +3661,8 @@ STORE_AD = """
 </div>
 """
 
-HOME_AD = """<div class="adslot" data-ad-slot="home-1" style="border-style:solid; border-color:#ffc933; background:#fffdf4;">
-  <p class="adslot-tag">AD</p>
+HOME_AD = """<div class="sponsorbox" data-slot="home-1" style="border-style:solid; border-color:#ffc933; background:#fffdf4;">
+  <p class="sponsorbox-tag">SPONSORED</p>
     <p style="margin:0 0 6px;"><a href="https://aobepublishing.com" target="_blank" rel="noopener sponsored"><img src="{{ url_for('static', filename='aobe-publishing-letterpress.jpg') }}" alt="AOBE Publishing" style="width:100%; max-width:660px; display:block; margin:0 auto; border-radius:10px;"></a></p>
   <p style="margin:0 0 6px; color:#16283f; font-size:17px;">Your book, published everywhere — not just Amazon. Cover rejected by KDP? We fix it until they say yes.</p>
   <p style="margin:0 0 12px; color:#44586e;">The Works $499 flat · Cover fix $17.99</p>
@@ -4195,9 +4195,9 @@ GAME = """<!doctype html>
 </div>
 {% endif %}
 
-<div class="adslot" data-ad-slot="game-1">
-  <p class="adslot-tag">AD</p>
-  <p class="adslot-pitch">This spot is open. Your banner could be
+<div class="sponsorbox" data-slot="game-1">
+  <p class="sponsorbox-tag">SPONSORED</p>
+  <p class="sponsorbox-pitch">This spot is open. Your banner could be
   here — <a href="{{ url_for('pro_page') }}">advertise on AOBE Stats</a>.</p>
 </div>
 
@@ -4733,21 +4733,21 @@ PRO = """<!doctype html>
 </div>
 
 <h3 class="block">Sponsor spots</h3>
-<div class="adslot" data-ad-slot="pro-1">
-  <p class="adslot-tag">AD</p>
-  <p class="adslot-pitch">This spot is open. Your banner could be
+<div class="sponsorbox" data-slot="pro-1">
+  <p class="sponsorbox-tag">SPONSORED</p>
+  <p class="sponsorbox-pitch">This spot is open. Your banner could be
   here — <a href="mailto:{{ support_email }}">email us</a> and let's
   talk.</p>
 </div>
-<div class="adslot" data-ad-slot="pro-2">
-  <p class="adslot-tag">AD</p>
-  <p class="adslot-pitch">This spot is open. Your banner could be
+<div class="sponsorbox" data-slot="pro-2">
+  <p class="sponsorbox-tag">SPONSORED</p>
+  <p class="sponsorbox-pitch">This spot is open. Your banner could be
   here — <a href="mailto:{{ support_email }}">email us</a> and let's
   talk.</p>
 </div>
-<div class="adslot" data-ad-slot="pro-3">
-  <p class="adslot-tag">AD</p>
-  <p class="adslot-pitch">This spot is open. Your banner could be
+<div class="sponsorbox" data-slot="pro-3">
+  <p class="sponsorbox-tag">SPONSORED</p>
+  <p class="sponsorbox-pitch">This spot is open. Your banner could be
   here — <a href="mailto:{{ support_email }}">email us</a> and let's
   talk.</p>
 </div>
@@ -4873,10 +4873,10 @@ SPONSORS_PAGE = """<!doctype html>
 
 <h3 class="block">Founding spots — open now</h3>
 {% for spot in founding_spots %}
-<div class="adslot">
-  <p class="adslot-tag">OPEN SPOT</p>
+<div class="sponsorbox">
+  <p class="sponsorbox-tag">OPEN SPOT</p>
   <p style="font-weight:900; font-size:18px; color:#16283f; margin:0 0 4px;">{{ spot.tier }}</p>
-  <p class="adslot-pitch">{{ spot.blurb }} <b>This spot is open.</b></p>
+  <p class="sponsorbox-pitch">{{ spot.blurb }} <b>This spot is open.</b></p>
 </div>
 {% endfor %}
 
