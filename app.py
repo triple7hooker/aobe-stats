@@ -1261,6 +1261,23 @@ def admin_billboard():
             _alert_test_start()
         elif action == "test_stop":
             _alert_test_stop()
+        elif action == "district_activate":
+            # ONE PUSH: fires the current wording (the
+            # pre-written statement unless the district
+            # pre-set its own) — nothing to type in the
+            # moment, by design.
+            _district_activate(_district_wording(), via="admin")
+        elif action == "district_wording_set":
+            _district_wording_set(
+                request.form.get("district_wording", ""))
+        elif action == "district_code_new":
+            _district_code_new(
+                request.form.get("district_code_label", ""))
+        elif action == "district_code_revoke":
+            _district_code_revoke(
+                request.form.get("district_code_id", ""))
+        elif action == "district_clear":
+            _district_clear()
         else:
             _billboard_set(request.form.get("message", ""))
         return redirect(url_for("admin_billboard", key=key))
@@ -1270,10 +1287,24 @@ def admin_billboard():
         # This only starts the background poll thread — this
         # page never fetches a feed itself.
         _alerts_maybe_poll()
+    dcodes = [{
+        "id": rec.get("id") or "",
+        "label": rec.get("label") or "",
+        "link": url_for("district_activate",
+                        code=rec.get("code") or "",
+                        _external=True),
+        "created_label": datetime.fromtimestamp(
+            rec.get("created_at") or 0, DENVER).strftime(
+                "%b %d · %I:%M %p") if rec.get("created_at")
+        else "unknown",
+        "revoked": bool(rec.get("revoked")),
+    } for rec in _district_codes()]
+    dlog = list(reversed(_district_log_entries()))[:10]
     return render_template_string(
         ADMIN_BILLBOARD, current=_billboard_get(force=True), key=key,
         tone_on=_billboard_tone_on(force=True),
-        alerts=state, effective=_billboard_current())
+        alerts=state, effective=_billboard_current(),
+        dcodes=dcodes, dlog=dlog)
 
 
 # ---------------------------------------------------------------------------
@@ -1343,6 +1374,29 @@ _ALERT_TEST_TEXT = (
 _ALERT_TEST_SECONDS = 20 * 60
 _TEST_UNTIL_KEY = "billboard_test_until"
 _TEST_LOG_KEY = "billboard_test_log"
+_TEST_SKIP_KEY = "billboard_test_skip_log"
+# District emergency tier (Dec 18, 2026 — locked spec amendment,
+# Randy's word): a district's OWN emergency message, pushed from
+# the /admin/billboard controls, outranks EVERYTHING on the sign
+# — including the public test — while it is active. One settings
+# row holds the whole record as JSON: {"active": bool,
+# "message": str, "set_at": epoch}. Display-only: the tier
+# touches nothing but what the sign shows.
+_DISTRICT_KEY = "billboard_district"
+_DISTRICT_WORDING_KEY = "billboard_district_wording"
+_DISTRICT_CODES_KEY = "billboard_district_codes"
+_DISTRICT_LOG_KEY = "billboard_district_log"
+_DISTRICT_READINESS_KEY = "billboard_district_readiness"
+_DISTRICT_SCRATCH_KEY = "billboard_district_scratch"
+# The pre-written statement (owner's word, Dec 18, 2026): one
+# push fires EXACTLY this text — no typing in the moment. A
+# district may pre-set its own wording in advance (stored under
+# _DISTRICT_WORDING_KEY); the one-push button and every
+# activation code always fire the current wording, which is
+# this statement unless the district changed it beforehand.
+_DISTRICT_STATEMENT = "EMERGENCY LOCKDOWN IN PLACE"
+_DISTRICT_LEAD = "\u26a0 EMERGENCY"
+_DISTRICT_LOG_CAP = 50
 _ALERT_LAST_OK_KEY = "billboard_alert_last_ok"
 _ALERT_LAST_POLL_KEY = "billboard_alert_last_poll"
 _ALERT_SNAPSHOT_KEY = "billboard_alert_snapshot"
@@ -1372,6 +1426,13 @@ _alert_polling = False
 _alert_rehydrated = False
 _ALERT_BOOTED_AT = time.time()
 _test_cache = {"until": 0.0, "at": 0.0}
+_district_cache = {"state": None, "at": 0.0}
+# Last district-tier failure worth shouting about (a store
+# write that did not land). In-process on purpose: the admin
+# page shows it as a loud banner while it is fresh, so a
+# failed activation or clear can never pass as a quiet
+# success. A successful activation/clear clears it.
+_district_error = {"msg": "", "at": 0.0}
 
 
 def _alert_fetch(url, timeout=12):
@@ -1777,6 +1838,32 @@ def _alert_test_active(now=None):
 
 
 def _alert_test_start():
+    """Start the 20-minute public test — UNLESS a district
+    emergency is active. The district tier outranks even the
+    test: a TEST banner must never replace a live district
+    order on the sign, so a start requested while the tier is
+    active (the scheduled cron hits this same path) is SKIPPED
+    and the skip is logged — stdout plus a settings row the
+    admin page shows. Returns True when the test started.
+
+    Every test-cycle run — started OR skipped — also runs the
+    district tier's silent readiness self-check (layer 3): it
+    proves the tier end-to-end without ever showing a lockdown
+    publicly, and logs PASS/FAIL where the watch can see it."""
+    try:
+        _district_readiness_check()
+    except Exception:
+        pass
+    if _district_active():
+        stamp = datetime.now(DENVER).strftime(
+            "%b %d, %Y · %I:%M %p %Z")
+        try:
+            _bb_setting_set(_TEST_SKIP_KEY, stamp)
+        except Exception:
+            pass
+        print(f"[billboard] ALERT TEST SKIPPED {stamp} "
+              f"— a district emergency is active", flush=True)
+        return False
     until = time.time() + _ALERT_TEST_SECONDS
     _bb_setting_set(_TEST_UNTIL_KEY, repr(until))
     stamp = datetime.now(DENVER).strftime("%b %d, %Y · %I:%M %p %Z")
@@ -1785,6 +1872,7 @@ def _alert_test_start():
     print(f"[billboard] ALERT TEST started {stamp} "
           f"(auto-clears in {_ALERT_TEST_SECONDS // 60} min)",
           flush=True)
+    return True
 
 
 def _alert_test_stop():
@@ -1793,14 +1881,472 @@ def _alert_test_stop():
     print("[billboard] ALERT TEST cleared from admin", flush=True)
 
 
+# --- District emergency tier -------------------------------------------------
+#
+# The district's own emergency message (locked spec amendment,
+# Dec 18, 2026). An authorized official activates it from
+# /admin/billboard; while active it is the ONLY thing the sign
+# shows — above the test, above AMBER, above weather — in the
+# same emergency face, until it is cleared from the same page,
+# when whatever is current underneath (a live alert, or the
+# owner's message) comes back on its own. The AMBER/weather
+# pipeline underneath is untouched: polls keep fetching,
+# validating and tracking exactly as before.
+#
+# FAIL-SAFE, by construction: every read of the tier goes
+# through _district_state(), which NEVER raises and treats any
+# missing, malformed or half-written record as INACTIVE. A
+# corrupt district record degrades the sign to exactly today's
+# behavior — never a 500, never a blank board. The tier is
+# display-only: no outbound calls, no integrations, nothing
+# outside the sign's own state row.
+
+def _district_state(force=False):
+    """{"active": bool, "message": str, "set_at": float, ...} —
+    the district tier's record. Inactive unless the stored
+    record parses cleanly AND says active AND carries a
+    non-empty message. Reads ride a short in-process cache like
+    the test deadline's; activate/clear refresh it on the
+    spot."""
+    now = time.time()
+    if (not force and _district_cache["state"] is not None
+            and now - _district_cache["at"] < 30.0):
+        return _district_cache["state"]
+    state = {"active": False, "message": "", "set_at": 0.0,
+             "via": "", "code_label": ""}
+    try:
+        raw = _bb_setting_get(_DISTRICT_KEY)
+        if raw:
+            rec = json.loads(raw)
+            if isinstance(rec, dict) and rec.get("active") is True:
+                message = rec.get("message")
+                if isinstance(message, str) and message.strip():
+                    state = {"active": True,
+                             "message": message,
+                             "set_at": float(rec.get("set_at")
+                                             or 0.0),
+                             "via": rec.get("via") or "",
+                             "code_label":
+                                 rec.get("code_label") or ""}
+    except Exception:
+        state = {"active": False, "message": "", "set_at": 0.0,
+                 "via": "", "code_label": ""}
+    _district_cache.update(state=state, at=now)
+    return state
+
+
+def _district_active(now=None):
+    try:
+        return bool(_district_state().get("active"))
+    except Exception:
+        return False
+
+
+def _district_wording():
+    """The text one push fires: the district's pre-set wording
+    if one is stored, otherwise the pre-written statement,
+    exactly as shipped. Read fresh from the store — wording is
+    set in advance, in calm times, never typed in the moment."""
+    try:
+        wording = (_bb_setting_get(_DISTRICT_WORDING_KEY)
+                   or "").strip()[:300]
+    except Exception:
+        wording = ""
+    return wording or _DISTRICT_STATEMENT
+
+
+def _district_wording_set(wording):
+    wording = (wording or "").strip()[:300]
+    if not wording:
+        return False
+    _bb_setting_set(_DISTRICT_WORDING_KEY, wording)
+    return True
+
+
+def _district_log(event, via, code_id="", code_label=""):
+    """Append one entry to the district tier's log (newest
+    last, capped). Every activation — admin button or code —
+    and every clear lands here with its Denver stamp. Best-
+    effort: a log failure never blocks the action itself."""
+    try:
+        entries = _district_log_entries()
+        entries.append({
+            "event": event, "via": via, "code_id": code_id,
+            "code_label": code_label, "at": time.time(),
+            "stamp": datetime.now(DENVER).strftime(
+                "%b %d, %Y · %I:%M %p %Z")})
+        _bb_setting_set(_DISTRICT_LOG_KEY,
+                        json.dumps(entries[-_DISTRICT_LOG_CAP:]))
+    except Exception:
+        pass
+
+
+def _district_log_entries():
+    """The parsed log, oldest first. Corrupt or missing = an
+    empty log, never an error."""
+    try:
+        raw = _bb_setting_get(_DISTRICT_LOG_KEY)
+        entries = json.loads(raw) if raw else []
+        return entries if isinstance(entries, list) else []
+    except Exception:
+        return []
+
+
+def _district_activate(message, via="admin", code_id="",
+                       code_label=""):
+    """Turn the tier on with the given words, verbatim (trimmed
+    at the edges, capped like the owner's message), and log who
+    fired it. An empty message activates NOTHING — False."""
+    message = (message or "").strip()[:300]
+    if not message:
+        return False
+    rec = {"active": True, "message": message,
+           "set_at": time.time(), "via": via,
+           "code_label": code_label}
+    try:
+        _bb_setting_set(_DISTRICT_KEY, json.dumps(rec))
+    except Exception:
+        # FIRING fail-proof (layer 2): a write that did not
+        # land is a FAILED firing — say so loudly, touch
+        # nothing, and let the caller report failure. Never a
+        # silent fake success on a life-safety control.
+        _district_error.update(
+            msg="ACTIVATION FAILED — the emergency did NOT "
+                "fire. The store could not be written, so "
+                "nothing was activated. Try again; if it "
+                "repeats, the server needs a look NOW.",
+            at=time.time())
+        print("[billboard] DISTRICT ACTIVATION FAILED — store "
+              "write error; NOTHING was activated", flush=True)
+        return False
+    _district_cache.update(state=dict(rec), at=time.time())
+    _district_error.update(msg="", at=0.0)
+    _district_log("activate", via, code_id, code_label)
+    stamp = datetime.now(DENVER).strftime("%b %d, %Y · %I:%M %p %Z")
+    who = f"code {code_label or code_id}" if via == "code" \
+        else "admin"
+    print(f"[billboard] DISTRICT EMERGENCY ACTIVATED {stamp} "
+          f"by {who} — {message!r}", flush=True)
+    return True
+
+
+def _district_clear():
+    """Clear the tier. ADMIN ONLY — this is called from the
+    /admin/billboard controls and nowhere else; activation
+    codes can never reach it. Logged as an admin clear."""
+    rec = {"active": False, "message": "", "set_at": 0.0,
+           "via": "", "code_label": ""}
+    try:
+        _bb_setting_set(_DISTRICT_KEY, json.dumps(rec))
+    except Exception:
+        # Same firing rule as activation: a clear that did not
+        # land did not happen — the tier is still in whatever
+        # state the store holds, and the admin page must shout
+        # instead of pretending the sign was restored.
+        _district_error.update(
+            msg="CLEAR FAILED — the store could not be "
+                "written, so the district emergency may STILL "
+                "BE ACTIVE. Try again; if it repeats, the "
+                "server needs a look NOW.",
+            at=time.time())
+        print("[billboard] DISTRICT CLEAR FAILED — store "
+              "write error", flush=True)
+        return False
+    _district_cache.update(state=dict(rec), at=time.time())
+    _district_error.update(msg="", at=0.0)
+    _district_log("clear", "admin")
+    return True
+    stamp = datetime.now(DENVER).strftime("%b %d, %Y · %I:%M %p %Z")
+    print(f"[billboard] DISTRICT EMERGENCY CLEARED {stamp} "
+          f"by admin", flush=True)
+
+
+# --- Readiness self-check (layer 3: proof it still works) -------------------
+#
+# A silent end-to-end proof of the tier, run as part of the
+# weekly public-test cycle (see _alert_test_start) — including
+# on the weeks the test itself SKIPS because a district
+# emergency is active: the check is separate and silent either
+# way. It verifies, WITHOUT ever putting a lockdown on the
+# public sign:
+#   1. the store round-trips (write + read-back + clear on a
+#      scratch key the sign never reads);
+#   2. the live district record parses — corruption is a FAIL
+#      here even though the display layer degrades safely
+#      past it (layer 1 hides the breakage; this layer is how
+#      anyone FINDS OUT about it);
+#   3. the codes table parses;
+#   4. the renderer returns the emergency face for a
+#      synthetic state pushed through the real display path
+#      via the in-process cache only — the store and the live
+#      sign are never touched by the probe.
+# The verdict is printed to the server log AND stored under
+# _DISTRICT_READINESS_KEY, and the admin page shows it. It
+# NEVER raises and never changes what the sign shows.
+
+def _district_readiness_check():
+    problems = []
+    try:
+        nonce = secrets.token_hex(6)
+        try:
+            _bb_setting_set(_DISTRICT_SCRATCH_KEY, nonce)
+            if _bb_setting_get(_DISTRICT_SCRATCH_KEY) != nonce:
+                problems.append("scratch round-trip mismatch")
+            _bb_setting_set(_DISTRICT_SCRATCH_KEY, "")
+        except Exception as exc:
+            problems.append(f"store round-trip failed: {exc}")
+        raw = _bb_setting_get(_DISTRICT_KEY)
+        if raw:
+            try:
+                if not isinstance(json.loads(raw), dict):
+                    problems.append(
+                        "district state is not a record")
+            except Exception:
+                problems.append(
+                    "district state is CORRUPT (unparseable)")
+        raw_codes = _bb_setting_get(_DISTRICT_CODES_KEY)
+        if raw_codes:
+            try:
+                if not isinstance(json.loads(raw_codes), list):
+                    problems.append("codes table is not a list")
+            except Exception:
+                problems.append(
+                    "codes table is CORRUPT (unparseable)")
+        saved = dict(_district_cache)
+        try:
+            probe = "READINESS PROBE \u2014 NOT A REAL EMERGENCY"
+            _district_cache.update(state={
+                "active": True, "message": probe,
+                "set_at": time.time(), "via": "readiness",
+                "code_label": ""}, at=time.time())
+            text, kind, _lead, _url = _billboard_current()
+            if (kind, text) != ("district", probe):
+                problems.append(
+                    "renderer did not return the emergency "
+                    "face for a synthetic state")
+        finally:
+            _district_cache.update(saved)
+    except Exception as exc:
+        problems.append(f"readiness check itself failed: {exc}")
+    ok = not problems
+    stamp = datetime.now(DENVER).strftime("%b %d, %Y · %I:%M %p %Z")
+    detail = "; ".join(problems) if problems else (
+        "store round-trip, state parse, codes parse, "
+        "renderer \u2014 all OK")
+    try:
+        _bb_setting_set(_DISTRICT_READINESS_KEY, json.dumps({
+            "result": "PASS" if ok else "FAIL",
+            "stamp": stamp, "detail": detail}))
+    except Exception:
+        pass
+    print(f"[billboard] DISTRICT READINESS "
+          f"{'PASS' if ok else 'FAIL'} {stamp} \u2014 {detail}",
+          flush=True)
+    return ok
+
+
+def _district_readiness_label():
+    """The last readiness verdict, for the admin page — or ""
+    when no check has ever been recorded."""
+    try:
+        raw = _bb_setting_get(_DISTRICT_READINESS_KEY)
+        rec = json.loads(raw) if raw else {}
+        if isinstance(rec, dict) and rec.get("result"):
+            return (f"{rec['result']} \u2014 "
+                    f"{rec.get('stamp') or ''} \u2014 "
+                    f"{rec.get('detail') or ''}")
+    except Exception:
+        pass
+    return ""
+
+
+# --- Activation codes --------------------------------------------------------
+#
+# Distributed access (owner's word, Dec 18, 2026): the district
+# decides who can push the button — front office, teachers,
+# coaches, whoever sees it first. The admin generates a code
+# per person/place; each code is one unique link. Opening the
+# link shows ONE big button carrying the statement; pushing it
+# (a POST — a link preview or mail scanner fetching the page
+# can never fire it) activates the tier with the current
+# wording and logs which code fired and when. Codes activate
+# ONLY: there is no clear path on a code, by design. Each code
+# is individually revocable from the admin page; a revoked or
+# unknown code does nothing at all.
+
+def _district_codes():
+    """The stored code records, oldest first. Corrupt or
+    missing = no codes, never an error."""
+    try:
+        raw = _bb_setting_get(_DISTRICT_CODES_KEY)
+        codes = json.loads(raw) if raw else []
+        if not isinstance(codes, list):
+            return []
+        return [c for c in codes if isinstance(c, dict)
+                and c.get("code")]
+    except Exception:
+        return []
+
+
+def _district_code_new(label):
+    """Mint one activation code. The secret is generated here
+    and never chosen by a human; the label is the district's
+    own name for who/where it goes ('Front office',
+    'Mrs. Lee — Room 12')."""
+    label = (label or "").strip()[:80] or "Unlabeled"
+    rec = {"id": secrets.token_hex(4),
+           "code": secrets.token_urlsafe(18),
+           "label": label, "created_at": time.time(),
+           "revoked": False}
+    codes = _district_codes()
+    codes.append(rec)
+    _bb_setting_set(_DISTRICT_CODES_KEY, json.dumps(codes))
+    return rec
+
+
+def _district_code_revoke(code_id):
+    codes = _district_codes()
+    hit = False
+    for rec in codes:
+        if rec.get("id") == code_id and not rec.get("revoked"):
+            rec["revoked"] = True
+            hit = True
+    if hit:
+        _bb_setting_set(_DISTRICT_CODES_KEY, json.dumps(codes))
+    return hit
+
+
+def _district_code_lookup(code):
+    """The live record for a presented code, or None — unknown
+    and revoked codes are equally dead. Compared in constant
+    time; the code IS the credential."""
+    if not code:
+        return None
+    for rec in _district_codes():
+        if rec.get("revoked"):
+            continue
+        if secrets.compare_digest(str(rec.get("code") or ""),
+                                   str(code)):
+            return rec
+    return None
+
+
+_DISTRICT_CODE_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>District Emergency — AOBE Alert</title>
+<style>
+body { margin:0; font-family: "Segoe UI", Roboto, Arial, sans-serif;
+  background:#fffdf7; color:#16283f; text-align:center;
+  padding: 28px 16px; }
+h1 { font-size: 24px; margin: 6px 0 4px; }
+p { font-size: 17px; line-height: 1.45; }
+.big { display:block; width:100%; max-width:560px; margin: 26px auto;
+  background:#b00020; color:#ffffff; border:0; border-radius:14px;
+  font-size: clamp(26px, 7vw, 40px); font-weight: 900;
+  letter-spacing:.02em; padding: 34px 18px; cursor:pointer; }
+.live { background:#b00020; color:#ffffff; font-weight:900;
+  font-size:22px; border-radius:12px; padding:16px;
+  max-width:560px; margin: 18px auto; }
+</style></head>
+<body>
+<h1>District Emergency</h1>
+{% if fired %}
+<div class="live">&#9888; {{ wording }}<br>
+<span style="font-size:17px;">The sign is now showing this on
+every screen.</span></div>
+<p>To stand it down, the district office clears it from the
+district controls. This link cannot clear it.</p>
+{% else %}
+{% if already %}
+<p><b>The emergency sign is already active.</b> Pushing again
+keeps it up.</p>
+{% endif %}
+<p>One push puts this exact message on the sign on every
+screen in the district:</p>
+<form method="post" action="">
+  <button class="big" type="submit">{{ wording }}</button>
+</form>
+<p>This link only activates. Clearing is done by the district
+office.</p>
+{% endif %}
+</body></html>
+"""
+
+_DISTRICT_CODE_FAILED = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>District Emergency — AOBE Alert</title>
+</head>
+<body style="font-family: Arial, sans-serif; text-align:center;
+  padding: 40px 16px;">
+<h1 style="color:#b00020;">&#9888; ACTIVATION FAILED</h1>
+<p><b>The sign did NOT change.</b> The system could not record
+the activation. Follow your district's protocol and tell the
+district office immediately.</p>
+</body></html>
+"""
+
+_DISTRICT_CODE_DEAD = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>District Emergency — AOBE Alert</title>
+</head>
+<body style="font-family: Arial, sans-serif; text-align:center;
+  padding: 40px 16px;">
+<h1>This activation link is not active.</h1>
+<p>If you believe this is an emergency, follow your district's
+protocol and contact the district office.</p>
+</body></html>
+"""
+
+
+@app.route("/district/activate/<code>", methods=["GET", "POST"])
+def district_activate(code):
+    """One-push activation link for a district-issued code.
+    GET only SHOWS the button (a fetched preview can never
+    fire it); POST fires the current wording and logs the
+    code. There is deliberately NO clear on this route — codes
+    activate, the district office clears."""
+    rec = _district_code_lookup(code)
+    if rec is None:
+        return make_response(_DISTRICT_CODE_DEAD, 404)
+    if request.method == "POST":
+        fired = _district_activate(
+            _district_wording(), via="code",
+            code_id=rec.get("id") or "",
+            code_label=rec.get("label") or "")
+        if not fired:
+            # The write did not land: NEVER show the success
+            # page for a firing that did not happen.
+            return make_response(_DISTRICT_CODE_FAILED, 500)
+        return render_template_string(
+            _DISTRICT_CODE_PAGE, fired=True,
+            wording=_district_wording())
+    return render_template_string(
+        _DISTRICT_CODE_PAGE, fired=False,
+        already=_district_active(), wording=_district_wording())
+
+
 # --- What the billboard shows -------------------------------------------------
 
 def _billboard_current(now=None):
     """(text, kind, lead, url) — the billboard's content right
-    now. Priority: test mode, then AMBER, then weather, then the
-    owner's message. Alert headlines are the feed's own words."""
+    now. Priority: a district emergency (while one is active),
+    then test mode, then AMBER, then weather, then the owner's
+    message. Alert headlines are the feed's own words; a
+    district message is the district's own words, verbatim."""
     now = now or time.time()
     _alert_maybe_rehydrate()
+    try:
+        district = _district_state()
+    except Exception:
+        # The tier must never take the sign down with it: any
+        # failure reading it degrades to today's behavior.
+        district = {"active": False, "message": "", "set_at": 0.0}
+    if district.get("active"):
+        return (district["message"], "district",
+                _DISTRICT_LEAD, "")
     if _alert_test_active(now):
         return (_ALERT_TEST_TEXT, "test", "\u26a0 TEST", "")
     with _alert_lock:
@@ -1877,6 +2423,7 @@ def _alert_admin_state(now=None):
                 "expires_label": label(alert.get("expires") or 0)}
 
     test_until = _alert_test_until()
+    district = _district_state()
     return {
         "last_poll_label": label(snap.get("last_poll") or 0),
         "last_ok_label": label(snap.get("last_ok") or 0),
@@ -1889,7 +2436,19 @@ def _alert_admin_state(now=None):
         "weather_count": snap.get("weather_count") or 0,
         "test_active": test_until > now,
         "test_until_label": label(test_until),
-        "test_last": _bb_setting_get(_TEST_LOG_KEY) or "never"}
+        "test_last": _bb_setting_get(_TEST_LOG_KEY) or "never",
+        "test_skip_last": _bb_setting_get(_TEST_SKIP_KEY) or "",
+        "district_active": bool(district.get("active")),
+        "district_message": district.get("message") or "",
+        "district_since_label": label(district.get("set_at")
+                                      or 0),
+        "district_via": district.get("via") or "",
+        "district_code_label": district.get("code_label") or "",
+        "district_wording": _district_wording(),
+        "district_error": (_district_error.get("msg") or "")
+        if time.time() - (_district_error.get("at") or 0) < 300
+        else "",
+        "district_readiness": _district_readiness_label()}
 
 
 def history_rows(g):
@@ -3348,10 +3907,12 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   border-radius:6px; padding:1px 10px; margin-right:4px;
   white-space:nowrap; }
 .billboard .bb-details { color:#0057c2; white-space:nowrap; }
-.billboard.bb-amber, .billboard.bb-weather, .billboard.bb-test {
+.billboard.bb-amber, .billboard.bb-weather, .billboard.bb-test,
+.billboard.bb-district {
   border-bottom: 4px solid #b00020; }
 .billboard.bb-amber.bb-flash, .billboard.bb-weather.bb-flash,
-.billboard.bb-test.bb-flash { animation-duration: 2.2s; }
+.billboard.bb-test.bb-flash, .billboard.bb-district.bb-flash {
+  animation-duration: 2.2s; }
 @keyframes bbflash {
   0% { opacity:1; } 12% { opacity:.1; } 24% { opacity:1; }
   36% { opacity:.1; } 48% { opacity:1; } 60% { opacity:.1; }
@@ -3555,7 +4116,7 @@ HEADER = """
 (function(){var b=document.querySelector('.billboard');if(!b)return;
 var i=b.querySelector('.bb-in');if(!i)return;
 var m=b.querySelector('.bb-mid');
-function bbToneShouldPlay(kind,toneOn){return kind==="test"||(!!toneOn&&(kind==="amber"||kind==="weather"));}
+function bbToneShouldPlay(kind,toneOn){return kind==="test"||(!!toneOn&&(kind==="amber"||kind==="weather"||kind==="district"));}
 var bbCtx=null,bbArmed=false;
 function bbArmTone(){try{var AC=window.AudioContext||window.webkitAudioContext;
 if(!AC)return;if(!bbCtx){bbCtx=new AC();}
@@ -5255,6 +5816,12 @@ ADMIN_BILLBOARD = """<!doctype html>
   marked TEST message for 20 minutes, then clears itself. Run
   it about once a month so the board is proven, not just
   promised. Last test run: <b>{{ alerts.test_last }}</b>.</p>
+  {% if alerts.test_skip_last %}
+  <p style="color:#b00020; font-weight:800;">
+  &#9888; Last scheduled test was SKIPPED
+  ({{ alerts.test_skip_last }}) — a district emergency was
+  active, and a test never replaces a live district order.</p>
+  {% endif %}
   {% if alerts.test_active %}
   <p><b>A test is running now</b> — it clears itself at
   {{ alerts.test_until_label }}, or stop it early:</p>
@@ -5267,6 +5834,110 @@ ADMIN_BILLBOARD = """<!doctype html>
         style="font-size:16px; font-weight:800; padding:10px 18px;">Stop test</button>
     </p>
   </form>
+</div>
+<div class="move">
+  <div class="ttl">District Emergency</div>
+  {% if alerts.district_error %}
+  <p style="background:#b00020; color:#ffffff; font-weight:900;
+    font-size:18px; padding:12px 14px; border-radius:8px;">
+  &#9888; {{ alerts.district_error }}</p>
+  {% endif %}
+  {% if alerts.district_active %}
+  <p style="background:#b00020; color:#ffffff; font-weight:900;
+    font-size:18px; padding:12px 14px; border-radius:8px;">
+  &#9888; DISTRICT EMERGENCY ACTIVE — since
+  {{ alerts.district_since_label }}<br>
+  Showing on every page: {{ alerts.district_message }}<br>
+  {% if alerts.district_via == 'code' %}Fired by activation
+  code: {{ alerts.district_code_label }}{% else %}Fired from
+  this admin page{% endif %}</p>
+  {% endif %}
+  <p>A district's own emergency order. While it is active it is
+  the <b>only</b> thing the sign shows — above the test, above
+  AMBER, above weather — in the emergency face. Clear it (this
+  page only) and whatever is current underneath (a live alert,
+  or the owner's message) comes back on its own. The alert
+  watch underneath keeps running the whole time; this touches
+  the sign's display and nothing else.</p>
+  <p>Plain limits, never softened: this is one more screen, not
+  a lockdown system. It reaches screens with a page open, rides
+  the sign's ~60-second check-in, and never replaces the
+  district's own protocol.</p>
+  <div class="ttl">One push — no typing in the moment</div>
+  <p>The big button fires the district's wording exactly as
+  set below. Nothing to type, nothing to fill in.</p>
+  <form method="post" action="{{ url_for('admin_billboard', key=key) }}">
+    <p>
+      <button type="submit" name="action" value="district_activate"
+        style="display:block; width:100%; background:#b00020; color:#ffffff; border:0; border-radius:12px; font-size: clamp(22px, 5vw, 32px); font-weight:900; padding: 22px 14px;">{{ alerts.district_wording }}</button>
+    </p>
+    <p>
+      <button type="submit" name="action" value="district_clear"
+        style="display:block; width:100%; background:#16283f; color:#ffffff; border:0; border-radius:12px; font-size: clamp(20px, 4.5vw, 28px); font-weight:900; padding: 18px 14px;">CLEAR — RESTORE THE SIGN</button>
+    </p>
+  </form>
+  {% if alerts.district_readiness %}
+  <p>Readiness self-check (runs silently with the weekly
+  public test): <b>{{ alerts.district_readiness }}</b></p>
+  {% endif %}
+  <div class="ttl">District wording — set in advance</div>
+  <p>The big button and every activation code fire exactly
+  this text. Change it here in calm times; in the moment,
+  nobody types anything.</p>
+  <form method="post" action="{{ url_for('admin_billboard', key=key) }}">
+    <p><textarea name="district_wording" rows="2" maxlength="300"
+      style="width:100%; font-size:17px; padding:10px; box-sizing:border-box;">{{ alerts.district_wording }}</textarea></p>
+    <p>
+      <button type="submit" name="action" value="district_wording_set"
+        style="font-size:16px; font-weight:800; padding:10px 18px;">Save wording</button>
+    </p>
+  </form>
+  <div class="ttl">Activation codes — who else can push it</div>
+  <p>One link per person or place the district chooses —
+  front office, teachers, coaches, whoever sees it first.
+  Opening a link shows the one big button; one push fires the
+  wording above and the log below records which code fired
+  and when. <b>Codes can only activate — they can never
+  clear.</b> Clearing happens only on this page. Revoke a
+  code the moment it should stop working.</p>
+  <form method="post" action="{{ url_for('admin_billboard', key=key) }}">
+    <p><input type="text" name="district_code_label" maxlength="80"
+      placeholder="Who or where — e.g. Front office, Mrs. Lee Room 12"
+      style="width:100%; font-size:16px; padding:10px; box-sizing:border-box;"></p>
+    <p>
+      <button type="submit" name="action" value="district_code_new"
+        style="font-size:16px; font-weight:800; padding:10px 18px;">Generate activation code</button>
+    </p>
+  </form>
+  {% if dcodes %}
+  <table class="log">
+    <tr><td>Who / where</td><td>Activation link</td><td>Status</td><td></td></tr>
+    {% for c in dcodes %}
+    <tr>
+      <td>{{ c.label }}<br><span style="font-weight:400;">made {{ c.created_label }}</span></td>
+      <td style="word-break:break-all; font-weight:400;">{% if c.revoked %}—{% else %}{{ c.link }}{% endif %}</td>
+      <td>{% if c.revoked %}REVOKED{% else %}LIVE{% endif %}</td>
+      <td>{% if not c.revoked %}
+        <form method="post" action="{{ url_for('admin_billboard', key=key) }}">
+          <input type="hidden" name="district_code_id" value="{{ c.id }}">
+          <button type="submit" name="action" value="district_code_revoke"
+            style="font-size:14px; font-weight:800; padding:6px 12px;">Revoke</button>
+        </form>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p>No activation codes yet.</p>
+  {% endif %}
+  {% if dlog %}
+  <div class="ttl">District log</div>
+  <table class="log">
+    {% for e in dlog %}
+    <tr><td>{{ e.stamp }}</td>
+    <td>{% if e.event == 'activate' %}ACTIVATED{% if e.via == 'code' %} by code: {{ e.code_label }}{% else %} by admin{% endif %}{% else %}CLEARED by admin{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
 </div>
 """ + FOOTER + """
 </div></body></html>
