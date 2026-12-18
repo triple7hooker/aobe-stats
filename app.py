@@ -1091,6 +1091,100 @@ def _bb_setting_get(key):
 
 
 # ---------------------------------------------------------------------------
+# Board snapshots in the durable store (Dec 18, 2026 — dial-in pass,
+# item 1). Before this, the games slate, the props board and the
+# Hawk's Edge rows lived only in this process's memory, so every
+# restart/deploy emptied the boards until the keeper rebuilt them —
+# and a deploy during live games left visitors staring at bare
+# pages. Now the keeper writes the last good boards into the same
+# durable store the accounts live in (Turso in production), and the
+# routes seed from those snapshots when the in-memory board is
+# still empty after a restart. A snapshot is only ever served the
+# same Denver day it was written and inside its freshness window,
+# and only while fresh data has not landed yet — it is the last
+# REAL board, never sample data.
+# ---------------------------------------------------------------------------
+
+_BOARD_SNAP_MAX_AGE = {"games": 900.0, "props": 1800.0, "edge": 7200.0}
+_board_snap_saved_at = {"at": 0.0}
+
+
+def _board_snap_save(kind, data):
+    try:
+        _bb_setting_set("snap_board_" + kind, json.dumps({
+            "at": time.time(),
+            "day": datetime.now(DENVER).date().isoformat(),
+            "data": data,
+        }, default=str))
+    except Exception:
+        pass
+
+
+def _board_snap_load(kind):
+    """The last persisted board of this kind, or None when there is
+    none, it is from another Denver day, or it is past its window."""
+    try:
+        raw = _bb_setting_get("snap_board_" + kind)
+        if not raw:
+            return None
+        snap = json.loads(raw)
+        if snap.get("day") != datetime.now(DENVER).date().isoformat():
+            return None
+        if time.time() - float(snap.get("at") or 0) > \
+                _BOARD_SNAP_MAX_AGE.get(kind, 900.0):
+            return None
+        data = snap.get("data")
+        return data if isinstance(data, list) and data else None
+    except Exception:
+        return None
+
+
+def _board_snap_persist():
+    """Keeper step (throttled to ~once a minute): write the current
+    games / props / edge boards through to the durable store."""
+    now = time.time()
+    if now - _board_snap_saved_at["at"] < 60.0:
+        return
+    _board_snap_saved_at["at"] = now
+    try:
+        games = [g for g in provider.todays_games()
+                 if g.get("league") in DATA_LEAGUES]
+        if games:
+            _board_snap_save("games", games)
+    except Exception:
+        pass
+    try:
+        entries = provider.props_board(40)
+        if entries:
+            _board_snap_save("props", entries)
+    except Exception:
+        pass
+    try:
+        with _edge_cache_lock:
+            rows = _edge_cache.get("rows")
+        if rows:
+            _board_snap_save("edge", rows)
+    except Exception:
+        pass
+
+
+def _seed_edge_cache():
+    """Seed the Edge cache from the durable snapshot when a restart
+    left it empty. The seed is stamped nearly-stale so the normal
+    stale-while-revalidate path kicks a rebuild at once while the
+    first visitor still sees the last real board."""
+    with _edge_cache_lock:
+        if _edge_cache.get("rows") is not None:
+            return
+    seeded = _board_snap_load("edge")
+    if seeded:
+        with _edge_cache_lock:
+            if _edge_cache.get("rows") is None:
+                _edge_cache["rows"] = seeded
+                _edge_cache["at"] = time.time() - _EDGE_CACHE_TTL_S + 20.0
+
+
+# ---------------------------------------------------------------------------
 # Alert tone — the owner's one switch (Randy, Dec 17, 2026).
 #
 # Randy's design, kept exactly as simple as he ordered it: ONE tone
@@ -5289,6 +5383,15 @@ def home():
     # sports whose feeds have not lit up (hockey, soccer, baseball)
     # stay hidden everywhere; those sports get a coming-soon page.
     games = [g for g in games if g["league"] in DATA_LEAGUES]
+    if not games:
+        # Restart seed (dial-in item 1): serve the last real board
+        # persisted in the durable store until the keeper lands a
+        # fresh slate — never a bare page, never sample games.
+        seeded = _board_snap_load("games")
+        if seeded:
+            games = seeded
+            for g in games:
+                g["card_line"] = card_line(g)
 
     sport = request.args.get("sport", "")
     if sport not in SPORT_NAMES:
@@ -5807,6 +5910,11 @@ def _edge_rows():
         if now - at >= _EDGE_CACHE_TTL_S:
             _edge_kick()
         return rows
+    _seed_edge_cache()
+    with _edge_cache_lock:
+        seeded = _edge_cache["rows"]
+    if seeded is not None:
+        return seeded
     fresh = _build_edge_rows()
     with _edge_cache_lock:
         _edge_cache["rows"] = fresh
@@ -5898,6 +6006,12 @@ def _keeper_tick():
         _visit_flush()
     except Exception:
         pass
+    try:
+        # Dial-in item 1: keep the durable board snapshots fresh so
+        # a restart never empties the boards.
+        _board_snap_persist()
+    except Exception:
+        pass
 
 
 def _keeper_loop():
@@ -5933,6 +6047,71 @@ def _start_keeper():
     with _keeper_lock:
         _keeper_thread = thread
     thread.start()
+    _start_warmup()
+
+
+# ---------------------------------------------------------------------------
+# Post-deploy warm-up self-check (Dec 18, 2026 — dial-in pass, item 3).
+# After any deploy/restart, this thread exercises /, /props and /edge
+# through the app's own test client until all three return 200 with
+# the home board full and every page under 2 seconds, then records
+# the result in the durable settings store (key warmup_last) and in
+# the process log. The first real visitor never pays the cold cost,
+# and the report is the app's own measurement, not a claim.
+# ---------------------------------------------------------------------------
+
+_WARMUP_MAX_ATTEMPTS = 45
+_WARMUP_SLEEP_S = 10
+_warmup_started = False
+_warmup_lock = threading.Lock()
+
+
+def _warmup_measure(client, path):
+    started = time.time()
+    try:
+        resp = client.get(path)
+        body = resp.get_data(as_text=True)
+        return {"path": path, "status": resp.status_code,
+                "seconds": round(time.time() - started, 2),
+                "game_links": body.count("/game/")}
+    except Exception as exc:
+        return {"path": path, "status": 0,
+                "seconds": round(time.time() - started, 2),
+                "game_links": 0, "error": str(exc)[:120]}
+
+
+def _warmup_selfcheck():
+    client = app.test_client()
+    result = None
+    for attempt in range(1, _WARMUP_MAX_ATTEMPTS + 1):
+        time.sleep(_WARMUP_SLEEP_S if attempt > 1 else 2)
+        pages = [_warmup_measure(client, p)
+                 for p in ("/", "/props", "/edge")]
+        result = {"at": _now_iso(), "attempt": attempt, "pages": pages,
+                  "ok": all(p["status"] == 200 and p["seconds"] < 2.0
+                            for p in pages)
+                  and pages[0]["game_links"] > 0}
+        if result["ok"]:
+            break
+    try:
+        _bb_setting_set("warmup_last", json.dumps(result))
+    except Exception:
+        pass
+    print(f"[aobe-stats] warmup self-check: {json.dumps(result)}",
+          flush=True)
+    return result
+
+
+def _start_warmup():
+    global _warmup_started
+    with _warmup_lock:
+        if _warmup_started:
+            return
+        _warmup_started = True
+    if not _keeper_wanted():
+        return
+    threading.Thread(target=_warmup_selfcheck, daemon=True,
+                     name="aobe-warmup").start()
 
 
 @app.before_request
@@ -5947,6 +6126,8 @@ def _keeper_lazy_start():
 @app.route("/props")
 def props_board():
     entries = provider.props_board(40)
+    if not entries:
+        entries = _board_snap_load("props") or []
     user = current_user()
     pro = _viewer_is_pro(user)
     locked = 0

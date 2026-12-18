@@ -2115,6 +2115,7 @@ class RealProviderMixin:
                                      self._warm_seen.get(g["id"], 0)))
         due = [g["id"] for g in live + upcoming] + \
               [g["id"] for g in finals[:6]]
+        due = self._cap_warm_due(due)
         if not due:
             return
         with self._warm_lock:
@@ -2123,6 +2124,22 @@ class RealProviderMixin:
             self._warm_busy = True
         threading.Thread(target=self._warm_worker, args=(due,),
                          daemon=True, name="aobe-warm").start()
+
+    # Dec 18, 2026 (dial-in pass, item 2): warm-rotation cap. One
+    # warm pass builds at most this many games; the rest stay due
+    # (their _warm_seen is untouched) and lead the NEXT pass, which
+    # the keeper starts ~20s later. A rollover storm (midnight,
+    # a deploy) now drains in bounded bursts instead of occupying
+    # the shared half-CPU in one long pass. Live games sort first,
+    # so the cap never starves a live game behind upcoming ones
+    # beyond one extra cycle.
+    WARM_ROTATION_CAP = 20
+
+    @staticmethod
+    def _cap_warm_due(due_ids, cap=None):
+        if cap is None:
+            cap = RealProviderMixin.WARM_ROTATION_CAP
+        return list(due_ids)[:cap]
 
     # A warm pass whose props build came back empty for a game
     # that is not final (a rate-limited or failed crawl — an

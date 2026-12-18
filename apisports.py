@@ -170,6 +170,13 @@ def live_slate_ttl(live_leagues):
 
 _LOCK = threading.Lock()
 
+# Dec 18, 2026 (dial-in item 2): file writes for the snapshot and
+# verdict stores serialize on their OWN locks, never on _LOCK —
+# concurrent writers can't lose each other's updates, and the
+# fetch path (which takes _LOCK) never queues behind file IO.
+_SNAP_WRITE_LOCK = threading.Lock()
+_VERDICT_WRITE_LOCK = threading.Lock()
+
 
 # ---------------------------------------------------------------------------
 # Small shared helpers
@@ -545,11 +552,32 @@ def _load_snapshots():
         return _load_snapshots_locked()
 
 
+_PRUNE_EPOCH = {"at": 0.0}
+_PRUNE_EVERY_S = 3600.0
+
+
 def record_line_snapshot(game_id, league, spread, total):
+    """Serialized wrapper: concurrent snapshot writes hold
+    _SNAP_WRITE_LOCK end to end (build + file write), so no
+    writer can overwrite another's update — while _LOCK itself
+    is only ever held for the in-memory build."""
+    with _SNAP_WRITE_LOCK:
+        return _record_line_snapshot_inner(game_id, league, spread, total)
+
+
+def _record_line_snapshot_inner(game_id, league, spread, total):
     """Append {ts, spread, total} for a game when it is new or changed.
     Returns the game's full snapshot list. A poll whose line is
-    unchanged (and prunes nothing) writes nothing — the file is
-    rewritten only when the store actually changed."""
+    unchanged (and prunes nothing) writes nothing.
+
+    Dec 18, 2026 (dial-in pass, item 2): the file WRITE no longer
+    happens under the module-global _LOCK. The new store is built
+    under the lock, the lock is released, and only then is the
+    file written — a slow disk can no longer queue every fetch
+    (ApiSportsClient.get takes the same _LOCK) behind file IO.
+    The week-old prune likewise runs at most once an hour instead
+    of on every call."""
+    payload = None
     with _LOCK:
         store = _load_snapshots_locked()
         entry = store.setdefault(str(game_id), {"league": league, "snapshots": []})
@@ -562,26 +590,36 @@ def record_line_snapshot(game_id, league, spread, total):
             })
             entry["snapshots"] = snaps[-200:]
             changed = True
-        # Prune games whose last snapshot is over a week old.
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-        pruned = {gid: e for gid, e in store.items()
-                  if e["snapshots"] and e["snapshots"][-1]["ts"] >= cutoff}
-        if len(pruned) != len(store):
-            store = pruned
-            changed = True
+        now_mono = time.monotonic()
+        if now_mono - _PRUNE_EPOCH["at"] >= _PRUNE_EVERY_S:
+            _PRUNE_EPOCH["at"] = now_mono
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+            pruned = {gid: e for gid, e in store.items()
+                      if e["snapshots"] and e["snapshots"][-1]["ts"] >= cutoff}
+            if len(pruned) != len(store):
+                store = pruned
+                _SNAP_CACHE.update(path=SNAPSHOT_PATH,
+                                   sig=_SNAP_CACHE.get("sig"), data=store)
+                changed = True
+        result = list(store.get(str(game_id), entry)["snapshots"])
         if changed:
-            try:
-                os.makedirs(DATA_DIR, exist_ok=True)
-                tmp = SNAPSHOT_PATH + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(store, fh)
-                os.replace(tmp, SNAPSHOT_PATH)
+            payload = (store, json.dumps(store))
+    if payload is not None:
+        store, text = payload
+        try:
+            os.makedirs(os.path.dirname(SNAPSHOT_PATH) or DATA_DIR,
+                        exist_ok=True)
+            tmp = SNAPSHOT_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, SNAPSHOT_PATH)
+            with _LOCK:
                 _SNAP_CACHE.update(path=SNAPSHOT_PATH,
                                    sig=_snap_sig(SNAPSHOT_PATH),
                                    data=store)
-            except Exception as exc:
-                print(f"[aobe-stats] snapshot write failed: {exc}", flush=True)
-        return store.get(str(game_id), entry)["snapshots"]
+        except Exception as exc:
+            print(f"[aobe-stats] snapshot write failed: {exc}", flush=True)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -614,8 +652,14 @@ def record_af_verdict(key, rec):
     """Write through one proven verdict (see the note above).
     Entries are pruned by age on write; the key already pins the
     exact fixture row the verdict was proven on, so a stale entry
-    can never be mistaken for a different game."""
-    with _LOCK:
+    can never be mistaken for a different game.
+
+    Dec 18, 2026 (dial-in item 2): the whole-file rewrite happens
+    AFTER _LOCK is released, same as record_line_snapshot. The
+    load-merge-write sequence serializes on _VERDICT_WRITE_LOCK
+    instead, so concurrent writers never lose each other's
+    verdicts while the fetch path stays unblocked."""
+    with _VERDICT_WRITE_LOCK, _LOCK:
         store = load_af_verdicts()
         rec = dict(rec)
         rec["ts"] = datetime.now(timezone.utc).isoformat(
@@ -625,16 +669,18 @@ def record_af_verdict(key, rec):
                   - timedelta(days=150)).isoformat()
         store = {k: v for k, v in store.items()
                  if (v or {}).get("ts", "") >= cutoff}
+        text = json.dumps(store)
         try:
-            os.makedirs(DATA_DIR, exist_ok=True)
+            os.makedirs(os.path.dirname(AF_VERDICTS_PATH) or DATA_DIR,
+                        exist_ok=True)
             tmp = AF_VERDICTS_PATH + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(store, fh)
+                fh.write(text)
             os.replace(tmp, AF_VERDICTS_PATH)
         except Exception as exc:
             print(f"[aobe-stats] verdict write failed: {exc}",
                   flush=True)
-        return store
+    return store
 
 
 def line_open_now(game_id):
