@@ -1227,6 +1227,17 @@ def _af_rank(statline):
             + statline.get("Rec Yds", 0) + statline.get("Rec", 0) * 8)
 
 
+def _ensure_featured(players):
+    """Pregame builds filter out players whose history cannot
+    support a prop, which can take a side's featured (rank-0)
+    player with it. If no surviving prop is featured, feature
+    the first surviving player's first prop — the board's one
+    highlighted card per game, as the live path marks it."""
+    if players and not any(prop.get("featured")
+                           for p in players for prop in p["props"]):
+        players[0]["props"][0]["featured"] = True
+
+
 def _fmt_count(v):
     return f"{v:g}"
 
@@ -2869,7 +2880,17 @@ class FootballProvider(RealProviderMixin, SportProvider):
         entries = apisports.af_game_player_entries(
             self._af_box_score(game["id"], TTL_LIVE_PLAYERS))
         if not entries:
-            return []  # no box score yet (upcoming) -> no props yet
+            # No box score yet. An upcoming game can still carry
+            # real cached Odds API lines (Dec 17, 2026: the board
+            # sat empty all day before kickoff because this return
+            # discarded them) — build its players pregame from
+            # those lines. Live/final with no box score: unchanged.
+            if game.get("status") == "upcoming":
+                prop_lines = oddsapi.merge_props({}, game)
+                if prop_lines:
+                    return self._fetch_af_pregame_players(
+                        game, meta, prop_lines)
+            return []
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
             if odds_raw else {}
@@ -2902,6 +2923,68 @@ class FootballProvider(RealProviderMixin, SportProvider):
 
         # Independent history chains, in parallel (order preserved).
         return [p for p in _parallel_map(build, jobs) if p]
+
+    def _fetch_af_pregame_players(self, game, meta, prop_lines):
+        """Player dicts for an upcoming game with cached prop
+        lines but no box score of its own yet.
+
+        Identity comes only from each team's recent finished
+        games: _af_team_form's player logs (the same TTL-cached
+        box-score crawl the pregame shell already runs, foreign-
+        block rules included). A cached line whose slug matches
+        no real entry on either team is dropped, never assigned
+        by guess; a slug matching BOTH teams is ambiguous and
+        dropped from both. At most 3 players per side — the live
+        path's cap — ranked by their recent-form line, among
+        only the players who actually carry a cached line. Each
+        survivor is built through _build_af_player, so the hit
+        rate is the same real last-10 history a live card uses,
+        and a player whose history cannot support a prop
+        (>= 3 games for the stat) is left off entirely."""
+        def candidates(side):
+            tid = meta[f"{side}_id"]
+            if tid is None:
+                return side, tid, []
+            _results, logs = self._af_team_form(
+                tid, meta,
+                team_name=self._feed_team_name(game, meta, side))
+            best = {}
+            for slot in logs.values():
+                slug = apisports.slugify(slot["name"])
+                if slug not in prop_lines:
+                    continue
+                vals = [_af_rank(e["stats"])
+                        + 6 * (e["stats"].get("TD") or 0)
+                        for e in slot["entries"]]
+                rank = sum(vals) / len(vals) if vals else 0.0
+                if slug not in best or rank > best[slug][0]:
+                    best[slug] = (rank, slot)
+            ranked = sorted(best.items(),
+                            key=lambda kv: kv[1][0],
+                            reverse=True)[:3]
+            return side, tid, ranked
+
+        per_side = _parallel_map(candidates, ("away", "home"))
+        ambiguous = ({slug for slug, _ in per_side[0][2]}
+                     & {slug for slug, _ in per_side[1][2]})
+        jobs = []
+        for side, tid, ranked in per_side:
+            kept = [(slug, slot) for slug, (_rank, slot) in ranked
+                    if slug not in ambiguous]
+            for rank, (_slug, slot) in enumerate(kept):
+                jobs.append((slot["entry0"], slot["line0"], side,
+                             tid, rank == 0))
+
+        def build(job):
+            entry, line, side, tid, featured = job
+            return self._build_af_player(entry, line, game, meta,
+                                         side, tid, prop_lines,
+                                         featured=featured)
+
+        built = [p for p in _parallel_map(build, jobs)
+                 if p and p["props"]]
+        _ensure_featured(built)
+        return built
 
     def _build_af_player(self, entry, line, game, meta, side, team_id,
                          prop_lines, featured):
@@ -3796,6 +3879,15 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         entries = apisports.bb_game_player_entries(
             self._bb_box_score(game["id"], TTL_LIVE_PLAYERS))
         if not entries:
+            # The basketball twin of the football pregame path
+            # above: cached Odds API lines + an upcoming game
+            # build pregame; live/final with no box score is
+            # unchanged.
+            if game.get("status") == "upcoming":
+                prop_lines = oddsapi.merge_props({}, game)
+                if prop_lines:
+                    return self._fetch_bb_pregame_players(
+                        game, meta, prop_lines)
             return []
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
@@ -3829,6 +3921,64 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         # are independent, so they run in parallel — input order,
         # and with it the featured flags, is preserved.
         return [p for p in _parallel_map(build, jobs) if p]
+
+    def _fetch_bb_pregame_players(self, game, meta, prop_lines):
+        """The basketball twin of _fetch_af_pregame_players:
+        identity from _bb_team_form's recent-finals player logs
+        (the pregame shell's own TTL-cached crawl), only players
+        carrying a cached line, at most 3 per side ranked by
+        recent Pts+Reb+Ast, ambiguous both-teams slugs dropped,
+        built through _build_bb_player so hit rates are the
+        real last-10 history, and a player whose history cannot
+        support a prop (>= 3 games for the stat) left off."""
+        def candidates(side):
+            tid = meta[f"{side}_id"]
+            if tid is None:
+                return side, tid, []
+            _results, logs = self._bb_team_form(
+                tid, meta, team_name=game[side])
+            best = {}
+            for slot in logs.values():
+                slug = apisports.slugify(slot["name"])
+                if slug not in prop_lines:
+                    continue
+                vals = [(e["stats"].get("Pts", 0)
+                         + e["stats"].get("Reb", 0)
+                         + e["stats"].get("Ast", 0))
+                        for e in slot["entries"]]
+                rank = sum(vals) / len(vals) if vals else 0.0
+                if slug not in best or rank > best[slug][0]:
+                    best[slug] = (rank, slot)
+            ranked = sorted(best.items(),
+                            key=lambda kv: kv[1][0],
+                            reverse=True)[:3]
+            return side, tid, ranked
+
+        per_side = _parallel_map(candidates, ("away", "home"))
+        ambiguous = ({slug for slug, _ in per_side[0][2]}
+                     & {slug for slug, _ in per_side[1][2]})
+        jobs = []
+        for side, tid, ranked in per_side:
+            kept = [(slug, slot) for slug, (_rank, slot) in ranked
+                    if slug not in ambiguous]
+            for rank, (_slug, slot) in enumerate(kept):
+                # _build_bb_player reads only the player identity
+                # off the entry; that identity is the real one
+                # from the team's recent box scores.
+                entry = {"player": {"id": slot["pid"],
+                                    "name": slot["name"]}}
+                jobs.append((entry, side, tid, rank == 0))
+
+        def build(job):
+            entry, side, tid, featured = job
+            return self._build_bb_player(entry, game, meta, side,
+                                         tid, prop_lines,
+                                         featured=featured)
+
+        built = [p for p in _parallel_map(build, jobs)
+                 if p and p["props"]]
+        _ensure_featured(built)
+        return built
 
     def _build_bb_player(self, entry, game, meta, side, team_id,
                          prop_lines, featured):
