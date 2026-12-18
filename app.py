@@ -1262,11 +1262,19 @@ def admin_billboard():
         elif action == "test_stop":
             _alert_test_stop()
         elif action == "district_activate":
-            # ONE PUSH: fires the current wording (the
-            # pre-written statement unless the district
-            # pre-set its own) — nothing to type in the
+            # ONE TAP of three (deliberate-tap arming,
+            # owner's correction, Dec 18, 2026): this POST is
+            # a single tap. Only the THIRD counted tap —
+            # each one separated by a short, deliberate pause
+            # the server enforces — fires the current wording
+            # (the pre-written statement unless the district
+            # pre-set its own). One tap alone NEVER fires
+            # it: an accidental touch must not be able to
+            # set off a lockdown. Nothing to type in the
             # moment, by design.
-            _district_activate(_district_wording(), via="admin")
+            if _district_tap("admin") >= _TAP_TAPS_NEEDED:
+                _district_activate(_district_wording(),
+                                   via="admin")
         elif action == "district_wording_set":
             _district_wording_set(
                 request.form.get("district_wording", ""))
@@ -1388,15 +1396,36 @@ _DISTRICT_CODES_KEY = "billboard_district_codes"
 _DISTRICT_LOG_KEY = "billboard_district_log"
 _DISTRICT_READINESS_KEY = "billboard_district_readiness"
 _DISTRICT_SCRATCH_KEY = "billboard_district_scratch"
-# The pre-written statement (owner's word, Dec 18, 2026): one
-# push fires EXACTLY this text — no typing in the moment. A
-# district may pre-set its own wording in advance (stored under
-# _DISTRICT_WORDING_KEY); the one-push button and every
-# activation code always fire the current wording, which is
-# this statement unless the district changed it beforehand.
+# The pre-written statement (owner's word, Dec 18, 2026): a
+# completed tap sequence fires EXACTLY this text — no typing
+# in the moment. A district may pre-set its own wording in
+# advance (stored under _DISTRICT_WORDING_KEY); the big
+# button and every activation code always fire the current
+# wording, which is this statement unless the district
+# changed it beforehand.
 _DISTRICT_STATEMENT = "EMERGENCY LOCKDOWN IN PLACE"
 _DISTRICT_LEAD = "\u26a0 EMERGENCY"
 _DISTRICT_LOG_CAP = 50
+# Deliberate-tap arming (owner's correction, Dec 18, 2026):
+# one tap NEVER fires the lockdown — an accidental touch must
+# not be able to set off a life-safety order. Firing takes
+# THREE counted taps with a short, deliberate pause between
+# them: tap, pause, tap, pause, tap. The owner's numbers: the
+# pause is half a second to a second — a tap landing faster
+# than _TAP_MIN_GAP_S after the previous counted one is a
+# stumble or a double-click, so it does not advance the count
+# (and does not reset it either); a count left hanging past
+# _TAP_STEP_EXPIRY_S silently resets. A real firing completes
+# in roughly 2–3 seconds: quick, but impossible by accident.
+# The count lives SERVER-SIDE in the durable settings store,
+# per source (the admin page, or one activation code): there
+# is no final-step request a crafted POST can replay — the
+# server must have counted taps 1 and 2, in order, before
+# tap 3 can fire.
+_DISTRICT_TAPSEQ_KEY = "billboard_district_tapseq"
+_TAP_TAPS_NEEDED = 3
+_TAP_MIN_GAP_S = 0.5
+_TAP_STEP_EXPIRY_S = 5.0
 _ALERT_LAST_OK_KEY = "billboard_alert_last_ok"
 _ALERT_LAST_POLL_KEY = "billboard_alert_last_poll"
 _ALERT_SNAPSHOT_KEY = "billboard_alert_snapshot"
@@ -1433,6 +1462,9 @@ _district_cache = {"state": None, "at": 0.0}
 # failed activation or clear can never pass as a quiet
 # success. A successful activation/clear clears it.
 _district_error = {"msg": "", "at": 0.0}
+# Guards the tap-sequence read-modify-write so two taps racing
+# in parallel threads can't both read the same count.
+_district_tapseq_lock = threading.Lock()
 
 
 def _alert_fetch(url, timeout=12):
@@ -1900,6 +1932,14 @@ def _alert_test_stop():
 # behavior — never a 500, never a blank board. The tier is
 # display-only: no outbound calls, no integrations, nothing
 # outside the sign's own state row.
+#
+# ARMING (owner's correction, Dec 18, 2026): activation is
+# deliberately NOT one tap. Firing takes three counted taps
+# with a short pause between them, counted server-side (see
+# _district_tap below) — one accidental touch can never set
+# off a lockdown, and no crafted request can skip the count.
+# Clear is the opposite on purpose: admin-only, ONE push.
+# Slow to fire, fast to stand down.
 
 def _district_state(force=False):
     """{"active": bool, "message": str, "set_at": float, ...} —
@@ -1943,7 +1983,7 @@ def _district_active(now=None):
 
 
 def _district_wording():
-    """The text one push fires: the district's pre-set wording
+    """The text a completed tap sequence fires: the district's pre-set wording
     if one is stored, otherwise the pre-written statement,
     exactly as shipped. Read fresh from the store — wording is
     set in advance, in calm times, never typed in the moment."""
@@ -2061,6 +2101,109 @@ def _district_clear():
           f"by admin", flush=True)
 
 
+# --- Deliberate-tap arming ---------------------------------------------------
+#
+# The count behind the big button, on the admin page and on
+# every activation-code page alike. State is one JSON row in
+# the settings store: {source: {"step": n, "last": epoch}},
+# where source is "admin" or "code:<code id>". Every tap is a
+# POST; _district_tap() decides whether it counts:
+#   * no live sequence, or the last counted tap is older than
+#     _TAP_STEP_EXPIRY_S -> this tap is step 1 (a hanging
+#     count has silently reset);
+#   * less than _TAP_MIN_GAP_S since the last counted tap ->
+#     a stumble/double-click: NOT counted, and the sequence is
+#     left exactly as it was (the pause clock keeps running
+#     from the last COUNTED tap);
+#   * otherwise -> the count advances; reaching
+#     _TAP_TAPS_NEEDED consumes the sequence and returns 3,
+#     which is the caller's signal to fire.
+# Partial sequences are not activations and are never written
+# to the district log. If the store cannot be read or written,
+# taps count for nothing and nothing fires — uncertainty never
+# fires a life-safety order.
+
+def _district_tapseq_all():
+    """Every stored tap sequence, {source: {"step", "last"}}.
+    Corrupt or missing = no sequences, never an error."""
+    try:
+        raw = _bb_setting_get(_DISTRICT_TAPSEQ_KEY)
+        seqs = json.loads(raw) if raw else {}
+        return seqs if isinstance(seqs, dict) else {}
+    except Exception:
+        return {}
+
+
+def _district_tap(source, now=None):
+    """Register ONE tap from `source` and return how many
+    taps now count toward firing (0-3). 3 means FIRE — the
+    sequence is consumed, so the next tap starts over at 1."""
+    now = time.time() if now is None else now
+    try:
+        with _district_tapseq_lock:
+            seqs = _district_tapseq_all()
+            rec = seqs.get(source)
+            step = 0
+            last = 0.0
+            if isinstance(rec, dict):
+                try:
+                    step = int(rec.get("step") or 0)
+                    last = float(rec.get("last") or 0.0)
+                except Exception:
+                    step, last = 0, 0.0
+            if step > 0:
+                gap = now - last
+                if gap > _TAP_STEP_EXPIRY_S:
+                    step = 0  # abandoned: silently reset
+                elif gap < _TAP_MIN_GAP_S:
+                    # Too fast to be deliberate: doesn't
+                    # count, doesn't reset.
+                    return step
+            step += 1
+            if step >= _TAP_TAPS_NEEDED:
+                seqs.pop(source, None)
+                _bb_setting_set(_DISTRICT_TAPSEQ_KEY,
+                                json.dumps(seqs))
+                return _TAP_TAPS_NEEDED
+            seqs[source] = {"step": step, "last": now}
+            # Prune other sources' dead sequences while here,
+            # so the row stays small.
+            fresh = {}
+            for src, r in seqs.items():
+                if src == source:
+                    fresh[src] = r
+                elif isinstance(r, dict):
+                    try:
+                        if now - float(r.get("last") or 0.0) \
+                                <= _TAP_STEP_EXPIRY_S:
+                            fresh[src] = r
+                    except Exception:
+                        pass
+            _bb_setting_set(_DISTRICT_TAPSEQ_KEY,
+                            json.dumps(fresh))
+            return step
+    except Exception:
+        return 0
+
+
+def _district_tap_steps(source, now=None):
+    """How many taps currently count for `source` (0 when
+    there is no live sequence, or it has expired). Read-only —
+    the button pages render their progress from this."""
+    now = time.time() if now is None else now
+    try:
+        rec = _district_tapseq_all().get(source)
+        if not isinstance(rec, dict):
+            return 0
+        step = int(rec.get("step") or 0)
+        last = float(rec.get("last") or 0.0)
+        if step <= 0 or now - last > _TAP_STEP_EXPIRY_S:
+            return 0
+        return min(step, _TAP_TAPS_NEEDED - 1)
+    except Exception:
+        return 0
+
+
 # --- Readiness self-check (layer 3: proof it still works) -------------------
 #
 # A silent end-to-end proof of the tier, run as part of the
@@ -2166,9 +2309,11 @@ def _district_readiness_label():
 # decides who can push the button — front office, teachers,
 # coaches, whoever sees it first. The admin generates a code
 # per person/place; each code is one unique link. Opening the
-# link shows ONE big button carrying the statement; pushing it
-# (a POST — a link preview or mail scanner fetching the page
-# can never fire it) activates the tier with the current
+# link shows ONE big button carrying the statement; tapping
+# it three times, with a deliberate pause between taps (each
+# tap a POST — a link preview or mail scanner fetching the
+# page can never fire it, and one tap alone never fires it),
+# activates the tier with the current
 # wording and logs which code fired and when. Codes activate
 # ONLY: there is no clear path on a code, by design. Each code
 # is individually revocable from the admin page; a revoked or
@@ -2259,14 +2404,15 @@ every screen.</span></div>
 district controls. This link cannot clear it.</p>
 {% else %}
 {% if already %}
-<p><b>The emergency sign is already active.</b> Pushing again
-keeps it up.</p>
+<p><b>The emergency sign is already active.</b> Three more
+deliberate taps keep it up.</p>
 {% endif %}
-<p>One push puts this exact message on the sign on every
-screen in the district:</p>
+<p>Three deliberate taps put this exact message on the sign
+on every screen in the district:</p>
 <form method="post" action="">
-  <button class="big" type="submit">{{ wording }}</button>
+  <button class="big" type="submit">{% if steps == 1 %}1 OF 3 — TAP AGAIN{% elif steps == 2 %}2 OF 3 — TAP AGAIN{% else %}{{ wording }}{% endif %}</button>
 </form>
+<p><b>Tap 3 times — half a second apart — to fire. One tap alone never fires it.</b></p>
 <p>This link only activates. Clearing is done by the district
 office.</p>
 {% endif %}
@@ -2303,15 +2449,27 @@ protocol and contact the district office.</p>
 
 @app.route("/district/activate/<code>", methods=["GET", "POST"])
 def district_activate(code):
-    """One-push activation link for a district-issued code.
-    GET only SHOWS the button (a fetched preview can never
-    fire it); POST fires the current wording and logs the
-    code. There is deliberately NO clear on this route — codes
-    activate, the district office clears."""
+    """Deliberate-tap activation link for a district-issued
+    code. GET only SHOWS the button (a fetched preview can
+    never fire it). Each POST is ONE tap; only the third
+    counted tap — the server counts them, with a deliberate
+    pause enforced between each — fires the current wording
+    and logs the code. One tap alone NEVER fires it. There is
+    deliberately NO clear on this route — codes activate, the
+    district office clears."""
     rec = _district_code_lookup(code)
     if rec is None:
         return make_response(_DISTRICT_CODE_DEAD, 404)
+    source = "code:" + (rec.get("id") or "")
     if request.method == "POST":
+        step = _district_tap(source)
+        if step < _TAP_TAPS_NEEDED:
+            # A counted tap, not a firing: show the button
+            # again with its progress (1 OF 3 / 2 OF 3).
+            return render_template_string(
+                _DISTRICT_CODE_PAGE, fired=False, steps=step,
+                already=_district_active(),
+                wording=_district_wording())
         fired = _district_activate(
             _district_wording(), via="code",
             code_id=rec.get("id") or "",
@@ -2325,6 +2483,7 @@ def district_activate(code):
             wording=_district_wording())
     return render_template_string(
         _DISTRICT_CODE_PAGE, fired=False,
+        steps=_district_tap_steps(source),
         already=_district_active(), wording=_district_wording())
 
 
@@ -2445,6 +2604,7 @@ def _alert_admin_state(now=None):
         "district_via": district.get("via") or "",
         "district_code_label": district.get("code_label") or "",
         "district_wording": _district_wording(),
+        "district_tap_step": _district_tap_steps("admin"),
         "district_error": (_district_error.get("msg") or "")
         if time.time() - (_district_error.get("at") or 0) < 300
         else "",
@@ -5863,14 +6023,20 @@ ADMIN_BILLBOARD = """<!doctype html>
   a lockdown system. It reaches screens with a page open, rides
   the sign's ~60-second check-in, and never replaces the
   district's own protocol.</p>
-  <div class="ttl">One push — no typing in the moment</div>
+  <div class="ttl">Three deliberate taps — no typing in the moment</div>
   <p>The big button fires the district's wording exactly as
-  set below. Nothing to type, nothing to fill in.</p>
+  set below — but only on the <b>third</b> tap, with a short
+  pause between taps. That is deliberate: one tap alone never
+  fires it, so an accidental touch cannot set off a lockdown.
+  Taps that come faster than the pause do not count, and if
+  you stop partway the count quietly resets after a few
+  seconds. Nothing to type, nothing to fill in.</p>
   <form method="post" action="{{ url_for('admin_billboard', key=key) }}">
     <p>
       <button type="submit" name="action" value="district_activate"
-        style="display:block; width:100%; background:#b00020; color:#ffffff; border:0; border-radius:12px; font-size: clamp(22px, 5vw, 32px); font-weight:900; padding: 22px 14px;">{{ alerts.district_wording }}</button>
+        style="display:block; width:100%; background:#b00020; color:#ffffff; border:0; border-radius:12px; font-size: clamp(22px, 5vw, 32px); font-weight:900; padding: 22px 14px;">{% if alerts.district_tap_step == 1 %}1 OF 3 — TAP AGAIN{% elif alerts.district_tap_step == 2 %}2 OF 3 — TAP AGAIN{% else %}{{ alerts.district_wording }}{% endif %}</button>
     </p>
+    <p style="font-weight:700;">Tap 3 times — half a second apart — to fire. One tap alone never fires it.</p>
     <p>
       <button type="submit" name="action" value="district_clear"
         style="display:block; width:100%; background:#16283f; color:#ffffff; border:0; border-radius:12px; font-size: clamp(20px, 4.5vw, 28px); font-weight:900; padding: 18px 14px;">CLEAR — RESTORE THE SIGN</button>
@@ -5895,8 +6061,9 @@ ADMIN_BILLBOARD = """<!doctype html>
   <div class="ttl">Activation codes — who else can push it</div>
   <p>One link per person or place the district chooses —
   front office, teachers, coaches, whoever sees it first.
-  Opening a link shows the one big button; one push fires the
-  wording above and the log below records which code fired
+  Opening a link shows the one big button; three deliberate
+  taps (a short pause between each) fire the wording above,
+  and the log below records which code fired
   and when. <b>Codes can only activate — they can never
   clear.</b> Clearing happens only on this page. Revoke a
   code the moment it should stop working.</p>
