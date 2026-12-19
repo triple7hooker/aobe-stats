@@ -6722,8 +6722,17 @@ def _edge_kick():
         try:
             fresh = _build_edge_rows()
             with _edge_cache_lock:
-                _edge_cache["rows"] = fresh
-                _edge_cache["at"] = _time.time()
+                # An empty build is the ABSENCE of data (provider
+                # caches still cold after a restart), not fresh
+                # data: never let it overwrite a board that is
+                # already showing rows — above all the snapshot
+                # seed that covers exactly this gap (Dec 19, 2026
+                # seed-race fix; see _seed_edge_cache). An empty
+                # build over an empty/None cache still stores, so
+                # the honest empty state keeps its fast path.
+                if fresh or not _edge_cache.get("rows"):
+                    _edge_cache["rows"] = fresh
+                    _edge_cache["at"] = _time.time()
         except Exception:
             pass
         finally:
@@ -6826,6 +6835,14 @@ def _keeper_tick():
     except Exception:
         pass
     try:
+        # Seed the Edge cache from the durable snapshot BEFORE
+        # this tick's kick can store an empty cold build over the
+        # top of it (Dec 19, 2026 seed race: the first tick's
+        # empty build made rows non-None for the life of the
+        # process, so the request-path seed in _edge_rows could
+        # never run). _seed_edge_cache self-gates: it no-ops
+        # unless rows is None and a valid snapshot exists.
+        _seed_edge_cache()
         with _edge_cache_lock:
             rows, at = _edge_cache["rows"], _edge_cache["at"]
         if rows is None or _time.time() - at >= _EDGE_CACHE_TTL_S:
