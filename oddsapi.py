@@ -61,6 +61,30 @@ fully dormant — no calls, no errors, merge_props returns the
 vendor lines untouched and the board behaves exactly as it did
 before this module existed.
 
+PROPLINE BRIDGE (Dec 19, 2026): the Odds API free tier ran dry
+mid-December (448/450 credits) with the reset not due until
+Jan 1, so this module also speaks to PropLine
+(api.prop-line.com), a free, Odds-API-shaped prop feed. When
+PROPLINE_API_KEY is set in the environment, PropLine is the
+ACTIVE provider — same endpoints, same payload shape, same
+parser — and The Odds API path stays in place untouched as the
+fallback for when the PropLine key is absent. Two differences
+are handled explicitly:
+
+- PropLine shards each market into many market objects per
+  book (one per player, tagged main / alternate / milestone)
+  where The Odds API sends one object per market.
+  parse_event_props merges every same-key shard before line
+  selection; _main_lines' Over/Under + real-point filter drops
+  the milestone outcomes exactly as it drops alternates.
+- PropLine's free tier is 1,000 REQUESTS per DAY, not credits
+  per month. On the bridge, every HTTP call this module makes
+  (the events list and each event-odds call) spends 1 from a
+  durable daily counter (guard_state api "__propline__") with
+  a hard stop at PROPLINE_DAILY_REQUEST_CAP = 1000. The Odds
+  API path keeps its own monthly credit counter and 450 cap,
+  unchanged.
+
 Nothing here ever derives a line from a player's averages or
 invents one: a line exists only because a bookmaker published
 it in a payload we fetched.
@@ -77,11 +101,13 @@ from datetime import datetime, timezone
 import apisports
 
 BASE = "https://api.the-odds-api.com/v4"
+PROPLINE_BASE = "https://api.prop-line.com/v1"
 REGIONS = "us"
 HTTP_TIMEOUT = 15
 
 # Free-tier guardrails (see module docstring).
 MONTHLY_CREDIT_CAP = 450     # of the free plan's 500 credits/month
+PROPLINE_DAILY_REQUEST_CAP = 1000  # PropLine free tier: requests/day
 REFRESH_S = 2 * 3600         # per-game refresh cadence, pregame (inside 6h of tip)
 REFRESH_FAR_S = 8 * 3600     # Dec 19, 2026: cadence for games 6-24h out
 REFRESH_NEAR_S = 6 * 3600    # inside this horizon the 2h cadence applies
@@ -119,16 +145,41 @@ BOOK_PREFERENCE = ("draftkings", "fanduel", "betmgm")
 
 _PROPS_API = "oddsapi"        # guard_state api: per-game prop rows
 _CREDITS_API = "__oddsapi__"  # guard_state api: monthly credit row
+_PROPLINE_API = "__propline__"  # guard_state api: daily request row
 
 _LOCK = threading.Lock()
 _events_cache = {}  # sport key -> (expires epoch, [event, ...])
 _props_mem = {}     # our game id -> durable row dict (mirror)
 _attempts = {}      # our game id -> epoch of last failed attempt
 _credits_mem = {"month": None, "credits": 0, "loaded": False}
+_pl_mem = {"day": None, "requests": 0, "loaded": False}
+
+
+def _odds_api_key():
+    return os.environ.get("THE_ODDS_API_KEY", "").strip()
+
+
+def _propline_key():
+    return os.environ.get("PROPLINE_API_KEY", "").strip()
+
+
+def propline_active():
+    """True when the PropLine bridge is configured. PropLine is
+    PREFERRED when its key is set (see the module docstring);
+    with no PropLine key the module behaves exactly as it
+    always has on The Odds API."""
+    return bool(_propline_key())
 
 
 def _api_key():
-    return os.environ.get("THE_ODDS_API_KEY", "").strip()
+    """The ACTIVE provider's key: PropLine's when the bridge is
+    configured, otherwise The Odds API's."""
+    return _propline_key() or _odds_api_key()
+
+
+def _base():
+    """The ACTIVE provider's base URL."""
+    return PROPLINE_BASE if propline_active() else BASE
 
 
 def enabled():
@@ -263,6 +314,76 @@ def _credits_spend(cost, now=None):
 
 
 # ---------------------------------------------------------------------------
+# PropLine daily request counter — the same durable pattern as
+# the monthly credit counter above, keyed to the UTC day.
+# PropLine's free tier is 1,000 REQUESTS a day (not credits a
+# month), and every HTTP call this module makes counts as one
+# request: the events list and each event-odds call alike. The
+# cap is a hard stop, exactly like the monthly one.
+# ---------------------------------------------------------------------------
+
+def _day_key(now=None):
+    now = time.time() if now is None else now
+    return datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
+
+
+def _pl_load(now=None):
+    """Fold the durable daily count into memory, once per
+    process (the max — another incarnation may have spent
+    more). Mirrors _credits_load, including the untouched
+    rewrite that keeps the guard store's prune from eating
+    the counter mid-day."""
+    if _pl_mem["loaded"]:
+        return
+    _pl_mem["loaded"] = True
+    day = _day_key(now)
+    _pl_mem["day"] = day
+    stored = _store_read(_PROPLINE_API, "requests-" + day)
+    if stored is not None:
+        try:
+            count = int(stored.get("requests") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count > _pl_mem["requests"]:
+            _pl_mem["requests"] = count
+        _store_write(_PROPLINE_API, "requests-" + day,
+                     {"day": day, "requests": _pl_mem["requests"]})
+
+
+def propline_requests_used(now=None):
+    """PropLine requests counted against the current UTC day."""
+    _pl_load(now)
+    if _pl_mem["day"] != _day_key(now):
+        return 0
+    return _pl_mem["requests"]
+
+
+def _pl_spend(cost=1, now=None):
+    """Count `cost` requests against the day, durably, BEFORE
+    the call they pay for is parsed — a call we issued counts
+    whether or not it answered. Returns False (and spends
+    nothing) when the spend would cross
+    PROPLINE_DAILY_REQUEST_CAP."""
+    day = _day_key(now)
+    with _LOCK:
+        _pl_load(now)
+        if _pl_mem["day"] != day:
+            _pl_mem["day"] = day
+            _pl_mem["requests"] = 0
+        if _pl_mem["requests"] + cost > PROPLINE_DAILY_REQUEST_CAP:
+            print(f"[aobe-stats] propline: daily request cap "
+                  f"reached ({_pl_mem['requests']}/"
+                  f"{PROPLINE_DAILY_REQUEST_CAP}); no calls "
+                  f"until tomorrow", flush=True)
+            return False
+        _pl_mem["requests"] += cost
+        total = _pl_mem["requests"]
+    _store_write(_PROPLINE_API, "requests-" + day,
+                 {"day": day, "requests": total})
+    return True
+
+
+# ---------------------------------------------------------------------------
 # HTTP — one small GET helper. Returns the parsed JSON body, or
 # None on ANY failure (HTTP error, timeout, bad JSON). The
 # vendor's own usage headers are logged when present so the
@@ -294,15 +415,18 @@ def _fetch_json(url):
 
 
 def _events(sport_key, now):
-    """The sport's event list, cached EVENTS_TTL_S. The vendor
-    charges nothing for this call; the cache exists so the
-    warmer's cadence never hammers it. None on failure (and
-    failures are not cached)."""
+    """The sport's event list, cached EVENTS_TTL_S. The Odds
+    API charges nothing for this call; PropLine counts it as a
+    request, so on the bridge each actual fetch spends 1 from
+    the daily counter (cache hits are free). None on failure
+    (and failures are not cached)."""
     with _LOCK:
         hit = _events_cache.get(sport_key)
         if hit and hit[0] > now:
             return hit[1]
-    url = (f"{BASE}/sports/{sport_key}/events?"
+    if propline_active() and not _pl_spend(1, now):
+        return None  # the daily request cap is a hard stop
+    url = (f"{_base()}/sports/{sport_key}/events?"
            + urllib.parse.urlencode({"apiKey": _api_key()}))
     data = _fetch_json(url)
     if not isinstance(data, list):
@@ -467,11 +591,23 @@ def parse_event_props(payload, market_map):
         for book in ordered:
             markets = [m for m in book.get("markets") or []
                        if isinstance(m, dict)]
-            found = next((m for m in markets
-                          if m.get("key") == market_key), None)
-            if found is None:
+            # PropLine shards one market into many market
+            # objects per book (one per player, tagged main /
+            # alternate / milestone) where The Odds API sends
+            # a single object per market. Merge every same-key
+            # shard before line selection — a no-op for the
+            # single-object Odds API shape, and _main_lines'
+            # Over/Under + real-point filter drops the
+            # milestone outcomes exactly as it drops
+            # alternates.
+            shards = [m for m in markets
+                      if m.get("key") == market_key]
+            if not shards:
                 continue
-            lines = _main_lines(found.get("outcomes"))
+            outcomes = []
+            for shard in shards:
+                outcomes.extend(shard.get("outcomes") or [])
+            lines = _main_lines(outcomes)
             if not lines:
                 continue
             for slug, line in lines.items():
@@ -606,10 +742,16 @@ def maybe_refresh(game, now=None):
     if event is None:
         _stamp_attempt(game_id, now)
         return False
-    cost = len(market_map) * len(REGIONS.split(","))
-    if not _credits_spend(cost, now):
-        return False  # the monthly cap is a hard stop
-    url = (f"{BASE}/sports/{sport_key}/events/"
+    if propline_active():
+        # PropLine bills requests, not credits: one call = 1.
+        cost = 1
+        if not _pl_spend(cost, now):
+            return False  # the daily cap is a hard stop
+    else:
+        cost = len(market_map) * len(REGIONS.split(","))
+        if not _credits_spend(cost, now):
+            return False  # the monthly cap is a hard stop
+    url = (f"{_base()}/sports/{sport_key}/events/"
            f"{urllib.parse.quote(str(event.get('id')), safe='')}"
            f"/odds?" + urllib.parse.urlencode({
                "apiKey": _api_key(),
@@ -634,10 +776,19 @@ def maybe_refresh(game, now=None):
     row["event_id"] = event.get("id")
     row["sport"] = sport_key
     _props_store(game_id, row)
-    print(f"[aobe-stats] odds-api: {sport_key} game {game_id}: "
+    if propline_active():
+        vendor = "propline"
+        budget = (f"{cost} request, "
+                  f"{propline_requests_used(now)}/"
+                  f"{PROPLINE_DAILY_REQUEST_CAP} today")
+    else:
+        vendor = "odds-api"
+        budget = (f"{cost} credits, "
+                  f"{credits_used(now)}/{MONTHLY_CREDIT_CAP} "
+                  f"this month")
+    print(f"[aobe-stats] {vendor}: {sport_key} game {game_id}: "
           f"{sum(len(v) for v in lines.values())} prop lines from "
-          f"{len(lines)} players ({cost} credits, "
-          f"{credits_used(now)}/{MONTHLY_CREDIT_CAP} this month)",
+          f"{len(lines)} players ({budget})",
           flush=True)
     return True
 
@@ -658,3 +809,5 @@ def _reset_memory():
         _attempts.clear()
         _credits_mem.update({"month": None, "credits": 0,
                              "loaded": False})
+        _pl_mem.update({"day": None, "requests": 0,
+                        "loaded": False})
