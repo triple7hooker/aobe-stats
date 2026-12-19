@@ -2110,7 +2110,14 @@ class RealProviderMixin:
         # rebuilds, so the props layer behind /props fills in
         # without a click.
         live.sort(key=lambda g: self._warm_seen.get(g["id"], 0))
-        upcoming.sort(key=lambda g: (g.get("start_ts") is None,
+        # Dec 19, 2026 (props fix): Odds API leagues (NBA/NFL) lead
+        # the upcoming queue. College games (NCAAB/NCAAF) are always
+        # empty pregame by design — they have no Odds API props —
+        # so letting ~35-40 early college games fill the front of
+        # the queue starved NBA/NFL games all morning and
+        # oddsapi.maybe_refresh never fired for them.
+        upcoming.sort(key=lambda g: (g.get("league") not in oddsapi.LEAGUES,
+                                     g.get("start_ts") is None,
                                      g.get("start_ts") or 0,
                                      self._warm_seen.get(g["id"], 0)))
         due = [g["id"] for g in live + upcoming] + \
@@ -2196,7 +2203,16 @@ class RealProviderMixin:
                 if not players:
                     g = next((x for x in (self._slate or [])
                               if x["id"] == gid), None)
-                    if g is not None and g["status"] != "final":
+                    # Dec 19, 2026 (props fix): the 150s empty-build
+                    # retry backdate applies ONLY to live games or
+                    # to Odds API leagues (NBA/NFL). Upcoming
+                    # non-prop-league games (NCAAB/NCAAF — always
+                    # empty pregame by design) keep the full 1800s
+                    # cadence, so they cannot permanently occupy
+                    # the front of the warm queue all morning.
+                    if g is not None and g["status"] != "final" \
+                            and (g["status"] == "live"
+                                 or g.get("league") in oddsapi.LEAGUES):
                         cadence = TTL_PLAYERS \
                             if g["status"] == "live" else 1800
                         self._warm_seen[gid] = time.time() - max(

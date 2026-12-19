@@ -82,7 +82,9 @@ HTTP_TIMEOUT = 15
 
 # Free-tier guardrails (see module docstring).
 MONTHLY_CREDIT_CAP = 450     # of the free plan's 500 credits/month
-REFRESH_S = 2 * 3600         # per-game refresh cadence, pregame
+REFRESH_S = 2 * 3600         # per-game refresh cadence, pregame (inside 6h of tip)
+REFRESH_FAR_S = 8 * 3600     # Dec 19, 2026: cadence for games 6-24h out
+REFRESH_NEAR_S = 6 * 3600    # inside this horizon the 2h cadence applies
 WINDOW_S = 24 * 3600         # only games starting within a day
 AFTER_START_S = 15 * 60      # no calls once a game is this far in
 EVENTS_TTL_S = 3600          # events-list cache (the call is free)
@@ -584,8 +586,13 @@ def maybe_refresh(game, now=None):
         return False  # the game is underway/past: lines are dead
     game_id = game.get("id")
     row = _props_load(game_id)
+    # Dec 19, 2026 (props fix): tiered cadence — REFRESH_S (2h)
+    # only inside 6h of tip; games 6-24h out refresh at most
+    # every REFRESH_FAR_S (8h). Worst-case burn ~16-20
+    # credits/game instead of ~48.
+    cadence = REFRESH_S if start - now <= REFRESH_NEAR_S else REFRESH_FAR_S
     if row and row.get("fetched_at") \
-            and now - float(row["fetched_at"]) < REFRESH_S:
+            and now - float(row["fetched_at"]) < cadence:
         return False  # refreshed inside the cadence window
     with _LOCK:
         last_try = _attempts.get(game_id, 0)
