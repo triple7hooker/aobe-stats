@@ -4110,7 +4110,12 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         attempts.append(("/players/statistics",
                          {"player": pid, "season": season}))
         for path, params in attempts:
-            raw = client.get(path, params, ttl=TTL_PLAYERS)
+            # neg_ttl (Dec 20, 2026): a failed spelling is
+            # negative-cached for TTL_PLAYER_FAIL — under a vendor
+            # refusal this loop otherwise re-buys the same four
+            # refusals for every player on every rebuild.
+            raw = client.get(path, params, ttl=TTL_PLAYERS,
+                             neg_ttl=apisports.TTL_PLAYER_FAIL)
             by_game = {}
             season_series = {}
             for e in apisports.bb_game_player_entries(raw):
@@ -4311,7 +4316,11 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         attempts.append(("/players/statistics",
                          {"player": pid, "season": season}))
         for path, params in attempts:
-            raw = client.get(path, params, ttl=TTL_PLAYERS)
+            # neg_ttl: same Dec 20, 2026 negative caching as
+            # _bb_player_history — a refused spelling is not
+            # re-bought per leader per rebuild.
+            raw = client.get(path, params, ttl=TTL_PLAYERS,
+                             neg_ttl=apisports.TTL_PLAYER_FAIL)
             by_game = {}
             for e in apisports.bb_game_player_entries(raw):
                 ep = e.get("player") or {}
