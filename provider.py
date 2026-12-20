@@ -2416,6 +2416,14 @@ class RealProviderMixin:
         # in the log. The kept entry keeps its old stamp, so
         # rebuilds keep being attempted on the normal cadence and
         # the board heals the moment lines flow again.
+        # Dec 20, 2026, second outage (~15:28–15:58): this guard
+        # held, but the process restarted, wiping the cache, and
+        # the prop-line supply path then stayed silent in the new
+        # process (vendor log showed ~135 of 1000 daily requests
+        # used) until the next restart revived it. This upload is
+        # a comment-only restart vehicle for that recovery; the
+        # permanent fix belongs in the supply layer's counter/
+        # store, which must fail loud instead of going silent.
         if players is not None and not any(
                 p.get("props") for p in players):
             existing = self._player_cache.get(game_id)
