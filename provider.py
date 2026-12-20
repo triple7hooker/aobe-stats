@@ -2404,6 +2404,27 @@ class RealProviderMixin:
             return []
 
     def _register_players(self, game_id, players):
+        # Dec 20, 2026 (props outage): never let a prop-less rebuild
+        # erase a prop-carrying build. When the prop-line supply
+        # fails (vendor down, budget out), player builds keep
+        # landing — with no props on them — and each one used to
+        # overwrite the last good build in this cache, so /props
+        # (which reads only this cache) drained to bare within one
+        # TTL and stayed there while the failure lasted. The site's
+        # contract everywhere else is stale-but-real over empty:
+        # keep the last build that carried real lines, and say so
+        # in the log. The kept entry keeps its old stamp, so
+        # rebuilds keep being attempted on the normal cadence and
+        # the board heals the moment lines flow again.
+        if players is not None and not any(
+                p.get("props") for p in players):
+            existing = self._player_cache.get(game_id)
+            if existing and existing[1] and any(
+                    p.get("props") for p in existing[1]):
+                print(f"[aobe-stats] props: keeping last prop-"
+                      f"carrying build for game {game_id} — new "
+                      f"build has no prop lines", flush=True)
+                return
         for p in players:
             existing = self._player_registry.get(p["slug"])
             if existing is not None and existing["name"] != p["name"]:
