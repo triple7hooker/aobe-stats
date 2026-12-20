@@ -119,6 +119,14 @@ TTL_ODDS_LIVE = 60     # odds for a LIVE game (1 min): lines move fast
                        # odds requests/hour however many people watch.
 TTL_INJURIES = 900     # injuries (15 min)
 TTL_PLAYERS = 900      # player logs / season stats (15 min)
+TTL_PLAYER_FAIL = 300  # negative-cache window for a FAILED player-
+                       # history/season-log ask (Dec 20, 2026): the
+                       # spelling loops in provider.py pass this as
+                       # get(neg_ttl=...), so one refusal is not
+                       # re-bought on every rebuild for 5 minutes.
+                       # Successes keep the TTL_PLAYERS cadence —
+                       # player stats may run 5 stale minutes behind
+                       # a vendor outage; scores never see this.
 
 DAILY_BUDGET = 7000    # Pro plan allows 7,500/day per API; keep a margin
 BASKETBALL_DAILY_BUDGET = 70000  # API-Basketball moved to the Ultra
@@ -143,6 +151,26 @@ HTTP_TIMEOUT = 6       # seconds
 # documented per-minute limit is known exactly.
 PACE_RATE_PER_MIN = 100
 PACE_WINDOW_S = 60.0
+
+# Failure circuit breaker (Dec 20, 2026): get() has never cached a
+# failure, so when the vendor starts refusing an endpoint (429s,
+# error envelopes), every caller re-pays full price for the same
+# refusal on every rebuild — and the player-statistics spelling
+# loops plus the warmer's 150-second empty-build retry turned one
+# throttled endpoint into a ~1,000-request/hour burn (the count
+# ran 4,052 -> 4,528 in 29 minutes while the answers were almost
+# all refusals). The breaker is per client + path: after
+# BREAKER_THRESHOLD consecutive failures on one path, the path
+# opens for BREAKER_OPEN_S seconds — get() serves the stale cache
+# entry or None WITHOUT a network call and WITHOUT spending the
+# daily budget, and the trip is logged LOUD. Any success on the
+# path resets its streak. Scores/fixtures paths are untouched in
+# their success cadence; their breakers can only trip on calls
+# that were already failing, and while open they serve stale —
+# the site's standing contract — instead of hammering a vendor
+# that is already refusing. Both knobs are env-tunable.
+BREAKER_THRESHOLD = 3
+BREAKER_OPEN_S = 300.0
 
 
 def _pace_env(name, default):
@@ -301,6 +329,17 @@ class ApiSportsClient:
                                       PACE_WINDOW_S)
         self._pace_starts = collections.deque()
         self._pace_lock = threading.Lock()
+        # Circuit-breaker state (see BREAKER_THRESHOLD above):
+        # path -> {"streak": consecutive failures,
+        #          "open_until": epoch the path reopens,
+        #          "logged_at": epoch of the last refusal log}.
+        self._breaker = {}
+        self._breaker_lock = threading.Lock()
+        # Negative cache for failed fetches, opt-in per call via
+        # get(neg_ttl=...): cache key -> epoch the failure may be
+        # re-asked. Kept apart from _cache so a failure entry can
+        # never pose as a (stale) success anywhere.
+        self._neg_cache = {}
 
     def _key_lock(self, key):
         with _LOCK:
@@ -422,7 +461,72 @@ class ApiSportsClient:
             if wait > 0:
                 time.sleep(min(wait, 1.0))
 
-    def get(self, path, params=None, ttl=TTL_SLATE):
+    # -- failure circuit breaker (Dec 20, 2026) --------------------
+    def _breaker_left(self, path):
+        """Seconds left on this path's open breaker, or 0.0."""
+        with self._breaker_lock:
+            st = self._breaker.get(path)
+            if st and st["open_until"] > time.time():
+                return st["open_until"] - time.time()
+        return 0.0
+
+    def _breaker_refused(self, path, left):
+        """Serve a breaker refusal: log it (throttled to one line
+        per minute per path — the trip itself logs loud in
+        _note_failure) and let the caller fall back."""
+        now = time.time()
+        with self._breaker_lock:
+            st = self._breaker.setdefault(
+                path, {"streak": 0, "open_until": 0.0,
+                       "logged_at": 0.0})
+            quiet = now - st["logged_at"] < 60.0
+            if not quiet:
+                st["logged_at"] = now
+        if not quiet:
+            print(f"[aobe-stats] api-sports {self.name}: CIRCUIT "
+                  f"BREAKER open for {path} ({left:.0f}s left) — "
+                  f"serving stale/fallback, no request spent",
+                  flush=True)
+
+    def _note_failure(self, path, key=None, neg_ttl=0):
+        """Record one failed fetch: remember the failure against
+        the key when the caller opted into negative caching, and
+        advance the path's breaker streak — tripping it LOUD at
+        the threshold. Our own budget refusal never lands here:
+        it is not the vendor failing."""
+        if neg_ttl and key is not None:
+            with _LOCK:
+                self._neg_cache[key] = time.time() + neg_ttl
+        threshold = int(_pace_env("AOBE_BREAKER_THRESHOLD",
+                                  BREAKER_THRESHOLD))
+        open_s = _pace_env("AOBE_BREAKER_OPEN_S", BREAKER_OPEN_S)
+        with self._breaker_lock:
+            st = self._breaker.setdefault(
+                path, {"streak": 0, "open_until": 0.0,
+                       "logged_at": 0.0})
+            st["streak"] += 1
+            trip = st["streak"] >= threshold \
+                and st["open_until"] <= time.time()
+            if trip:
+                st["open_until"] = time.time() + open_s
+        if trip:
+            print(f"[aobe-stats] api-sports {self.name}: CIRCUIT "
+                  f"BREAKER TRIPPED for {path} after "
+                  f"{threshold} consecutive failures — path "
+                  f"paused {open_s:.0f}s; player-stats callers "
+                  f"fall back instead of re-paying for refusals",
+                  flush=True)
+
+    def _note_success(self, path, key=None):
+        """A success on the path resets its breaker streak and
+        clears any negative-cache entry for the key."""
+        with self._breaker_lock:
+            self._breaker.pop(path, None)
+        if key is not None:
+            with _LOCK:
+                self._neg_cache.pop(key, None)
+
+    def get(self, path, params=None, ttl=TTL_SLATE, neg_ttl=0):
         if not self.api_key:
             return None
         self._budget_load()
@@ -444,6 +548,18 @@ class ApiSportsClient:
                 hit = self._cache.get(key)
                 if hit and hit[0] > now:
                     return hit[1]
+                neg_left = self._neg_cache.get(key, 0.0) - now \
+                    if neg_ttl else 0.0
+            if neg_left > 0:
+                # This exact ask already failed inside the
+                # caller's negative-cache window: re-asking would
+                # re-pay for the same refusal (Dec 20, 2026).
+                return hit[1] if hit else None
+            left = self._breaker_left(path)
+            if left > 0:
+                self._breaker_refused(path, left)
+                return hit[1] if hit else None
+            with _LOCK:
                 today = self._budget_day()
                 count = self._counts.get(today, 0)
                 if count >= self.daily_budget:
@@ -476,21 +592,25 @@ class ApiSportsClient:
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                       f"failed ({exc.__class__.__name__}) — request "
                       f"#{count} today", flush=True)
+                self._note_failure(path, key, neg_ttl)
                 return None
             errors = payload.get("errors") if isinstance(payload, dict) else None
             if errors:
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                       f"returned errors {errors!r} — request #{count} today",
                       flush=True)
+                self._note_failure(path, key, neg_ttl)
                 return None
             response = payload.get("response") if isinstance(payload, dict) else None
             if not isinstance(response, list):
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                       f"malformed envelope — request #{count} today",
                       flush=True)
+                self._note_failure(path, key, neg_ttl)
                 return None
             print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                   f"{params or ''} — request #{count} today", flush=True)
+            self._note_success(path, key)
             with _LOCK:
                 self._cache[key] = (now + ttl, response)
             return response
