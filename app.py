@@ -7146,11 +7146,30 @@ def _keeper_lazy_start():
     return None
 
 
+_props_empty_logged_at = {"at": 0.0}
+
+
+def _props_empty_log():
+    """Fail LOUD (in the log) when the props board renders empty —
+    Dec 20, 2026: the board stood bare for 95+ minutes while every
+    layer underneath failed silently. Throttled to one line per
+    5 minutes, but the outage is on the record from its first
+    empty page view."""
+    now = time.time()
+    if now - _props_empty_logged_at["at"] < 300.0:
+        return
+    _props_empty_logged_at["at"] = now
+    print("[aobe-stats] PROPS BOARD EMPTY: provider board and "
+          "durable snapshot both empty", flush=True)
+
+
 @app.route("/props")
 def props_board():
     entries = provider.props_board(40)
     if not entries:
         entries = _board_snap_load("props") or []
+    if not entries:
+        _props_empty_log()
     user = current_user()
     pro = _viewer_is_pro(user)
     locked = 0
