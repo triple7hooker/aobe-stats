@@ -341,6 +341,10 @@ def _apply_schema(conn, target):
             "key TEXT PRIMARY KEY, "
             "value TEXT NOT NULL DEFAULT '')")
         conn.execute(
+            "CREATE TABLE IF NOT EXISTS chat_messages ("
+            "id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+            "body TEXT NOT NULL, created_at TEXT NOT NULL)")
+        conn.execute(
             "CREATE TABLE IF NOT EXISTS slip_items ("
             "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, "
             "created_at TEXT NOT NULL, label TEXT NOT NULL, "
@@ -4343,6 +4347,7 @@ HEADER = """
   <a class="{{ 'on' if request.path == '/' or request.path.startswith('/game') or request.path.startswith('/fight') else '' }}" href="{{ url_for('home') }}">Scores</a>
   <a class="{{ 'on' if request.path.startswith('/props') or request.path.startswith('/player') else '' }}" href="{{ url_for('props_board') }}">Props</a>
   <a class="{{ 'on' if request.path == '/edge' else '' }}" href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
+  <a class="{{ 'on' if request.path == '/chat' else '' }}" href="{{ url_for('chat_page') }}">Chat</a>
   <a class="{{ 'on' if request.path in ('/slip', '/ticket') else '' }}" href="{{ url_for('slip_page') if viewer_pro else url_for('pro_page') }}">My Ticket</a>
   <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">{% if paywall_on %}Pro{% else %}Advertise{% endif %}</a>
   <a class="{{ 'on' if request.path == '/sponsors' else '' }}" href="{{ url_for('sponsors_page') }}">Sponsors</a>
@@ -4400,9 +4405,10 @@ The queue is re-polled every 60 seconds. A change of KIND at
 the head of the queue — an AMBER or a test appearing, alerts
 arriving or clearing — takes over at once. A change inside
 the weather rotation is adopted at the end of the current
-alert's hold, continuing from the current alert if it is
-still active, so a poll never yanks an alert off the sign
-mid-read. Under reduced-motion the queue still rotates, but
+alert's hold, and the cycle then continues IN ORDER from the
+current position — the position is a plain index, never a
+text match, so a poll can never restart the sequence at the
+first alert or yank an alert off the sign mid-read. Under reduced-motion the queue still rotates, but
 without the flash or the run: content swaps on the same hold
 schedule. (The hosted-sign embeds on the other AOBE sites
 carry copies of this script; they read the same payload.) */
@@ -4447,13 +4453,10 @@ function settle(){b.classList.remove('bb-flash');b.classList.remove('bb-run');
 later(advance,hold);}
 function cycle(){if(BB_Q.length<2&&reduced){return;}
 if(reduced){settle();}else{flash();}}
-function advance(){var nxt;
-if(pendingQ){var cur=shown||BB_Q[qi];BB_Q=pendingQ;pendingQ=null;
-var p=-1;for(var k=0;k<BB_Q.length;k++){
-if(BB_Q[k].kind===cur.kind&&BB_Q[k].text===cur.text){p=k;break;}}
-nxt=BB_Q[(p+1)%BB_Q.length];}
-else{nxt=BB_Q[(qi+1)%BB_Q.length];}
-qi=BB_Q.indexOf(nxt);
+function advance(){
+if(pendingQ){BB_Q=pendingQ;pendingQ=null;}
+qi=(qi+1)%BB_Q.length;
+var nxt=BB_Q[qi];
 if(nxt!==shown){
 if(bbToneShouldPlay(nxt.kind,b.getAttribute("data-bb-tone")==="on")){bbPlayTone();}
 applyItem(nxt);}
@@ -5722,6 +5725,160 @@ FOUNDING_SPOTS = [
               "fans will know."},
 ]
 
+CHAT_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
+<meta name="flexoffers-website-verification" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
+<title>Chat — AOBE Stats</title>
+<style>""" + BASE_CSS + """
+.chatwelcome { font-size: 18px; line-height: 1.5; color:#16283f;
+  margin: 4px 0 14px; }
+.chatrule { text-align:center; font-size: 22px; font-weight: 900;
+  letter-spacing:.02em; color:#16283f; border-radius: 14px;
+  padding: 13px 14px; margin-bottom: 16px;
+  border: 3px solid #ffc933;
+  background: linear-gradient(180deg,#ffe066 0%,#ffc933 45%,#f5a300 100%);
+  box-shadow: 0 2px 8px rgba(245,163,0,.4); }
+.chatlog { background:#ffffff; border:1px solid #e3dcc8; border-radius:16px;
+  padding: 10px 16px; height: 430px; overflow-y: auto;
+  box-shadow: 0 2px 8px rgba(22,40,63,.07); }
+.chatmsg { padding: 8px 0; }
+.chatmsg + .chatmsg { border-top: 1px solid #f0ead6; }
+.chatmsg .n { color:#0070f0; font-weight: 900; font-size: 16px; }
+.chatmsg .t { color:#7d93a8; font-size: 13px; font-weight: 700;
+  margin-left: 8px; white-space: nowrap; }
+.chatmsg .b { font-size: 16px; line-height: 1.45; color:#16283f;
+  overflow-wrap: anywhere; }
+.chatempty { color:#44586e; font-weight: 700; font-size: 16px;
+  text-align:center; padding: 26px 10px; }
+.chatbar { display:flex; gap:8px; flex-wrap:wrap; margin-top: 14px; }
+.chatbar input { font-size: 17px; padding: 12px; border: 2px solid #d8cfae;
+  border-radius: 10px; font-family: inherit; color:#16283f; }
+#chatname { flex: 0 1 170px; min-width: 120px; }
+#chatbody { flex: 1 1 220px; }
+#chatpost { flex: 0 0 auto; min-height: 50px; padding: 12px 26px;
+  border: none; border-radius: 999px; cursor: pointer; font-size: 18px;
+  font-weight: 900; letter-spacing:.03em; color:#ffffff;
+  background: linear-gradient(180deg,#00a0f0 0%,#0090f0 45%,#0070f0 100%);
+  box-shadow: 0 2px 8px rgba(0,112,240,.4); }
+#chatpost:active { filter: brightness(.93); }
+.chaterr { color:#7c1d1d; font-weight: 700; font-size: 15px;
+  min-height: 21px; margin-top: 8px; }
+</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">The Chat Room</h3>
+<p class="chatwelcome">This is your room. Talk stats with everybody, trade advice, share your picks, and help the next person read the numbers.</p>
+<div class="chatrule">One rule: be nice.</div>
+<div class="chatlog" id="chatlog" aria-live="polite">
+  <div class="chatempty" id="chatempty">Loading the room&hellip;</div>
+</div>
+<div class="chatbar">
+  <input id="chatname" type="text" maxlength="24" autocomplete="off"
+    placeholder="Your name" aria-label="Your name">
+  <input id="chatbody" type="text" maxlength="300" autocomplete="off"
+    placeholder="Talk stats&hellip;" aria-label="Your message">
+  <button id="chatpost" type="button">Post</button>
+</div>
+<div class="chaterr" id="chaterr"></div>
+<script>
+(function () {
+  var log = document.getElementById('chatlog');
+  var empty = document.getElementById('chatempty');
+  var nameEl = document.getElementById('chatname');
+  var bodyEl = document.getElementById('chatbody');
+  var postBtn = document.getElementById('chatpost');
+  var errEl = document.getElementById('chaterr');
+  var lastId = 0, shown = {}, loaded = false;
+  try { nameEl.value = localStorage.getItem('aobeChatName') || ''; }
+  catch (e) {}
+  nameEl.addEventListener('change', function () {
+    try { localStorage.setItem('aobeChatName', nameEl.value); } catch (e) {}
+  });
+  function nearBottom() {
+    return log.scrollHeight - log.scrollTop - log.clientHeight < 120;
+  }
+  function addMsg(m) {
+    if (shown[m.id]) return;
+    var row = document.createElement('div');
+    row.className = 'chatmsg';
+    var n = document.createElement('span');
+    n.className = 'n'; n.textContent = m.name;
+    var t = document.createElement('span');
+    t.className = 't';
+    t.textContent = new Date(m.ts).toLocaleTimeString([], {
+      hour: 'numeric', minute: '2-digit'});
+    var b = document.createElement('div');
+    b.className = 'b'; b.textContent = m.body;
+    row.appendChild(n); row.appendChild(t); row.appendChild(b);
+    log.appendChild(row);
+    shown[m.id] = row;
+    if (m.id > lastId) lastId = m.id;
+  }
+  function applyData(d) {
+    var stick = nearBottom() || !loaded;
+    var keep = {};
+    (d.ids || []).forEach(function (id) { keep[id] = 1; });
+    Object.keys(shown).forEach(function (id) {
+      if (!keep[id]) { shown[id].remove(); delete shown[id]; }
+    });
+    (d.messages || []).forEach(addMsg);
+    loaded = true;
+    if (empty) {
+      empty.textContent = Object.keys(shown).length ?
+        '' : 'Nobody has said a word yet — yours can be the first.';
+      empty.style.display = Object.keys(shown).length ? 'none' : '';
+    }
+    if (stick) log.scrollTop = log.scrollHeight;
+  }
+  function poll() {
+    fetch('/chat/messages?after=' + lastId, {cache: 'no-store'})
+      .then(function (r) { return r.json(); })
+      .then(applyData)
+      .catch(function () {});
+  }
+  function post() {
+    var body = bodyEl.value.trim();
+    if (!body) { errEl.textContent = 'Write a message first.'; return; }
+    postBtn.disabled = true;
+    fetch('/chat/post', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name: nameEl.value, body: body})
+    }).then(function (r) {
+      return r.json().then(function (d) { return {ok: r.ok, d: d}; });
+    }).then(function (res) {
+      postBtn.disabled = false;
+      if (res.ok && res.d.ok) {
+        bodyEl.value = '';
+        errEl.textContent = '';
+        if (res.d.message) addMsg(res.d.message);
+        log.scrollTop = log.scrollHeight;
+        poll();
+      } else {
+        errEl.textContent = (res.d && res.d.error) || 'That did not post — try again.';
+      }
+    }).catch(function () {
+      postBtn.disabled = false;
+      errEl.textContent = 'That did not post — try again.';
+    });
+  }
+  postBtn.addEventListener('click', post);
+  bodyEl.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') post();
+  });
+  poll();
+  setInterval(poll, 5000);
+})();
+</script>
+""" + FOOTER + """
+</div></body></html>
+"""
+
 SPONSORS_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -6044,6 +6201,47 @@ ADMIN_STATS = """<!doctype html>
 </table>
 </div>
 <p class="factnote">Counts only — no IPs and no visitor details are stored.</p>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+ADMIN_CHAT = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
+<title>Chat room — AOBE Stats admin</title>
+<style>""" + BASE_CSS + """
+.chatadm { padding: 10px 0; }
+.chatadm + .chatadm { border-top: 1px solid #eee7d3; }
+.chatadm .n { color:#0070f0; font-weight: 900; font-size: 16px; }
+.chatadm .t { color:#7d93a8; font-size: 13px; font-weight: 700;
+  margin-left: 8px; }
+.chatadm .b { font-size: 16px; line-height: 1.45; color:#16283f;
+  overflow-wrap: anywhere; margin: 3px 0 8px; }
+</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Chat room — private admin</h3>
+<p class="factnote" style="margin-bottom:12px">The latest
+{{ rows|length }} messages in the room, newest first. Remove takes
+a message out of the room for everybody.</p>
+{% if rows %}
+{% for m in rows %}
+<div class="chatadm">
+  <span class="n">{{ m.name }}</span><span class="t">{{ m.when }}</span>
+  <div class="b">{{ m.body }}</div>
+  <form method="post" action="{{ url_for('admin_chat_remove') }}">
+    <input type="hidden" name="key" value="{{ key }}">
+    <input type="hidden" name="id" value="{{ m.id }}">
+    <button class="slipx" type="submit">Remove</button>
+  </form>
+</div>
+{% endfor %}
+{% else %}
+<div class="locked"><div class="big">The room is empty</div>
+<p>No messages yet.</p></div>
+{% endif %}
 """ + FOOTER + """
 </div></body></html>
 """
@@ -6651,14 +6849,209 @@ def sponsors_page():
         founding_spots=FOUNDING_SPOTS)
 
 
+# ---------------------------------------------------------------------------
+# The Chat Room (Dec 20, 2026 — Randy's order).
+#
+# One open room for the whole site at /chat: visitors talk stats
+# back-and-forth and trade advice. No account needed — the site is
+# free, and friction kills a room. A visitor picks a display name
+# (kept in their own browser), types, and posts; every open room
+# refreshes by polling every few seconds.
+#
+# The room has exactly ONE posted rule, in the owner's words:
+# "One rule: be nice." The plumbing in this section — a length
+# cap, a per-poster pace limit, plain-text-only messages rendered
+# as text, and a quiet standard profanity filter that swaps in
+# asterisks — is house mechanics, not posted policy. Randy reads
+# the room like anyone, and at /admin/chat (same key as
+# /admin/stats) he sees the latest messages with a one-click
+# Remove for the day somebody breaks the one rule.
+#
+# Messages live in the durable database (the _db() store: Turso
+# in production, the local file in dev), so the room survives
+# restarts and deploys. The room holds the newest CHAT_KEEP
+# messages; older ones roll off as new ones land.
+# ---------------------------------------------------------------------------
+
+CHAT_KEEP = 200          # messages the room holds
+CHAT_MAX_BODY = 300      # characters in one message
+CHAT_MAX_NAME = 24       # characters in a display name
+CHAT_MIN_GAP_S = 3.0     # seconds between one poster's posts
+CHAT_BURST_MAX = 12      # one poster's posts per minute, hard stop
+CHAT_BURST_WINDOW_S = 60.0
+
+# A standard profanity wordlist, kept quiet: a match swaps for
+# asterisks of the same length. Plumbing — never a posted rule.
+_CHAT_WORDS = (
+    "fuck", "shit", "bitch", "bastard", "damn", "asshole", "dick",
+    "pussy", "whore", "slut", "nigger", "nigga", "faggot", "fag",
+    "cunt", "cock", "piss", "bullshit", "motherfucker", "fucker",
+    "fucking", "shitty", "bitches", "douche", "jackass", "dumbass",
+    "retard", "retarded",
+)
+_CHAT_WORD_RE = re.compile(
+    r"\b(" + "|".join(re.escape(w) for w in _CHAT_WORDS) + r")\b",
+    re.IGNORECASE)
+
+
+def _chat_filter(text):
+    return _CHAT_WORD_RE.sub(lambda m: "*" * len(m.group(0)), text)
+
+
+def _chat_clean(text, cap):
+    """One line of plain text: whitespace folded to single spaces,
+    control characters dropped, hard-capped at `cap` characters."""
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    text = "".join(ch for ch in text if ch.isprintable())
+    return text[:cap].strip()
+
+
+_chat_lock = threading.Lock()
+_chat_posts = {}         # poster key -> [epoch seconds of recent posts]
+
+
+def _chat_poster_key():
+    """Who is posting, for pacing only — the first hop of
+    X-Forwarded-For (the Render proxy chain) or the direct peer.
+    Never stored with the message."""
+    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")
+    first = fwd[0].strip() if fwd else ""
+    return first or request.remote_addr or "unknown"
+
+
+def _chat_rate_check(key, now):
+    """(ok, error) for a post from `key` at `now`: at least
+    CHAT_MIN_GAP_S since the last post, and at most CHAT_BURST_MAX
+    posts inside the trailing window."""
+    times = [t for t in _chat_posts.get(key, [])
+             if now - t < CHAT_BURST_WINDOW_S]
+    _chat_posts[key] = times
+    if times and now - times[-1] < CHAT_MIN_GAP_S:
+        return False, "Slow down — give it a few seconds between posts."
+    if len(times) >= CHAT_BURST_MAX:
+        return False, "Slow down — too many posts in the last minute."
+    return True, ""
+
+
+def _chat_recent(limit=CHAT_KEEP):
+    conn = _db()
+    rows = conn.execute(
+        "SELECT id, name, body, created_at FROM chat_messages "
+        "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    conn.close()
+    return [dict(r) for r in reversed(rows)]
+
+
+def _chat_add(name, body):
+    conn = _db()
+    cur = conn.execute(
+        "INSERT INTO chat_messages (name, body, created_at) "
+        "VALUES (?, ?, ?)", (name, body, _now_iso()))
+    mid = cur.lastrowid
+    if not mid:
+        mid = conn.execute(
+            "SELECT MAX(id) AS m FROM chat_messages").fetchone()["m"]
+    conn.execute(
+        "DELETE FROM chat_messages WHERE id NOT IN "
+        "(SELECT id FROM chat_messages ORDER BY id DESC LIMIT ?)",
+        (CHAT_KEEP,))
+    conn.commit()
+    conn.close()
+    return mid
+
+
+def _chat_public(m):
+    try:
+        ts = int(datetime.fromisoformat(
+            m["created_at"]).timestamp() * 1000)
+    except Exception:
+        ts = 0
+    return {"id": m["id"], "name": m["name"], "body": m["body"],
+            "ts": ts}
+
+
+@app.route("/chat")
+def chat_page():
+    return render_template_string(CHAT_PAGE)
+
+
+@app.route("/chat/messages")
+def chat_messages_feed():
+    # The room's live feed: every message newer than `after`, plus
+    # the ids of everything the room currently holds, so an open
+    # room can also drop a message the admin removed.
+    after = request.args.get("after", default=0, type=int) or 0
+    room = _chat_recent()
+    resp = jsonify({
+        "messages": [_chat_public(m) for m in room if m["id"] > after],
+        "ids": [m["id"] for m in room]})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/chat/post", methods=["POST"])
+def chat_post():
+    payload = request.get_json(force=True, silent=True) or {}
+    name = _chat_clean(payload.get("name"), CHAT_MAX_NAME) or "Guest"
+    body = _chat_clean(payload.get("body"), CHAT_MAX_BODY)
+    if not body:
+        return jsonify({"ok": False,
+                        "error": "Write a message first."}), 400
+    key = _chat_poster_key()
+    with _chat_lock:
+        ok, why = _chat_rate_check(key, time.time())
+        if not ok:
+            return jsonify({"ok": False, "error": why}), 429
+        name = _chat_filter(name)
+        body = _chat_filter(body)
+        mid = _chat_add(name, body)
+        _chat_posts.setdefault(key, []).append(time.time())
+    resp = jsonify({"ok": True, "message": {
+        "id": mid, "name": name, "body": body,
+        "ts": int(time.time() * 1000)}})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/admin/chat")
+def admin_chat():
+    if not _admin_ok(request.args.get("key", "")):
+        abort(403)
+    rows = []
+    for m in reversed(_chat_recent()):
+        try:
+            when = datetime.fromisoformat(m["created_at"]) \
+                .astimezone(DENVER).strftime("%b %d, %I:%M %p")
+        except Exception:
+            when = m["created_at"]
+        rows.append({"id": m["id"], "name": m["name"],
+                     "body": m["body"], "when": when})
+    return render_template_string(
+        ADMIN_CHAT, rows=rows, key=request.args.get("key", ""))
+
+
+@app.route("/admin/chat/remove", methods=["POST"])
+def admin_chat_remove():
+    key = request.form.get("key", "")
+    if not _admin_ok(key):
+        abort(403)
+    mid = request.form.get("id", default=0, type=int) or 0
+    if mid:
+        conn = _db()
+        conn.execute("DELETE FROM chat_messages WHERE id = ?", (mid,))
+        conn.commit()
+        conn.close()
+    return redirect(url_for("admin_chat", key=key))
+
+
 @app.route("/sitemap.xml")
 def sitemap():
     """Every public page a search engine should know: the boards,
     the league boards, and today's game pages. Built from the live
     slate, so it never lists a game that is not there."""
     urls = [f"{SITE_URL}/", f"{SITE_URL}/props", f"{SITE_URL}/edge",
-            f"{SITE_URL}/pro", f"{SITE_URL}/sponsors",
-            f"{SITE_URL}/privacy"]
+            f"{SITE_URL}/chat", f"{SITE_URL}/pro",
+            f"{SITE_URL}/sponsors", f"{SITE_URL}/privacy"]
     for lg in DATA_LEAGUES:
         sport = LEAGUE_SPORT.get(lg)
         if sport:
