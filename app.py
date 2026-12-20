@@ -465,6 +465,20 @@ def inject_user():
         # with the board blank.
         _bb_text, _bb_kind, _bb_lead, _bb_url = "", "", "", ""
     try:
+        # The whole display queue for the banner script's
+        # rotation (Dec 20, 2026): dicts in the shape the
+        # script consumes, lead and headline separate, as the
+        # server-rendered banner has them. Its first item is
+        # _billboard_current() by construction.
+        _bb_queue = [{"kind": k, "lead": ld, "text": tx,
+                      "url": ur}
+                     for (tx, k, ld, ur) in _billboard_alerts()]
+    except Exception:
+        # Same rule: a queue failure degrades to the single
+        # lead item the classic path already produced — the
+        # banner shows it statically, it just does not rotate.
+        _bb_queue = []
+    try:
         _bb_tone = _billboard_tone_on()
     except Exception:
         # Same rule as the banner itself: the tone flag must
@@ -475,6 +489,7 @@ def inject_user():
             "billboard_kind": _bb_kind,
             "billboard_lead": _bb_lead,
             "billboard_url": _bb_url,
+            "billboard_alerts": _bb_queue,
             "billboard_tone": _bb_tone,
             "billboard_logo": _billboard_logo_ok(),
             "stripe_monthly": STRIPE_PRO_MONTHLY,
@@ -1436,7 +1451,13 @@ _ALERT_SNAPSHOT_KEY = "billboard_alert_snapshot"
 _ALERT_SNAPSHOT_MAX_AGE_S = 2 * _ALERT_POLL_S
 
 _alert_lock = threading.Lock()
-_alert_state = {"amber": None, "weather": None, "amber_count": 0,
+# "weather" is the FIRST active weather alert (the sign's lead
+# item, kept for every existing consumer); "weather_alerts" is
+# the FULL list of active weather alerts in display order —
+# the sign rotates through all of them back-to-back so none is
+# missed (owner's order, Dec 20, 2026).
+_alert_state = {"amber": None, "weather": None, "weather_alerts": [],
+                "amber_count": 0,
                 "weather_count": 0, "last_poll": 0.0, "last_ok": 0.0,
                 "last_errors": ""}
 # Boot grace, shortened (Dec 16 hardening): the first poll comes
@@ -1700,9 +1721,17 @@ def _alert_maybe_rehydrate():
         with _alert_lock:
             if _alert_state.get("last_poll"):
                 return
+            adopted = snap.get("weather_alerts")
+            if not isinstance(adopted, list):
+                # A snapshot from before the rotation build
+                # carries only the single lead alert — adopt it
+                # as a one-item rotation.
+                adopted = ([snap.get("weather")]
+                           if snap.get("weather") else [])
             _alert_state.update(
                 amber=snap.get("amber"),
                 weather=snap.get("weather"),
+                weather_alerts=adopted,
                 amber_count=snap.get("amber_count") or 0,
                 weather_count=snap.get("weather_count") or 0)
     except Exception:
@@ -1725,6 +1754,11 @@ def _alerts_poll(fetch=None):
     with _alert_lock:
         prior = dict(_alert_state)
     weather = prior.get("weather")
+    # The full rotation list rides with the lead alert through
+    # every keep-last-verified path: a failed leg keeps BOTH.
+    weather_alerts = prior.get("weather_alerts")
+    if not isinstance(weather_alerts, list):
+        weather_alerts = [weather] if weather else []
     weather_count = prior.get("weather_count") or 0
     amber = prior.get("amber")
     amber_count = prior.get("amber_count") or 0
@@ -1734,6 +1768,7 @@ def _alerts_poll(fetch=None):
         live = [a for a in _alerts_from_nws(payload)
                 if not _alert_expired(a, now)]
         weather_count = len(live)
+        weather_alerts = live
         weather = live[0] if live else None
     except Exception as exc:
         errors.append(f"weather: {exc}")
@@ -1788,7 +1823,8 @@ def _alerts_poll(fetch=None):
         errors.append(f"amber: {exc}")
     with _alert_lock:
         _alert_state.update(
-            amber=amber, weather=weather, amber_count=amber_count,
+            amber=amber, weather=weather, weather_alerts=weather_alerts,
+            amber_count=amber_count,
             weather_count=weather_count, last_poll=now,
             last_errors="; ".join(errors))
         if not errors:
@@ -1807,6 +1843,7 @@ def _alerts_poll(fetch=None):
     try:
         _bb_setting_set(_ALERT_SNAPSHOT_KEY, json.dumps({
             "amber": amber, "weather": weather,
+            "weather_alerts": weather_alerts,
             "amber_count": amber_count,
             "weather_count": weather_count, "at": now}))
     except Exception:
@@ -2489,12 +2526,21 @@ def district_activate(code):
 
 # --- What the billboard shows -------------------------------------------------
 
-def _billboard_current(now=None):
-    """(text, kind, lead, url) — the billboard's content right
-    now. Priority: a district emergency (while one is active),
-    then test mode, then AMBER, then weather, then the owner's
-    message. Alert headlines are the feed's own words; a
-    district message is the district's own words, verbatim."""
+def _billboard_alerts(now=None):
+    """The sign's full display queue: a list of (text, kind,
+    lead, url) items, in the order the sign shows them.
+    Priority: a district emergency (while one is active), then
+    test mode, then AMBER, then weather, then the owner's
+    message. District, test and AMBER are always a ONE-item
+    queue — each of them owns the sign outright while active
+    (AMBER first, always: the sign never rotates away from an
+    AMBER alert). Weather is the one rotating tier (owner's
+    order, Dec 20, 2026): when several warnings are active at
+    once, EVERY one of them is in the queue, in the poll's
+    order (Extreme before Severe, then most recently sent),
+    and the sign cycles through them back-to-back so none is
+    missed. Alert headlines are the feed's own words, verbatim;
+    a district message is the district's own words, verbatim."""
     now = now or time.time()
     _alert_maybe_rehydrate()
     try:
@@ -2504,20 +2550,40 @@ def _billboard_current(now=None):
         # failure reading it degrades to today's behavior.
         district = {"active": False, "message": "", "set_at": 0.0}
     if district.get("active"):
-        return (district["message"], "district",
-                _DISTRICT_LEAD, "")
+        return [(district["message"], "district",
+                 _DISTRICT_LEAD, "")]
     if _alert_test_active(now):
-        return (_ALERT_TEST_TEXT, "test", "\u26a0 TEST", "")
+        return [(_ALERT_TEST_TEXT, "test", "\u26a0 TEST", "")]
     with _alert_lock:
         amber = _alert_state.get("amber")
         weather = _alert_state.get("weather")
+        weather_alerts = _alert_state.get("weather_alerts")
     if amber and not _alert_expired(amber, now):
-        return (amber["headline"], "amber", "\u26a0 AMBER ALERT",
-                amber.get("url") or "")
-    if weather and not _alert_expired(weather, now):
-        return (weather["headline"], "weather",
-                "\u26a0 WEATHER ALERT", weather.get("url") or "")
-    return (_billboard_get(), "", "", "")
+        return [(amber["headline"], "amber", "\u26a0 AMBER ALERT",
+                 amber.get("url") or "")]
+    if not isinstance(weather_alerts, list) or not weather_alerts:
+        # State from before the rotation build (or an adopted
+        # old snapshot) carries only the lead alert — rotate
+        # over what there is.
+        weather_alerts = [weather] if weather else []
+    items = [(a["headline"], "weather", "\u26a0 WEATHER ALERT",
+              a.get("url") or "")
+             for a in weather_alerts
+             if a and not _alert_expired(a, now)]
+    if items:
+        return items
+    return [(_billboard_get(), "", "", "")]
+
+
+def _billboard_current(now=None):
+    """(text, kind, lead, url) — the billboard's lead content
+    right now: the FIRST item of the display queue (see
+    _billboard_alerts). Every consumer that shows a single
+    headline — the server-rendered banner, the admin page —
+    shows this one; the rotation through the rest of the
+    queue happens in the banner script and in /billboard.json's
+    "alerts" list."""
+    return _billboard_alerts(now)[0]
 
 
 @app.route("/billboard.json")
@@ -2525,14 +2591,37 @@ def billboard_json():
     """Public, read-only status of the sign (Dec 17, 2026): the
     same state the HTML billboard is showing right now, as JSON,
     so other AOBE sites (aobeinc.com first) can carry the same
-    sign. Built ONLY from _billboard_current() — the one source
+    sign. Built ONLY from _billboard_alerts() — the one source
     of truth the pages render from — so the JSON can never drift
     from the sign. The text is exactly what the sign shows,
     badge wording included (the "Details" link is page furniture,
     not sign text, and stays out). CORS is open: this is public
-    information, printed on every page of the site."""
-    text, kind, lead, _url = _billboard_current()
-    full = f"{lead} {text}" if lead else text
+    information, printed on every page of the site.
+
+    Rotation (Dec 20, 2026): the top-level state/text/tone are
+    the queue's FIRST item, exactly as they have always been —
+    embeds carrying an older copy of the banner script keep
+    working unchanged and show the lead alert. The "alerts"
+    list carries the WHOLE queue (each item with the same
+    state/text/tone shape, plus its Details url); a current
+    script rotates through all of them back-to-back so no
+    active warning is ever missed. The list has exactly one
+    item whenever the sign is not in weather rotation
+    (district, test, AMBER and the owner's message each own
+    the sign outright)."""
+    tone = bool(_billboard_tone_on())
+    queue = []
+    for text, kind, lead, url in _billboard_alerts():
+        queue.append({
+            "state": kind or "message",
+            "text": f"{lead} {text}" if lead else text,
+            # The badge wording on its own, so a rotating
+            # script can rebuild the badge span per item
+            # (text above is lead + headline, as always).
+            "lead": lead,
+            "tone": tone,
+            "url": url})
+    first = queue[0]
     with _alert_lock:
         last_poll = _alert_state.get("last_poll") or 0.0
     if not last_poll:
@@ -2540,14 +2629,15 @@ def billboard_json():
     updated = (datetime.fromtimestamp(last_poll, timezone.utc)
                .isoformat(timespec="seconds") if last_poll else "")
     resp = make_response(jsonify({
-        "state": kind or "message",
-        "text": full,
+        "state": first["state"],
+        "text": first["text"],
         # The owner's tone switch (Dec 17, 2026): embeds apply
         # the same rule the banner script does — the public test
         # sounds the tone (browser permitting); a real alert
         # sounds it only when "tone" is true; the owner's message
         # never sounds it.
-        "tone": bool(_billboard_tone_on()),
+        "tone": tone,
+        "alerts": queue,
         "updated": updated}))
     resp.headers["Access-Control-Allow-Origin"] = "*"
     return resp
@@ -4296,22 +4386,100 @@ o.connect(g);g.connect(bbCtx.destination);
 o.start(s);o.stop(s+step);});}}catch(e){}}
 if(bbToneShouldPlay(b.getAttribute("data-bb-kind"),
 b.getAttribute("data-bb-tone")==="on")){bbPlayTone();}
-if(window.matchMedia&&
-matchMedia('(prefers-reduced-motion: reduce)').matches)return;
-var words=(i.textContent||'').trim().split(/\\s+/).filter(Boolean).length;
-var hold=10000+Math.round(words/2.5)*1000;
+/* Rotation (Dec 20, 2026) — the canonical billboard cycle.
+When several weather warnings are active at once, the sign
+cycles through EVERY one of them back-to-back: flash in, run,
+hold long enough to read (the same per-alert hold math as
+always), then the next — so no active warning is missed.
+BB_Q is the display queue the server rendered (the same items
+/billboard.json publishes as "alerts"). District, test and
+AMBER are always a one-item queue: each owns the sign outright
+and is never rotated away from, exactly as before. A one-item
+queue runs the original cycle unchanged.
+The queue is re-polled every 60 seconds. A change of KIND at
+the head of the queue — an AMBER or a test appearing, alerts
+arriving or clearing — takes over at once. A change inside
+the weather rotation is adopted at the end of the current
+alert's hold, continuing from the current alert if it is
+still active, so a poll never yanks an alert off the sign
+mid-read. Under reduced-motion the queue still rotates, but
+without the flash or the run: content swaps on the same hold
+schedule. (The hosted-sign embeds on the other AOBE sites
+carry copies of this script; they read the same payload.) */
+var BB_Q={{ billboard_alerts|tojson }};
+if(!BB_Q||!BB_Q.length){BB_Q=[{kind:b.getAttribute("data-bb-kind")||"",
+lead:"",text:(i.textContent||"").trim(),url:""}];}
+var reduced=!!(window.matchMedia&&
+matchMedia('(prefers-reduced-motion: reduce)').matches);
+var qi=0,timers=[],pendingQ=null,shift=0,dur=0,hold=0,shown=null;
+function later(fn,ms){timers.push(setTimeout(fn,ms));}
+function clearTimers(){for(var k=0;k<timers.length;k++)clearTimeout(timers[k]);timers=[];}
+function sig(q){var s=[];for(var k=0;k<q.length;k++){s.push(q[k].kind+"|"+q[k].text);}return s.join("||");}
+function measure(){var words=(i.textContent||'').trim().split(/\\s+/).filter(Boolean).length;
+hold=10000+Math.round(words/2.5)*1000;shift=0;dur=0;
 var over=i.offsetWidth-((m?m.clientWidth:b.clientWidth)-20);
-var shift=0,dur=0;
 if(over>0){shift=over+10;dur=Math.max(4000,Math.round(shift/35)*1000);
 (m||b).style.textAlign='left';
 b.style.setProperty('--bbshift',shift+'px');
 b.style.setProperty('--bbdur',(dur/1000)+'s');}
+else{(m||b).style.textAlign='';b.style.removeProperty('--bbshift');
+b.style.removeProperty('--bbdur');}}
+function applyItem(it){b.className="billboard"+(it.kind?" bb-"+it.kind:"");
+b.setAttribute("data-bb-kind",it.kind||"");
+i.textContent="";
+if(it.lead){var s=document.createElement("span");s.className="bb-lead";
+s.textContent=it.lead;i.appendChild(s);
+i.appendChild(document.createTextNode(" "+it.text));}
+else{i.appendChild(document.createTextNode(it.text));}
+if(it.url){i.appendChild(document.createTextNode(" "));
+var a=document.createElement("a");a.className="bb-details";
+a.href=it.url;a.target="_blank";a.rel="noopener";
+a.textContent="Details";i.appendChild(a);}
+b.classList.remove("bb-run");b.classList.remove("bb-flash");
+shown=it;
+measure();}
 function flash(){b.classList.remove('bb-run');void b.offsetWidth;
-b.classList.add('bb-flash');setTimeout(run,2900);}
+b.classList.add('bb-flash');later(run,2900);}
 function run(){b.classList.remove('bb-flash');
 if(shift>0){void b.offsetWidth;b.classList.add('bb-run');}
-setTimeout(flash,dur+hold);}
-flash();})();
+later(advance,dur+hold);}
+function settle(){b.classList.remove('bb-flash');b.classList.remove('bb-run');
+later(advance,hold);}
+function cycle(){if(BB_Q.length<2&&reduced){return;}
+if(reduced){settle();}else{flash();}}
+function advance(){var nxt;
+if(pendingQ){var cur=shown||BB_Q[qi];BB_Q=pendingQ;pendingQ=null;
+var p=-1;for(var k=0;k<BB_Q.length;k++){
+if(BB_Q[k].kind===cur.kind&&BB_Q[k].text===cur.text){p=k;break;}}
+nxt=BB_Q[(p+1)%BB_Q.length];}
+else{nxt=BB_Q[(qi+1)%BB_Q.length];}
+qi=BB_Q.indexOf(nxt);
+if(nxt!==shown){
+if(bbToneShouldPlay(nxt.kind,b.getAttribute("data-bb-tone")==="on")){bbPlayTone();}
+applyItem(nxt);}
+cycle();}
+function toItem(a){var kind=(a.state==="message")?"":(a.state||"");
+var lead=a.lead||"";var text=a.text||"";
+if(lead&&text.indexOf(lead+" ")===0){text=text.slice(lead.length+1);}
+return {kind:kind,lead:lead,text:text,url:a.url||""};}
+function poll(){try{fetch("/billboard.json").then(function(r){return r.json();})
+.then(function(d){if(!d)return;
+if(typeof d.tone==="boolean"){b.setAttribute("data-bb-tone",d.tone?"on":"off");}
+var nq=null;
+if(d.alerts&&d.alerts.length){nq=[];for(var k=0;k<d.alerts.length;k++){nq.push(toItem(d.alerts[k]));}}
+else if(d.text){nq=[{kind:(d.state==="message")?"":(d.state||""),lead:"",text:d.text,url:""}];}
+if(!nq||sig(nq)===sig(BB_Q))return;
+if(nq[0].kind!==BB_Q[qi].kind){
+BB_Q=nq;pendingQ=null;qi=0;clearTimers();
+var it=BB_Q[0];
+if(bbToneShouldPlay(it.kind,b.getAttribute("data-bb-tone")==="on")){bbPlayTone();}
+applyItem(it);cycle();}
+else{pendingQ=nq;}}).catch(function(){});}catch(e){}}
+shown=BB_Q[0];
+measure();
+cycle();
+setInterval(poll,60000);
+})();
 </script>
 {% endif %}
 """
