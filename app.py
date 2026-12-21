@@ -690,6 +690,13 @@ def _visit_flush():
 def _count_visit(response):
     try:
         if request.method == "GET" and response.status_code == 200:
+            if request.args.get("fragment") == "board":
+                # In-place board refresh (Dec 20, 2026): a
+                # fragment poll is the same visit refreshing
+                # its scores, not a new page view — never
+                # counted, or a viewer sitting on a live page
+                # would mint a visit every few seconds.
+                return response
             bucket = _PAGE_BUCKETS.get(request.endpoint or "")
             if bucket:
                 day = datetime.now(DENVER).strftime("%Y-%m-%d")
@@ -710,6 +717,31 @@ def _count_visit(response):
 
 
 atexit.register(_visit_flush)
+
+
+def _board_fragment(html):
+    """Slice the live-board region out of a rendered page.
+
+    Pages that used to auto-refresh with a <meta> reload now
+    mark their scores board with <!--bb-board--> ...
+    <!--/bb-board--> and set window.BB_LIVE; a ?fragment=board
+    request renders the page as usual and hands back only that
+    region, and the page's own script swaps it in place — the
+    page (and the Alert sign above it) never reloads, so the
+    sign's flash/run/hold cycle is never restarted by a scores
+    refresh. If the markers are missing, the full page is
+    returned and the client-side probe refuses to swap it in.
+    """
+    anchor = '<div id="bb-board"><!--bb-board-->'
+    a = html.find(anchor)
+    if a >= 0:
+        a += len('<div id="bb-board">')
+    b = html.find("<!--/bb-board-->", a + 1) if a >= 0 else -1
+    if a < 0 or b < 0:
+        return html
+    resp = make_response(html[a:b])
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 # ---------------------------------------------------------------------------
@@ -4409,15 +4441,19 @@ alert's hold, and the cycle then continues IN ORDER from the
 current position — the position is a plain index, never a
 text match, so a poll can never restart the sequence at the
 first alert or yank an alert off the sign mid-read. The
-position in the cycle is a function of the wall clock: each
-alert owns a fixed time slot (flash + run + hold, measured
-from its own text), and the sign always shows the alert whose
-slot contains the current time. That is what makes the cycle
-survive the Stats pages' 15-second scores refresh, which
-reloads the page and restarts this script from the top: every
-load lands on the current alert instead of the first one, the
-cycle marches on in order across reloads, and every viewer
-sees the same warning at the same moment. Under reduced-motion the queue still rotates, but
+position advances by one at the end of each alert's own
+flash + run + hold, driven by the phase chain itself: flash
+hands to run, run hands to hold, hold hands to the next
+alert — and exactly one phase is ever pending at a time, so
+the chain can never cancel its own next step. (An earlier
+wall-clock build scheduled its own re-entry alongside the
+flash phase; the second timer invalidated the first, the
+run phase never fired, and the sign looped in flash.) The
+pages no longer reload under the sign: live scores refresh
+in place — the board region is re-fetched and swapped in,
+the page itself never reloads — so every warning's flash,
+full run and hold play uninterrupted, start to finish, in
+list order, on every page that carries the sign. Under reduced-motion the queue still rotates, but
 without the flash or the run: content swaps on the same hold
 schedule. (The hosted-sign embeds on the other AOBE sites
 carry copies of this script; they read the same payload.)
@@ -4468,39 +4504,24 @@ a.textContent="Details";i.appendChild(a);}
 b.classList.remove("bb-run");b.classList.remove("bb-flash");
 shown=it;
 measure();}
-function flash(){b.classList.remove('bb-run');void b.offsetWidth;
-b.classList.add('bb-flash');later(run,2900);}
-function run(){b.classList.remove('bb-flash');
-if(shift>0){void b.offsetWidth;b.classList.add('bb-run');}}
 function settle(){b.classList.remove('bb-flash');b.classList.remove('bb-run');}
-function cycle(){if(BB_Q.length<2&&reduced){return;}
-if(reduced){settle();}else{flash();}}
-var bbCanvas=null;
-function slotDur(it){var words=((it.lead?it.lead+" ":"")+it.text+" Details").split(/\s+/).filter(Boolean).length;
-var h=10000+Math.round(words/2.5)*1000;
-if(reduced)return h;
-var w=0;try{if(!bbCanvas){bbCanvas=document.createElement("canvas");}
-var cx=bbCanvas.getContext("2d");
-cx.font=(window.getComputedStyle?getComputedStyle(i).font:"900 32px sans-serif");
-w=cx.measureText((it.lead?it.lead+" ":"")+it.text+" Details").width;}catch(e){}
-if(!w){w=((it.lead?it.lead.length+1:0)+it.text.length+8)*18;}
-var over=w-((m?m.clientWidth:b.clientWidth)-20);
-var d=0;if(over>0){d=Math.max(4000,Math.round((over+10)/35)*1000);}
-return 2900+d+h;}
-function wallPos(){var total=0,s=[];
-for(var k=0;k<BB_Q.length;k++){var d=slotDur(BB_Q[k]);s.push(d);total+=d;}
-var t=Date.now()%total,acc=0;
-for(var k=0;k<BB_Q.length;k++){if(t<acc+s[k]){return {idx:k,remain:acc+s[k]-t};}
-acc+=s[k];}
-return {idx:0,remain:s[0]};}
-function drive(){
+function stepFlash(){if(reduced){settle();later(stepAdvance,hold);return;}
+b.classList.remove('bb-run');void b.offsetWidth;
+b.classList.add('bb-flash');later(stepRun,2900);}
+function stepRun(){b.classList.remove('bb-flash');
+if(shift>0){void b.offsetWidth;b.classList.add('bb-run');
+later(stepHold,dur);}else{later(stepHold,0);}}
+function stepHold(){b.classList.remove('bb-run');
+later(stepAdvance,hold);}
+function stepAdvance(){
 if(pendingQ){BB_Q=pendingQ;pendingQ=null;}
-var p=wallPos();qi=p.idx;var it=BB_Q[qi];
+qi=(qi+1)%BB_Q.length;playCurrent();}
+function playCurrent(){var it=BB_Q[qi];
 if(it!==shown){
 if(bbToneShouldPlay(it.kind,b.getAttribute("data-bb-tone")==="on")){bbPlayTone();}
-applyItem(it);cycle();}
-else{cycle();}
-later(drive,Math.max(1000,p.remain));}
+applyItem(it);}
+if(BB_Q.length<2&&reduced){settle();return;}
+stepFlash();}
 function toItem(a){var kind=(a.state==="message")?"":(a.state||"");
 var lead=a.lead||"";var text=a.text||"";
 if(lead&&text.indexOf(lead+" ")===0){text=text.slice(lead.length+1);}
@@ -4514,15 +4535,26 @@ else if(d.text){nq=[{kind:(d.state==="message")?"":(d.state||""),lead:"",text:d.
 if(!nq||sig(nq)===sig(BB_Q))return;
 if(nq.length===1&&BB_Q.length>1&&nq[0].kind===BB_Q[qi].kind)return;
 if(nq[0].kind!==BB_Q[qi].kind){
-BB_Q=nq;pendingQ=null;clearTimers();drive();}
+BB_Q=nq;pendingQ=null;clearTimers();qi=0;playCurrent();}
 else{pendingQ=nq;}}).catch(function(){});}catch(e){}}
 shown=BB_Q[0];
 measure();
-drive();
+playCurrent();
 setInterval(poll,60000);
 })();
 </script>
 {% endif %}
+<script>
+(function(){var s=window.BB_LIVE;if(!s)return;
+function swap(){var box=document.getElementById('bb-board');if(!box)return;
+var url=location.pathname+location.search+
+(location.search?'&':'?')+'fragment=board';
+fetch(url,{cache:'no-store'}).then(function(r){return r.ok?r.text():null;})
+.then(function(t){if(t===null)return;
+if(t.replace(/^\s+/,'').indexOf('<!--bb-board-->')!==0)return;
+box.innerHTML=t;}).catch(function(){});}
+setInterval(swap,s*1000);})();
+</script>
 """
 
 SPORT_NAV = """
@@ -4607,7 +4639,7 @@ HOME = """<!doctype html>
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="manifest" href="/manifest.json">
-{% if games | selectattr('status', 'equalto', 'live') | list %}<meta http-equiv="refresh" content="15">{% endif %}
+{% if games | selectattr('status', 'equalto', 'live') | list %}<script>window.BB_LIVE=15;</script>{% endif %}
 <title>AOBE Stats — Educated bets, not educated guesses.</title>
 <meta name="description" content="Live scores, team stats, player props and Hawk's Edge mismatches for NFL, college football, NBA and college basketball. Free for everybody — no paywall.">
 <link rel="canonical" href="{{ canonical }}">
@@ -4616,6 +4648,7 @@ HOME = """<!doctype html>
 """ + HEADER + SPORT_NAV + LEAGUE_NAV + """
 <div class="wrap">
 """ + STORE_AD + """
+<div id="bb-board"><!--bb-board-->
 {% set ns = namespace(count=0) %}
 {% for league in leagues %}
   <h2 class="league">{{ league_names[league] }}</h2>
@@ -4653,6 +4686,7 @@ HOME = """<!doctype html>
   {% endfor %}
 {% endif %}
 {% if ns.count < 4 %}""" + HOME_AD + """{% endif %}
+<!--/bb-board--></div>
 """ + FOOTER + """
 </div></body></html>
 """
@@ -4695,12 +4729,13 @@ UFC_PAGE = """<!doctype html>
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="manifest" href="/manifest.json">
-<meta http-equiv="refresh" content="15">
+<script>window.BB_LIVE=15;</script>
 <title>{{ event.name }} — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
 """ + HEADER + SPORT_NAV + LEAGUE_NAV + """
 <div class="wrap">
+<div id="bb-board"><!--bb-board-->
 <section class="ufc-hero">
   <div class="ufc-kicker">UFC · Tonight</div>
   <div class="ufc-name">{{ event.name }}</div>
@@ -4743,6 +4778,7 @@ UFC_PAGE = """<!doctype html>
 </article>
 {% endfor %}
 {% endfor %}
+<!--/bb-board--></div>
 """ + FOOTER + """
 </div></body></html>
 """
@@ -4754,12 +4790,13 @@ FIGHT_PAGE = """<!doctype html>
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="manifest" href="/manifest.json">
-{% if fight.bout.status == 'live' %}<meta http-equiv="refresh" content="15">{% endif %}
+{% if fight.bout.status == 'live' %}<script>window.BB_LIVE=15;</script>{% endif %}
 <title>{{ fight.bout.a }} vs {{ fight.bout.b }} — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
 """ + HEADER + """
 <div class="wrap">
+<div id="bb-board"><!--bb-board-->
 <div class="gamenav">
   <a class="back" href="{{ url_for('home') }}?sport=mma">← Full card: {{ fight.event.name }}</a>
 </div>
@@ -4817,6 +4854,7 @@ FIGHT_PAGE = """<!doctype html>
   </div>
 </div>
 {% endif %}
+<!--/bb-board--></div>
 """ + FOOTER + """
 </div></body></html>
 """
@@ -4832,11 +4870,12 @@ GAME = """<!doctype html>
 <meta name="description" content="{{ meta_desc }}">
 <link rel="canonical" href="https://aobestats.com/game/{{ g.id }}">
 {% if jsonld %}<script type="application/ld+json">{{ jsonld | safe }}</script>{% endif %}
-{% if g.status == 'live' %}<meta http-equiv="refresh" content="15">{% endif %}
+{% if g.status == 'live' %}<script>window.BB_LIVE=15;</script>{% endif %}
 <style>""" + BASE_CSS + """</style></head>
 <body>
 """ + HEADER + """
 <div class="wrap">
+<div id="bb-board"><!--bb-board-->
 {% if request.args.get('slip_added') %}
 <div class="slipok">Leg added ✓{% if request.args.get('added_player') %} — {{ request.args.get('added_player') }} {{ request.args.get('added_side') }} {{ request.args.get('added_line') }} {{ request.args.get('added_stat') }}{% endif %}. <a href="{{ url_for('home') }}">Head to the board</a> to add the next leg from another game, or <a href="{{ url_for('slip_page') }}">tap My Ticket</a> to see your ticket.</div>
 {% endif %}
@@ -5143,6 +5182,7 @@ GAME = """<!doctype html>
   <div class="item"><span class="who">No injuries reported.</span></div>
   {% endfor %}
 </div>
+<!--/bb-board--></div>
 """ + FOOTER + """
 </div></body></html>
 """
@@ -5353,12 +5393,13 @@ EDGE = """<!doctype html>
 <meta name="fo-verify" content="480fc9c5-d624-4ff7-8456-9c93df687f9c">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="manifest" href="/manifest.json">
-{% if rows | selectattr('status', 'equalto', 'live') | list %}<meta http-equiv="refresh" content="30">{% endif %}
+{% if rows | selectattr('status', 'equalto', 'live') | list %}<script>window.BB_LIVE=30;</script>{% endif %}
 <title>Hawk's Edge — AOBE Stats</title>
 <style>""" + BASE_CSS + """</style></head>
 <body>
 """ + HEADER + """
 <div class="wrap">
+<div id="bb-board"><!--bb-board-->
 <div class="edgehero"><img src="{{ url_for('static', filename='hawks-edge-hero.webp') }}" alt="The AOBE hawk — Hawk's Edge"></div>
 <h3 class="block">Hawk's Edge — Today's Mismatches</h3>
 <p class="factnote" style="margin-bottom:14px">Today's biggest gaps
@@ -5397,6 +5438,7 @@ not picks and not a promise.</p>
   <a class="probtn big" href="{{ url_for('home') }}">See today's games</a>
 </div>
 {% endif %}
+<!--/bb-board--></div>
 """ + FOOTER + """
 </div></body></html>
 """
@@ -6674,6 +6716,11 @@ def home():
     # UFC 335 event page: the MMA tab and the UFC league tab both land
     # on tonight's verified card (feed overlay inside ufc_event_view).
     if league == "UFC" or sport == "mma":
+        if request.args.get("fragment") == "board":
+            return _board_fragment(render_template_string(
+                UFC_PAGE, event=ufc_event_view(),
+                sport_items=sport_items, league_items=league_items,
+            ))
         return render_template_string(
             UFC_PAGE, event=ufc_event_view(),
             sport_items=sport_items, league_items=league_items,
@@ -6732,8 +6779,7 @@ def home():
         qs.append(f"league={league}")
     if qs:
         canon += "?" + "&".join(qs)
-    return render_template_string(
-        HOME,
+    ctx = dict(
         games=view,
         leagues=leagues,
         league_names=LEAGUE_NAMES,
@@ -6742,6 +6788,9 @@ def home():
         canonical=canon,
         tonight=tonight,
     )
+    if request.args.get("fragment") == "board":
+        return _board_fragment(render_template_string(HOME, **ctx))
+    return render_template_string(HOME, **ctx)
 
 
 def _game_meta_desc(g, league_name):
@@ -6837,14 +6886,17 @@ def game_page(game_id):
         if ps:
             prop_groups.append({"team": team, "abbr": abbr, "players": ps})
     league_name = LEAGUE_NAMES.get(g["league"], g["league"])
-    return render_template_string(
-        GAME, g=g, mv=movement(g), stat_labels=labels,
+    ctx = dict(
+        g=g, mv=movement(g), stat_labels=labels,
         league_name=league_name,
         prop_groups=prop_groups, hist=history_rows(g),
         charts=line_charts(g), moves=latest_moves(g), pregame=pregame,
         meta_desc=_game_meta_desc(g, league_name),
         jsonld=_game_jsonld(g, league_name),
     )
+    if request.args.get("fragment") == "board":
+        return _board_fragment(render_template_string(GAME, **ctx))
+    return render_template_string(GAME, **ctx)
 
 
 @app.route("/fight/<slug>")
@@ -6852,6 +6904,9 @@ def fight_page(slug):
     view = ufc_fight_view(slug)
     if view is None:
         abort(404)
+    if request.args.get("fragment") == "board":
+        return _board_fragment(render_template_string(
+            FIGHT_PAGE, fight=view))
     return render_template_string(FIGHT_PAGE, fight=view)
 
 
@@ -7635,6 +7690,9 @@ def hawks_edge():
     if not pro and len(rows) > _EDGE_FREE_COUNT:
         locked = len(rows) - _EDGE_FREE_COUNT
         rows = rows[:_EDGE_FREE_COUNT]
+    if request.args.get("fragment") == "board":
+        return _board_fragment(render_template_string(
+            EDGE, rows=rows, locked_count=locked))
     return render_template_string(EDGE, rows=rows, locked_count=locked)
 
 
