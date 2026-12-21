@@ -1564,10 +1564,60 @@ def _alert_expired(alert, now):
 
 # --- Weather (National Weather Service) ------------------------------------
 
+def _alert_desc_section(description, name):
+    """One named section of an NWS alert description, verbatim.
+    NWS descriptions are sectioned ("* WHAT...", "* WHERE...",
+    "* WHEN...", "* IMPACTS..."): a section runs from its
+    header to the next section header. The sign folds the
+    section's line breaks to single spaces; the words are the
+    alert's own, untouched. "" when the description carries no
+    such section."""
+    if not description:
+        return ""
+    text = str(description).replace("\r\n", "\n")
+    m = re.search(r"\*\s*" + name + r"\s*\.\.\.", text)
+    if not m:
+        return ""
+    rest = text[m.end():]
+    cut = re.search(r"\n\s*\*", rest)
+    if cut:
+        rest = rest[:cut.start()]
+    return " ".join(rest.split())
+
+
+def _alert_what_line(description):
+    """The WHAT section of an NWS alert description, verbatim —
+    the alert's own statement of the expected conditions (wind
+    speeds and gusts, snowfall, rainfall...). "" when the
+    description carries no WHAT section (Red Flag warnings,
+    for example, use WINDS / RELATIVE HUMIDITY sections
+    instead — no substitute is invented for them; the sign
+    then carries the alert's areas alone)."""
+    return _alert_desc_section(description, "WHAT")
+
+
+def _alert_place_line(p):
+    """The sign's place text for one alert, verbatim: the
+    description's own WHERE line when the alert states one —
+    the areas in the alert's plain words, short enough for a
+    driver at highway speed to take in at a glance (owner's
+    rule, Dec 20, 2026) — else the alert's areaDesc zone list,
+    also verbatim. One or the other, never a blend, never a
+    paraphrase."""
+    where = _alert_desc_section(p.get("description"), "WHERE")
+    if where:
+        return where
+    return " ".join((p.get("areaDesc") or "").split())
+
+
 def _alerts_from_nws(payload):
     """Qualifying Colorado warnings from an api.weather.gov
     /alerts/active payload, best first (Extreme before Severe,
-    then most recently sent). Headlines pass through verbatim."""
+    then most recently sent). Headlines pass through verbatim,
+    and each alert also carries its own details for the sign —
+    its place (the description's WHERE line, else areaDesc)
+    and its WHAT conditions — verbatim from the same record
+    (see _alert_sign_text)."""
     out = []
     for feat in (payload or {}).get("features") or []:
         p = feat.get("properties") or {}
@@ -1583,6 +1633,8 @@ def _alerts_from_nws(payload):
             continue
         out.append({
             "headline": headline,
+            "areas": _alert_place_line(p),
+            "what": _alert_what_line(p.get("description")),
             "url": p.get("@id") or feat.get("id") or "",
             "expires": _alert_parse_ts(p.get("expires")
                                        or p.get("ends")),
@@ -1679,6 +1731,14 @@ def _alert_from_cap(xml_text):
     if not headline:
         return None
     return {"headline": headline,
+            # The CAP description is where an AMBER alert's
+            # life-safety details live — the child's description
+            # and age, the suspect, the vehicle and its tag.
+            # It rides with the alert so the sign can roll
+            # through ALL of it, verbatim (see _amber_sign_text).
+            "description": " ".join(
+                info_text("description").split()),
+            "areas": " ".join(info_text("areaDesc").split()),
             "url": "",
             "expires": _alert_parse_ts(info_text("expires")),
             "event": info_text("event") or "Child Abduction Emergency",
@@ -2562,6 +2622,43 @@ def district_activate(code):
 
 # --- What the billboard shows -------------------------------------------------
 
+def _alert_sign_text(alert):
+    """The sign's text for one weather alert: the NWS headline
+    verbatim (it carries the until-when), then — when the
+    alert itself states them — its own place and its own WHAT
+    conditions, verbatim, in the same run, essentials first
+    for a reader in motion: place, how bad, until when
+    (owner's law, Dec 20, 2026: a sign that only names the
+    warning type is not a warning — the sign must say where
+    and how bad, from the alert's own text, never invented
+    and never paraphrased). An alert with no WHAT section
+    (e.g. Red Flag) carries its place alone; an alert with
+    neither shows its headline alone, exactly as before."""
+    text = alert["headline"]
+    if alert.get("areas"):
+        text += " \u2014 " + alert["areas"]
+    if alert.get("what"):
+        text += " \u2014 " + alert["what"]
+    return text
+
+
+def _amber_sign_text(alert):
+    """The sign's text for an AMBER alert: the CAP headline
+    verbatim, then the CAP's own description — the child's
+    description and age, the suspect, the vehicle and its
+    tag — verbatim and complete, in the same run. A child's
+    life can depend on those details; the sign rolls through
+    ALL of them, never just the words "AMBER Alert". When a
+    CAP carries no description, its areas stand in; with
+    neither, the headline alone shows, exactly as issued."""
+    text = alert["headline"]
+    if alert.get("description"):
+        text += " \u2014 " + alert["description"]
+    elif alert.get("areas"):
+        text += " \u2014 " + alert["areas"]
+    return text
+
+
 def _billboard_alerts(now=None):
     """The sign's full display queue: a list of (text, kind,
     lead, url) items, in the order the sign shows them.
@@ -2575,8 +2672,11 @@ def _billboard_alerts(now=None):
     once, EVERY one of them is in the queue, in the poll's
     order (Extreme before Severe, then most recently sent),
     and the sign cycles through them back-to-back so none is
-    missed. Alert headlines are the feed's own words, verbatim;
-    a district message is the district's own words, verbatim."""
+    missed. Alert headlines are the feed's own words, verbatim,
+    and weather and AMBER sign texts carry the alert's own
+    details behind the headline (see _alert_sign_text and
+    _amber_sign_text); a district message is the district's
+    own words, verbatim."""
     now = now or time.time()
     _alert_maybe_rehydrate()
     try:
@@ -2595,14 +2695,14 @@ def _billboard_alerts(now=None):
         weather = _alert_state.get("weather")
         weather_alerts = _alert_state.get("weather_alerts")
     if amber and not _alert_expired(amber, now):
-        return [(amber["headline"], "amber", "\u26a0 AMBER ALERT",
-                 amber.get("url") or "")]
+        return [(_amber_sign_text(amber), "amber",
+                 "\u26a0 AMBER ALERT", amber.get("url") or "")]
     if not isinstance(weather_alerts, list) or not weather_alerts:
         # State from before the rotation build (or an adopted
         # old snapshot) carries only the lead alert — rotate
         # over what there is.
         weather_alerts = [weather] if weather else []
-    items = [(a["headline"], "weather", "\u26a0 WEATHER ALERT",
+    items = [(_alert_sign_text(a), "weather", "\u26a0 WEATHER ALERT",
               a.get("url") or "")
              for a in weather_alerts
              if a and not _alert_expired(a, now)]
@@ -4161,8 +4261,10 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
    short flash burst to grab the eye, then the message runs
    (sitting still if it fits; scrolling left at a slow walking
    pace only if it is wider than the bar), then a long still hold
-   (10s base plus ~1s per 2-3 words) before the next burst. The
-   bar's box never changes size, so nothing on the page shifts. */
+   (10s base plus ~1s per 2-3 words) resting on the tail of the
+   message — the expiry and the details — before the next burst.
+   The bar's box never changes size, so nothing on the page
+   shifts. */
 .billboard { background: linear-gradient(180deg,#ffe066 0%,#ffc933 55%,#f5a300 100%);
   color:#0070f0; font-weight:900;
   font-size: clamp(20px, 4.6vw, 32px); line-height:1.22;
@@ -4457,11 +4559,21 @@ list order, on every page that carries the sign. Under reduced-motion the queue 
 without the flash or the run: content swaps on the same hold
 schedule. (The hosted-sign embeds on the other AOBE sites
 carry copies of this script; they read the same payload.)
-The phase chain is self-healing: a 5-second watchdog re-fires
-any phase whose timer was throttled or frozen by the browser
-(background or idle tabs, TV and kiosk browsers, headless
-checks), so a stalled timer can never park the sign on one
-warning; each phase still fires exactly once. A poll whose
+Every item's text carries the alert's own details behind
+its headline — the areas and the expected conditions for a
+weather warning, the full issued description for an AMBER
+alert — and the hold rests on the END of the run, where the
+tail sits (expiry, issuing office, details), so the whole
+warning is readable start to finish on every cycle: flash,
+full run at a walking pace (39 px/s — the owner's "a hair
+faster", Dec 20, 2026), then the hold on the tail, then the
+next warning. The phase chain is self-healing: a 1-second
+watchdog re-fires any phase whose timer was throttled or
+frozen by the browser (background or idle tabs, TV and
+kiosk browsers, headless checks) — the rescue lands within
+a couple of seconds of the due time, so a throttled timer
+can never leave the sign sitting frozen between phases;
+each phase still fires exactly once. A poll whose
 payload is materially unchanged is a complete no-op for the
 display, and a text-only payload never collapses a live
 multi-alert rotation into a one-item queue. */
@@ -4476,15 +4588,15 @@ function later(fn,ms){var tk=++phaseToken;phaseNext=fn;
 phaseDue=Date.now()+ms;
 timers.push(setTimeout(function(){if(tk===phaseToken){
 phaseNext=null;fn();}},ms));}
-function bbWatchdog(){if(phaseNext&&Date.now()>phaseDue+3000){
+function bbWatchdog(){if(phaseNext&&Date.now()>phaseDue+1200){
 var fn=phaseNext;phaseNext=null;phaseToken++;fn();}}
-setInterval(bbWatchdog,5000);
+setInterval(bbWatchdog,1000);
 function clearTimers(){for(var k=0;k<timers.length;k++)clearTimeout(timers[k]);timers=[];phaseNext=null;phaseToken++;}
 function sig(q){var s=[];for(var k=0;k<q.length;k++){s.push(q[k].kind+"|"+q[k].text);}return s.join("||");}
 function measure(){var words=(i.textContent||'').trim().split(/\\s+/).filter(Boolean).length;
 hold=10000+Math.round(words/2.5)*1000;shift=0;dur=0;
 var over=i.offsetWidth-((m?m.clientWidth:b.clientWidth)-20);
-if(over>0){shift=over+10;dur=Math.max(4000,Math.round(shift/35)*1000);
+if(over>0){shift=over+10;dur=Math.max(4000,Math.round(shift/39)*1000);
 (m||b).style.textAlign='left';
 b.style.setProperty('--bbshift',shift+'px');
 b.style.setProperty('--bbdur',(dur/1000)+'s');}
@@ -4507,11 +4619,22 @@ measure();}
 function settle(){b.classList.remove('bb-flash');b.classList.remove('bb-run');}
 function stepFlash(){if(reduced){settle();later(stepAdvance,hold);return;}
 b.classList.remove('bb-run');void b.offsetWidth;
-b.classList.add('bb-flash');later(stepRun,2900);}
+b.classList.add('bb-flash');
+/* The wait matches the flash the CSS actually runs — 2.2s
+for the alert kinds, 2.9s for the owner's message — so the
+scroll starts the moment the flash ends, no dead air. */
+later(stepRun,b.getAttribute("data-bb-kind")?2200:2900);}
 function stepRun(){b.classList.remove('bb-flash');
 if(shift>0){void b.offsetWidth;b.classList.add('bb-run');
 later(stepHold,dur);}else{later(stepHold,0);}}
-function stepHold(){b.classList.remove('bb-run');
+function stepHold(){/* The run's end position is KEPT for the
+whole hold: the sign rests on the TAIL of the warning — the
+expiry, the issuing office, the details the run just carried
+across — instead of snapping back to the head the instant
+the scroll finishes. (The snap-back read as a fresh pop-up
+that then sat frozen until the next flash, and the tail was
+never on screen long enough to read.) The next item's
+render resets the position as its own flash begins. */
 later(stepAdvance,hold);}
 function stepAdvance(){
 if(pendingQ){BB_Q=pendingQ;pendingQ=null;}
