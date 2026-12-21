@@ -4408,18 +4408,42 @@ the weather rotation is adopted at the end of the current
 alert's hold, and the cycle then continues IN ORDER from the
 current position — the position is a plain index, never a
 text match, so a poll can never restart the sequence at the
-first alert or yank an alert off the sign mid-read. Under reduced-motion the queue still rotates, but
+first alert or yank an alert off the sign mid-read. The
+position in the cycle is a function of the wall clock: each
+alert owns a fixed time slot (flash + run + hold, measured
+from its own text), and the sign always shows the alert whose
+slot contains the current time. That is what makes the cycle
+survive the Stats pages' 15-second scores refresh, which
+reloads the page and restarts this script from the top: every
+load lands on the current alert instead of the first one, the
+cycle marches on in order across reloads, and every viewer
+sees the same warning at the same moment. Under reduced-motion the queue still rotates, but
 without the flash or the run: content swaps on the same hold
 schedule. (The hosted-sign embeds on the other AOBE sites
-carry copies of this script; they read the same payload.) */
+carry copies of this script; they read the same payload.)
+The phase chain is self-healing: a 5-second watchdog re-fires
+any phase whose timer was throttled or frozen by the browser
+(background or idle tabs, TV and kiosk browsers, headless
+checks), so a stalled timer can never park the sign on one
+warning; each phase still fires exactly once. A poll whose
+payload is materially unchanged is a complete no-op for the
+display, and a text-only payload never collapses a live
+multi-alert rotation into a one-item queue. */
 var BB_Q={{ billboard_alerts|tojson }};
 if(!BB_Q||!BB_Q.length){BB_Q=[{kind:b.getAttribute("data-bb-kind")||"",
 lead:"",text:(i.textContent||"").trim(),url:""}];}
 var reduced=!!(window.matchMedia&&
 matchMedia('(prefers-reduced-motion: reduce)').matches);
 var qi=0,timers=[],pendingQ=null,shift=0,dur=0,hold=0,shown=null;
-function later(fn,ms){timers.push(setTimeout(fn,ms));}
-function clearTimers(){for(var k=0;k<timers.length;k++)clearTimeout(timers[k]);timers=[];}
+var phaseDue=0,phaseNext=null,phaseToken=0;
+function later(fn,ms){var tk=++phaseToken;phaseNext=fn;
+phaseDue=Date.now()+ms;
+timers.push(setTimeout(function(){if(tk===phaseToken){
+phaseNext=null;fn();}},ms));}
+function bbWatchdog(){if(phaseNext&&Date.now()>phaseDue+3000){
+var fn=phaseNext;phaseNext=null;phaseToken++;fn();}}
+setInterval(bbWatchdog,5000);
+function clearTimers(){for(var k=0;k<timers.length;k++)clearTimeout(timers[k]);timers=[];phaseNext=null;phaseToken++;}
 function sig(q){var s=[];for(var k=0;k<q.length;k++){s.push(q[k].kind+"|"+q[k].text);}return s.join("||");}
 function measure(){var words=(i.textContent||'').trim().split(/\\s+/).filter(Boolean).length;
 hold=10000+Math.round(words/2.5)*1000;shift=0;dur=0;
@@ -4447,20 +4471,36 @@ measure();}
 function flash(){b.classList.remove('bb-run');void b.offsetWidth;
 b.classList.add('bb-flash');later(run,2900);}
 function run(){b.classList.remove('bb-flash');
-if(shift>0){void b.offsetWidth;b.classList.add('bb-run');}
-later(advance,dur+hold);}
-function settle(){b.classList.remove('bb-flash');b.classList.remove('bb-run');
-later(advance,hold);}
+if(shift>0){void b.offsetWidth;b.classList.add('bb-run');}}
+function settle(){b.classList.remove('bb-flash');b.classList.remove('bb-run');}
 function cycle(){if(BB_Q.length<2&&reduced){return;}
 if(reduced){settle();}else{flash();}}
-function advance(){
+var bbCanvas=null;
+function slotDur(it){var words=((it.lead?it.lead+" ":"")+it.text+" Details").split(/\s+/).filter(Boolean).length;
+var h=10000+Math.round(words/2.5)*1000;
+if(reduced)return h;
+var w=0;try{if(!bbCanvas){bbCanvas=document.createElement("canvas");}
+var cx=bbCanvas.getContext("2d");
+cx.font=(window.getComputedStyle?getComputedStyle(i).font:"900 32px sans-serif");
+w=cx.measureText((it.lead?it.lead+" ":"")+it.text+" Details").width;}catch(e){}
+if(!w){w=((it.lead?it.lead.length+1:0)+it.text.length+8)*18;}
+var over=w-((m?m.clientWidth:b.clientWidth)-20);
+var d=0;if(over>0){d=Math.max(4000,Math.round((over+10)/35)*1000);}
+return 2900+d+h;}
+function wallPos(){var total=0,s=[];
+for(var k=0;k<BB_Q.length;k++){var d=slotDur(BB_Q[k]);s.push(d);total+=d;}
+var t=Date.now()%total,acc=0;
+for(var k=0;k<BB_Q.length;k++){if(t<acc+s[k]){return {idx:k,remain:acc+s[k]-t};}
+acc+=s[k];}
+return {idx:0,remain:s[0]};}
+function drive(){
 if(pendingQ){BB_Q=pendingQ;pendingQ=null;}
-qi=(qi+1)%BB_Q.length;
-var nxt=BB_Q[qi];
-if(nxt!==shown){
-if(bbToneShouldPlay(nxt.kind,b.getAttribute("data-bb-tone")==="on")){bbPlayTone();}
-applyItem(nxt);}
-cycle();}
+var p=wallPos();qi=p.idx;var it=BB_Q[qi];
+if(it!==shown){
+if(bbToneShouldPlay(it.kind,b.getAttribute("data-bb-tone")==="on")){bbPlayTone();}
+applyItem(it);cycle();}
+else{cycle();}
+later(drive,Math.max(1000,p.remain));}
 function toItem(a){var kind=(a.state==="message")?"":(a.state||"");
 var lead=a.lead||"";var text=a.text||"";
 if(lead&&text.indexOf(lead+" ")===0){text=text.slice(lead.length+1);}
@@ -4472,15 +4512,13 @@ var nq=null;
 if(d.alerts&&d.alerts.length){nq=[];for(var k=0;k<d.alerts.length;k++){nq.push(toItem(d.alerts[k]));}}
 else if(d.text){nq=[{kind:(d.state==="message")?"":(d.state||""),lead:"",text:d.text,url:""}];}
 if(!nq||sig(nq)===sig(BB_Q))return;
+if(nq.length===1&&BB_Q.length>1&&nq[0].kind===BB_Q[qi].kind)return;
 if(nq[0].kind!==BB_Q[qi].kind){
-BB_Q=nq;pendingQ=null;qi=0;clearTimers();
-var it=BB_Q[0];
-if(bbToneShouldPlay(it.kind,b.getAttribute("data-bb-tone")==="on")){bbPlayTone();}
-applyItem(it);cycle();}
+BB_Q=nq;pendingQ=null;clearTimers();drive();}
 else{pendingQ=nq;}}).catch(function(){});}catch(e){}}
 shown=BB_Q[0];
 measure();
-cycle();
+drive();
 setInterval(poll,60000);
 })();
 </script>
