@@ -5870,20 +5870,22 @@ PRO = """<!doctype html>
   <div class="ttl">Prices — plain and simple</div>
   <div class="note">
     <ul>
-      <li><b>Sideline — $49 a month.</b> Your banner in the
+      <li><b>Sideline — $99 a month.</b> Your banner in the
       rotation on game pages.</li>
-      <li><b>Starter — $99 a month.</b> A banner, plus your name
+      <li><b>Starter — $199 a month.</b> A banner, plus your name
       on our Sponsors page.</li>
-      <li><b>Featured — $199 a month.</b> A bigger banner that
+      <li><b>Featured — $349 a month.</b> A bigger banner that
       shows more often, home page included.</li>
-      <li><b>Title Sponsor — $349 a month.</b> The top spot on
+      <li><b>Title Sponsor — $499 a month.</b> The top spot on
       the site, first position everywhere banners run.</li>
-      <li><b>The Whole Page — $499 a month.</b> An entire page
+      <li><b>The Whole Page — $699 a month.</b> An entire page
       that is yours alone.</li>
     </ul>
     <p>One price does the deal. No fine print. Spots are sold by
     the season — three months to start, then month to month, and
     you can stop with 30 days' notice.</p>
+    <p>Businesses already offered a founding spot keep the
+    price they were offered.</p>
   </div>
 </div>
 
@@ -5905,8 +5907,8 @@ PRO = """<!doctype html>
 # it shows on /sponsors. The list is EMPTY on purpose today: there
 # are no sponsors yet, and this site never invents one. The founding
 # spots below are what is for sale (prices live on /pro and are
-# locked: $49 Sideline / $99 Starter / $199 Featured / $349 Title /
-# $499 Whole Page, per month — do not restate prices here).
+# locked: $99 Sideline / $199 Starter / $349 Featured / $499 Title /
+# $699 Whole Page, per month — do not restate prices here).
 # ---------------------------------------------------------------------------
 SPONSORS = []
 
