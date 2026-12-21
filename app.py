@@ -4318,6 +4318,14 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
 .mainnav a.on { color:#ffffff;
   background: linear-gradient(180deg,#00a0f0 0%,#0090f0 45%,#0070f0 100%);
   box-shadow: 0 2px 8px rgba(0,112,240,.4); }
+/* Chat Room button stands out from the row (owner direction, Dec 21 2026):
+   gold fill, dark letters, same pill shape. */
+.mainnav a.chatbtn { color:#16283f; border-color:#f5a300;
+  background: linear-gradient(180deg,#ffe066 0%,#ffc933 45%,#f5a300 100%);
+  box-shadow: 0 2px 8px rgba(245,163,0,.45); }
+.mainnav a.chatbtn.on { color:#16283f;
+  background: linear-gradient(180deg,#ffd94d 0%,#ffb700 45%,#e09400 100%);
+  box-shadow: 0 2px 10px rgba(245,163,0,.65); }
 .probtn { display:inline-block; padding: 9px 18px; border-radius: 999px;
   font-weight: 900; letter-spacing:.04em; color:#ffffff !important;
   background: linear-gradient(180deg,#00a0f0 0%,#0090f0 45%,#0070f0 100%);
@@ -4481,7 +4489,7 @@ HEADER = """
   <a class="{{ 'on' if request.path == '/' or request.path.startswith('/game') or request.path.startswith('/fight') else '' }}" href="{{ url_for('home') }}">Scores</a>
   <a class="{{ 'on' if request.path.startswith('/props') or request.path.startswith('/player') else '' }}" href="{{ url_for('props_board') }}">Props</a>
   <a class="{{ 'on' if request.path == '/edge' else '' }}" href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
-  <a class="{{ 'on' if request.path == '/chat' else '' }}" href="{{ url_for('chat_page') }}">Chat</a>
+  <a class="chatbtn {{ 'on' if request.path == '/chat' else '' }}" href="{{ url_for('chat_page') }}">Chat Room</a>
   <a class="{{ 'on' if request.path in ('/slip', '/ticket') else '' }}" href="{{ url_for('slip_page') if viewer_pro else url_for('pro_page') }}">My Ticket</a>
   <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">{% if paywall_on %}Pro{% else %}Advertise{% endif %}</a>
   <a class="{{ 'on' if request.path == '/sponsors' else '' }}" href="{{ url_for('sponsors_page') }}">Sponsors</a>
