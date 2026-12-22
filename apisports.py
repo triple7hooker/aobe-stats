@@ -445,6 +445,18 @@ class ApiSportsClient:
         # Throttle stamps for the non-numeric-id refusal log (see
         # _bad_id_param / _log_bad_id): (path, param) -> epoch.
         self._bad_id_log_at = {}
+        # Safeguard layer (Dec 22, 2026): last-good bookkeeping.
+        # _last_ok maps a path to the epoch of its most recent
+        # SUCCESSFUL vendor fetch — the health endpoint's "age of
+        # the last good data behind this surface" starts here.
+        # _stored_at maps a cache key to the epoch its response
+        # was stored, so entry_state() can say how old the entry
+        # a caller was just served really is (the cache itself
+        # stores only the expiry). Successes only: a failure never
+        # moves either stamp, so neither can be fooled into
+        # calling old data fresh.
+        self._last_ok = {}
+        self._stored_at = {}
 
     def _key_lock(self, key):
         with _LOCK:
@@ -714,6 +726,7 @@ class ApiSportsClient:
     def _note_success(self, path, key=None):
         """A success on the path resets its breaker streak and
         clears any negative-cache entry for the key."""
+        self._last_ok[path] = time.time()
         with self._breaker_lock:
             self._breaker.pop(path, None)
         if key is not None:
@@ -739,6 +752,60 @@ class ApiSportsClient:
                 return False
             return st.get("fail_kind") == "ratelimit" \
                 and time.time() - st.get("fail_at", 0.0) < within_s
+
+    # -- safeguard read-outs (Dec 22, 2026) -----------------------
+    # Read-only views over the state above, for the /admin/health
+    # endpoint. None of them spends a request, takes a lock for
+    # longer than a dict read, or mutates anything: health must
+    # never become a load on the thing it watches.
+
+    def last_ok_age(self, path, now=None):
+        """Seconds since this path's last SUCCESSFUL vendor
+        fetch, or None when this process has never landed one."""
+        at = self._last_ok.get(path)
+        if at is None:
+            return None
+        return (time.time() if now is None else now) - at
+
+    def breaker_state(self, path, now=None):
+        """The path's circuit-breaker state as plain data:
+        whether it is open (and for how much longer), the
+        current failure streak, and the last failure's kind and
+        age. A path with no recorded failures reads as closed
+        with a zero streak."""
+        now = time.time() if now is None else now
+        with self._breaker_lock:
+            st = self._breaker.get(path)
+            if not st:
+                return {"open": False, "seconds_left": 0.0,
+                        "streak": 0, "fail_kind": None,
+                        "fail_age_s": None}
+            left = max(0.0, st.get("open_until", 0.0) - now)
+            fail_at = st.get("fail_at") or 0.0
+            return {"open": left > 0, "seconds_left": left,
+                    "streak": st.get("streak", 0),
+                    "fail_kind": st.get("fail_kind"),
+                    "fail_age_s": (now - fail_at) if fail_at
+                    else None}
+
+    def entry_state(self, path, params=None):
+        """The cache entry behind one exact ask, as plain data:
+        {"stale": bool, "age_s": float} — stale when the entry's
+        freshness window has passed (it is last-good data being
+        served under the degraded-mode rule), age_s the seconds
+        since the vendor answer was stored. None when this ask
+        has no entry at all. Lets a caller that just received
+        data say honestly how old it is."""
+        params = {k: v for k, v in (params or {}).items()
+                  if v is not None}
+        key = (path, tuple(sorted(params.items())))
+        with _LOCK:
+            hit = self._cache.get(key)
+            stored = self._stored_at.get(key)
+        if hit is None or stored is None:
+            return None
+        now = time.time()
+        return {"stale": hit[0] <= now, "age_s": now - stored}
 
     def _log_bad_id(self, path, name, value):
         """Loud, throttled refusal of a non-numeric id param
@@ -853,7 +920,13 @@ class ApiSportsClient:
                     # it spend the day (see _refund_undelivered).
                     self._refund_undelivered()
                 self._note_failure(path, key, neg_ttl, kind)
-                return None
+                # Degraded mode (Dec 22, 2026 safeguards): a
+                # failed fetch serves the last-good entry when
+                # one exists — the same stale answer the breaker
+                # and budget refusals above already give. The
+                # entry's age stays readable via entry_state(),
+                # so callers can label it honestly.
+                return hit[1] if hit else None
             errors = payload.get("errors") if isinstance(payload, dict) else None
             if errors:
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
@@ -863,19 +936,20 @@ class ApiSportsClient:
                     path, key, neg_ttl,
                     "ratelimit" if _errors_ratelimit(errors)
                     else "errors")
-                return None
+                return hit[1] if hit else None  # stale, see above
             response = payload.get("response") if isinstance(payload, dict) else None
             if not isinstance(response, list):
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                       f"malformed envelope — request #{count} today",
                       flush=True)
                 self._note_failure(path, key, neg_ttl, "errors")
-                return None
+                return hit[1] if hit else None  # stale, see above
             print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                   f"{params or ''} — request #{count} today", flush=True)
             self._note_success(path, key)
             with _LOCK:
                 self._cache[key] = (now + ttl, response)
+                self._stored_at[key] = time.time()
             return response
 
 
