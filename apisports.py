@@ -84,6 +84,7 @@ import collections
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -282,6 +283,23 @@ def build_prop_view(market, stat, line, values, featured=False):
 # HTTP client: TTL cache + daily budget + request log
 # ---------------------------------------------------------------------------
 
+def _undelivered(exc):
+    """True when the exception proves the request never reached
+    the vendor: a DNS failure (the name never resolved — nothing
+    was sent) or a refused connection (nothing was listening —
+    nothing was received). An HTTP error is the vendor ANSWERING
+    (it saw the request, and its own counter bills it), and a
+    timeout or a reset can follow a delivered request, so both
+    of those keep their count — the refund in get() is only for
+    requests that provably never left."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if not isinstance(exc, urllib.error.URLError):
+        return False
+    return isinstance(exc.reason,
+                      (socket.gaierror, ConnectionRefusedError))
+
+
 class ApiSportsClient:
     """Thin GET client for one API-Sports host.
 
@@ -318,6 +336,8 @@ class ApiSportsClient:
         self._budget_loaded = False  # durable count read this process
         self._budget_saved = 0       # count last written to the store
         self._budget_save_at = 0.0   # epoch of the last store write
+        self._refund_log_at = 0.0    # epoch of the last refund log
+                                     # (see _refund_undelivered)
         self._key_locks = {}  # cache key -> Lock serializing twin fetches
         # Rolling-window pacing state (see PACE_RATE_PER_MIN
         # above): the monotonic start times of this client's
@@ -381,6 +401,50 @@ class ApiSportsClient:
             if data.get("day") != self._budget_day():
                 return
             stored = int(data.get("count") or 0)
+            if stored > self.daily_budget:
+                # Dec 22, 2026 (diagnosis 2): a stored count
+                # ABOVE this client's daily budget is one our
+                # own spends can never produce — get() hard-
+                # stops AT the budget — so the row is corrupt
+                # or foreign (an older build's accounting, a
+                # stray writer on the shared table). Adopting
+                # it would brick the client for the whole
+                # vendor day on a number the vendor's own
+                # counter contradicts (Dec 22: the vendor
+                # showed 4,767 basketball requests while the
+                # app-side count stood in the tens of
+                # thousands and the props board sat empty).
+                # oddsapi's counters carry this exact
+                # hardening from the morning fix; adopt the
+                # same pattern here: say so LOUD, restart the
+                # count at zero, and run this process under
+                # halved caps, so a bad row can cost at most
+                # half a day — never the whole board. The next
+                # budget save overwrites the row with the real
+                # count, so the store heals behind us.
+                print(f"[aobe-stats] PROPS SUPPLY SILENT RISK: "
+                      f"durable budget count for {self.name} "
+                      f"is corrupt ({stored} > daily budget "
+                      f"{self.daily_budget}); resetting to 0 "
+                      f"under halved caps for this process",
+                      flush=True)
+                self.daily_budget = max(1, self.daily_budget // 2)
+                if self.warm_ceiling is not None:
+                    self.warm_ceiling = max(
+                        1, self.warm_ceiling // 2)
+                stored = 0
+            elif stored:
+                # The fold is the one production fact the Dec
+                # 22 diagnoses had to take on faith (the
+                # guard-store row could not be read from the
+                # build environment). Put it in the log by
+                # default — this load runs once per process,
+                # so the line costs nothing and the next
+                # incident starts from evidence.
+                print(f"[aobe-stats] api-sports {self.name}: "
+                      f"durable budget count folded: {stored} "
+                      f"for {self._budget_day()} (daily budget "
+                      f"{self.daily_budget})", flush=True)
             with _LOCK:
                 today = self._budget_day()
                 if stored > self._counts.get(today, 0):
@@ -435,6 +499,45 @@ class ApiSportsClient:
 
     def requests_today(self):
         return self._counts.get(self._budget_day(), 0)
+
+    def _refund_undelivered(self):
+        """Give back one daily-budget count for a request that
+        provably never reached the vendor (see _undelivered).
+
+        Dec 22, 2026 (diagnosis 2): get() has always counted a
+        request BEFORE the fetch, and the count is mirrored
+        into the durable store — so a stretch of DNS/connection
+        failures (a host or egress outage) burned the vendor
+        day's budget on requests the vendor never saw, and the
+        durable fold then kept the warm gate — and eventually
+        the budget itself — closed for the rest of the day
+        while the vendor's own counter sat nearly idle (Dec
+        22: vendor 4,767 basketball requests against an
+        app-side count in the tens of thousands, the props
+        board empty all day). The refund reconciles the app's
+        accounting to the vendor's: our count can no longer
+        outrun what the vendor can have seen by more than the
+        requests in flight. The failure still feeds the
+        circuit breaker (_note_failure runs exactly as before)
+        — a dead path must stop being re-bought; only the
+        budget is made whole."""
+        with _LOCK:
+            today = self._budget_day()
+            current = self._counts.get(today, 0)
+            if current > 0:
+                self._counts[today] = current - 1
+        # The durable mirror now overstates the day; force the
+        # next get() to re-save promptly instead of waiting out
+        # the throttle, so a restart cannot fold the phantom
+        # back in.
+        self._budget_save_at = 0.0
+        now = time.time()
+        if now - self._refund_log_at >= 300:
+            self._refund_log_at = now
+            print(f"[aobe-stats] api-sports {self.name}: "
+                  f"undelivered request refunded — the daily "
+                  f"count tracks requests the vendor saw, "
+                  f"not attempts that never left", flush=True)
 
     def _pace_wait(self):
         """Take a start slot in this client's rolling window,
@@ -592,6 +695,10 @@ class ApiSportsClient:
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                       f"failed ({exc.__class__.__name__}) — request "
                       f"#{count} today", flush=True)
+                if _undelivered(exc):
+                    # The vendor never saw this one; do not let
+                    # it spend the day (see _refund_undelivered).
+                    self._refund_undelivered()
                 self._note_failure(path, key, neg_ttl)
                 return None
             errors = payload.get("errors") if isinstance(payload, dict) else None
