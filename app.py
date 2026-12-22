@@ -942,6 +942,46 @@ def _odds_diag_game(client, game):
     return rec
 
 
+def _stats_diag_probe(sub, game):
+    """One read-only probe of the game page's team-stats path
+    (Dec 22, 2026 — the empty "numbers that matter" diagnosis).
+
+    Runs the provider's OWN _fetch_stats for one live/final game,
+    exactly as _enrich does, and reports whether the glance grid
+    would have data. It rides the app's client (cache, budget,
+    pacing and breaker all apply), so a cold probe costs the same
+    budgeted requests a game-page view would. When it lands
+    nothing, the client log line for the underlying
+    /games/statistics/teams call — which since diagnosis 3 quotes
+    the vendor's refusal envelope verbatim — names the reason;
+    read the Render log line written at the probe's moment."""
+    rec = {"game_id": game.get("id"),
+           "matchup": f"{game.get('away', '?')} @ {game.get('home', '?')}",
+           "status": game.get("status")}
+    meta = (getattr(sub, "_meta", None) or {}).get(game.get("id"))
+    if meta is None:
+        rec["stats_landed"] = False
+        rec["reason"] = "no feed meta for this game in this process"
+        return rec
+    try:
+        stats = sub._fetch_stats(game, meta)
+    except Exception as exc:  # a probe must never 500 the admin page
+        rec["stats_landed"] = False
+        rec["reason"] = f"probe raised {exc.__class__.__name__}"
+        return rec
+    if not stats:
+        rec["stats_landed"] = False
+        rec["reason"] = ("fetch returned nothing — vendor refusal, "
+                         "empty answer, or unmappable payload; the "
+                         "client log line for the "
+                         "/games/statistics/teams call at this "
+                         "moment names which")
+        return rec
+    rec["stats_landed"] = True
+    rec["labels"] = sorted((stats.get("away") or {}).keys())
+    return rec
+
+
 def _odds_diag_merge(records):
     """One league's markets across its sampled games: totals,
     in how many sampled games each market appeared, examples."""
@@ -1008,11 +1048,23 @@ def admin_odds_markets():
             if client is not None:
                 for g in ranked[:per_league]:
                     records.append(_odds_diag_game(client, g))
+            # Game-page team-stats probe (Dec 22, 2026): one
+            # live/final game per league through the provider's
+            # own _fetch_stats — the exact call whose result the
+            # "numbers that matter" grid renders. Upcoming games
+            # are skipped: their season-rates path fans out to
+            # many calls, too heavy for a read-only probe.
+            probe = None
+            for g in ranked:
+                if g.get("status") in ("live", "final"):
+                    probe = _stats_diag_probe(sub, g)
+                    break
             leagues[league] = {
                 "games_on_slate": len(by_league[league]),
                 "games_sampled": len(records),
                 "markets_all_sampled_games": _odds_diag_merge(records),
                 "games": records,
+                "team_stats_probe": probe,
             }
         entry["leagues"] = leagues
         sports[sport] = entry
