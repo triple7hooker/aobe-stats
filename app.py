@@ -33,6 +33,7 @@ from flask import (Flask, abort, jsonify, make_response, redirect,
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import apisports
+import oddsapi
 import ufc_profiles
 from provider import get_provider, season_scoring
 
@@ -1156,7 +1157,13 @@ def _bb_setting_get(key):
 # REAL board, never sample data.
 # ---------------------------------------------------------------------------
 
-_BOARD_SNAP_MAX_AGE = {"games": 900.0, "props": 1800.0, "edge": 7200.0}
+# Dec 22, 2026: the props window widens 1800s -> 7200s (the
+# owner's standing call). At 30 minutes the snapshot aged out
+# mid-stall and the page went bare while the supply layer was
+# silently dead; two hours of last-real-board cover matches
+# the Edge board's window and gives the supply watchdog below
+# room to heal the feed before a visitor ever sees bare.
+_BOARD_SNAP_MAX_AGE = {"games": 900.0, "props": 7200.0, "edge": 7200.0}
 _board_snap_saved_at = {"at": 0.0}
 
 
@@ -1217,6 +1224,93 @@ def _board_snap_persist():
             _board_snap_save("edge", rows)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Props supply watchdog (Dec 22, 2026 — the permanent fix for
+# the silent /props outages of Dec 20 and Dec 22). The keeper
+# already persists board snapshots and the request path already
+# logs an empty board; what was missing is a step that NOTICES
+# the pattern — prop games due, fetches due, the served board
+# (live board + durable snapshot) still empty past the snapshot
+# window — and forces the supply to try again, loudly, instead
+# of waiting for a human to find a bare page. Forcing goes
+# through oddsapi.maybe_refresh(force=True): it skips only the
+# cadence / attempt throttles that can latch a stall, never
+# the vendor budget caps, so a watchdog pass can spend at most
+# a handful of requests inside the same daily allowance.
+# ---------------------------------------------------------------------------
+
+_PROPS_WATCHDOG_FORCE_S = 1800.0   # at most one forced pass / 30 min
+_PROPS_WATCHDOG_GAMES = 4          # games per forced pass
+_props_watchdog = {"empty_since": None, "force_at": 0.0}
+
+
+def _props_due_games(now=None):
+    """NBA/NFL games whose prop lines should exist right now —
+    inside oddsapi's own fetch window (starts within a day, not
+    past the post-start dead-line). Mirrors maybe_refresh's
+    gates; the refresh itself re-checks them all anyway."""
+    now = time.time() if now is None else now
+    due = []
+    try:
+        games = provider.todays_games()
+    except Exception:
+        return due
+    for g in games or []:
+        if g.get("league") not in oddsapi.LEAGUES:
+            continue
+        start = g.get("start_ts")
+        if not start:
+            continue
+        start = float(start)
+        if start - now > oddsapi.WINDOW_S:
+            continue
+        if now > start + oddsapi.AFTER_START_S:
+            continue
+        due.append(g)
+    return due
+
+
+def _props_supply_watchdog(now=None):
+    """One watchdog pass (keeper step). Returns True when a
+    forced refresh was attempted. State lives in
+    _props_watchdog; tests drive it with explicit `now`."""
+    now = time.time() if now is None else now
+    try:
+        entries = provider.props_board(40)
+    except Exception:
+        entries = []
+    if not entries:
+        entries = _board_snap_load("props") or []
+    if entries:
+        _props_watchdog["empty_since"] = None
+        return False
+    due = _props_due_games(now)
+    if not due:
+        _props_watchdog["empty_since"] = None
+        return False
+    if _props_watchdog["empty_since"] is None:
+        _props_watchdog["empty_since"] = now
+        return False
+    empty_for = now - _props_watchdog["empty_since"]
+    if empty_for < _BOARD_SNAP_MAX_AGE.get("props", 7200.0):
+        return False
+    if now - _props_watchdog["force_at"] < _PROPS_WATCHDOG_FORCE_S:
+        return False
+    _props_watchdog["force_at"] = now
+    print(f"[aobe-stats] PROPS SUPPLY SILENT: props board "
+          f"empty for {int(empty_for)}s with {len(due)} prop "
+          f"game(s) due; forcing refresh", flush=True)
+    for game in due[:_PROPS_WATCHDOG_GAMES]:
+        try:
+            oddsapi.maybe_refresh(game, force=True)
+        except Exception as exc:
+            print(f"[aobe-stats] PROPS SUPPLY SILENT: forced "
+                  f"refresh raised for game {game.get('id')} "
+                  f"({exc.__class__.__name__}: {exc})",
+                  flush=True)
+    return True
 
 
 def _seed_edge_cache():
@@ -7664,6 +7758,14 @@ def _keeper_tick():
         # Dial-in item 1: keep the durable board snapshots fresh so
         # a restart never empties the boards.
         _board_snap_persist()
+    except Exception:
+        pass
+    try:
+        # Dec 22, 2026: the props supply watchdog — if the board
+        # stays empty past its snapshot window while prop
+        # fetches are due, force a refresh and log it loudly
+        # (see _props_supply_watchdog).
+        _props_supply_watchdog()
     except Exception:
         pass
 

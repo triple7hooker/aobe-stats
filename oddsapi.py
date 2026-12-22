@@ -85,6 +85,23 @@ are handled explicitly:
   API path keeps its own monthly credit counter and 450 cap,
   unchanged.
 
+SUPPLY PERMANENT FIX (Dec 22, 2026): twice (Dec 20, Dec 22)
+the prop supply went silent for hours in a fresh process while
+the vendor was healthy — every seam in this layer failed
+quietly: store reads/writes swallowed their exceptions,
+counter loads latched onto failed or corrupt reads for the
+life of the process, a malformed durable row raised into a
+caller that swallowed it, and no refusal logged anything. The
+rules now: store failures are logged (PROPS SUPPLY SILENT
+RISK) and latch a cooldown that leaves the in-memory mirrors
+in charge; counter loads retry after a failed read and reset
+loudly to a conservative count under a halved cap when the
+stored count is corrupt; refresh refusals on the failure paths
+log (throttled); and app.py's keeper carries a supply
+watchdog that forces a refresh — inside the same budget caps
+— when the board stays empty past its snapshot window while
+fetches are due.
+
 Nothing here ever derives a line from a player's averages or
 invents one: a line exists only because a bookmaker published
 it in a payload we fetched.
@@ -151,8 +168,62 @@ _LOCK = threading.Lock()
 _events_cache = {}  # sport key -> (expires epoch, [event, ...])
 _props_mem = {}     # our game id -> durable row dict (mirror)
 _attempts = {}      # our game id -> epoch of last failed attempt
-_credits_mem = {"month": None, "credits": 0, "loaded": False}
-_pl_mem = {"day": None, "requests": 0, "loaded": False}
+_credits_mem = {"month": None, "credits": 0, "loaded": False,
+                "retry_at": 0.0, "cap_override": None}
+_pl_mem = {"day": None, "requests": 0, "loaded": False,
+           "retry_at": 0.0, "cap_override": None}
+
+# Dec 22, 2026 (props supply permanent fix): the durable store
+# used to fail in TOTAL silence — _store_read / _store_write
+# swallowed every exception and returned None / False, so a
+# broken libsql store was indistinguishable from an empty one,
+# and a counter load that latched onto a failed or corrupt read
+# could zero the supply for the life of a process with nothing
+# in the log (the Dec 20 second outage, and Dec 22: /props empty
+# from 02:43 onward after the deploy restart, vendor healthy).
+# Now a store failure is LOUD (throttled to one line per
+# cooldown) and latches a cooldown during which the store is not
+# touched at all and the in-memory mirrors are in charge: the
+# supply fails OPEN toward fetching inside the vendor's real
+# caps instead of failing shut.
+STORE_RETRY_S = 300        # store-failure cooldown (cf. apisports)
+_store_health = {"down_until": 0.0, "logged_at": 0.0, "fails": 0}
+_supply_log_at = {}        # game id -> epoch of last supply log
+
+
+def _store_down(now=None):
+    now = time.time() if now is None else now
+    return now < _store_health["down_until"]
+
+
+def _store_failed(where, exc, now=None):
+    """Record a durable-store failure: latch the cooldown and
+    say so in the log (throttled). Never raises."""
+    now = time.time() if now is None else now
+    _store_health["fails"] += 1
+    _store_health["down_until"] = now + STORE_RETRY_S
+    if now - _store_health["logged_at"] >= STORE_RETRY_S:
+        _store_health["logged_at"] = now
+        print(f"[aobe-stats] PROPS SUPPLY SILENT RISK: durable "
+              f"store {where} failed ({exc.__class__.__name__}: "
+              f"{exc}); in-memory state is in charge for the "
+              f"next {STORE_RETRY_S}s", flush=True)
+
+
+def _store_ok():
+    _store_health["fails"] = 0
+    _store_health["down_until"] = 0.0
+
+
+def _supply_log(game_id, msg, now=None):
+    """A loud supply-path log line, throttled per game so a
+    persistent failure stays on the record without flooding it."""
+    now = time.time() if now is None else now
+    if now - _supply_log_at.get(game_id, 0) < ATTEMPT_RETRY_S:
+        return
+    _supply_log_at[game_id] = now
+    print(f"[aobe-stats] PROPS SUPPLY SILENT RISK: {msg}",
+          flush=True)
 
 
 def _odds_api_key():
@@ -198,6 +269,8 @@ def enabled():
 def _store_read(api, game_id):
     if not apisports._guard_store_configured():
         return None
+    if _store_down():
+        return None  # cooldown: memory is in charge (see above)
     conn = None
     try:
         conn = apisports._guard_connect()
@@ -208,11 +281,13 @@ def _store_read(api, game_id):
             "SELECT payload FROM guard_state "
             "WHERE api = ? AND game_id = ?",
             (api, str(game_id))).fetchone()
+        _store_ok()
         if not row:
             return None
         data = json.loads(row[0])
         return data if isinstance(data, dict) else None
-    except Exception:
+    except Exception as exc:
+        _store_failed("read", exc)
         return None
     finally:
         if conn is not None:
@@ -225,6 +300,8 @@ def _store_read(api, game_id):
 def _store_write(api, game_id, payload):
     if not apisports._guard_store_configured():
         return False
+    if _store_down():
+        return False  # cooldown: memory is in charge (see above)
     conn = None
     try:
         conn = apisports._guard_connect()
@@ -236,8 +313,10 @@ def _store_write(api, game_id, payload):
             "(api, game_id, payload, updated_at) VALUES (?, ?, ?, ?)",
             (api, str(game_id), json.dumps(payload), time.time()))
         conn.commit()
+        _store_ok()
         return True
-    except Exception:
+    except Exception as exc:
+        _store_failed("write", exc)
         return False
     finally:
         if conn is not None:
@@ -263,22 +342,53 @@ def _credits_load(now=None):
     process (the max — another incarnation may have spent more).
     A stored row for the current month is rewritten untouched,
     which refreshes its updated_at so the guard store's 24-hour
-    prune never eats the counter mid-month."""
+    prune never eats the counter mid-month.
+
+    Dec 22, 2026: the load no longer latches on a FAILED read —
+    it used to mark itself loaded before reading, so one
+    transient store failure at process start froze the counter
+    for the life of the process. A failed read now leaves the
+    in-memory count in charge and retries after the store
+    cooldown. And a stored count that cannot be a real count
+    (unparseable, negative, or above the cap our own spends can
+    never cross) is corruption: it is logged loudly and reset
+    to a conservative in-memory count under a halved cap for
+    the rest of the process, instead of reading as "budget
+    spent" and zeroing the supply all month."""
     if _credits_mem["loaded"]:
         return
-    _credits_mem["loaded"] = True
+    now = time.time() if now is None else now
+    if now < _credits_mem["retry_at"]:
+        return
     month = _month_key(now)
     _credits_mem["month"] = month
     stored = _store_read(_CREDITS_API, "credits-" + month)
-    if stored is not None:
-        try:
-            count = int(stored.get("credits") or 0)
-        except (TypeError, ValueError):
-            count = 0
-        if count > _credits_mem["credits"]:
-            _credits_mem["credits"] = count
-        _store_write(_CREDITS_API, "credits-" + month,
-                     {"month": month, "credits": _credits_mem["credits"]})
+    if stored is None:
+        if _store_down(now):
+            _credits_mem["retry_at"] = _store_health["down_until"]
+            return  # read failed (logged); memory is in charge
+        _credits_mem["loaded"] = True  # genuinely no row yet
+        return
+    _credits_mem["loaded"] = True
+    raw = stored.get("credits")
+    try:
+        count = int(raw or 0)
+        sane = 0 <= count <= MONTHLY_CREDIT_CAP
+    except (TypeError, ValueError):
+        count, sane = 0, False
+    if not sane:
+        print(f"[aobe-stats] PROPS SUPPLY SILENT RISK: durable "
+              f"monthly credit counter for {month} is corrupt "
+              f"(credits={raw!r}); resetting to a conservative "
+              f"in-memory count under a halved cap for this "
+              f"process", flush=True)
+        _credits_mem["credits"] = 0
+        _credits_mem["cap_override"] = MONTHLY_CREDIT_CAP // 2
+        return
+    if count > _credits_mem["credits"]:
+        _credits_mem["credits"] = count
+    _store_write(_CREDITS_API, "credits-" + month,
+                 {"month": month, "credits": _credits_mem["credits"]})
 
 
 def credits_used(now=None):
@@ -295,15 +405,18 @@ def _credits_spend(cost, now=None):
     whether or not it answered. Returns False (and spends
     nothing) when the spend would cross MONTHLY_CREDIT_CAP."""
     month = _month_key(now)
+    cap = _credits_mem["cap_override"] or MONTHLY_CREDIT_CAP
     with _LOCK:
         _credits_load(now)
         if _credits_mem["month"] != month:
             _credits_mem["month"] = month
             _credits_mem["credits"] = 0
-        if _credits_mem["credits"] + cost > MONTHLY_CREDIT_CAP:
+            _credits_mem["cap_override"] = None
+            cap = MONTHLY_CREDIT_CAP
+        if _credits_mem["credits"] + cost > cap:
             print(f"[aobe-stats] odds-api: monthly credit cap "
                   f"reached ({_credits_mem['credits']}/"
-                  f"{MONTHLY_CREDIT_CAP}); no calls until next "
+                  f"{cap}); no calls until next "
                   f"month", flush=True)
             return False
         _credits_mem["credits"] += cost
@@ -332,22 +445,46 @@ def _pl_load(now=None):
     process (the max — another incarnation may have spent
     more). Mirrors _credits_load, including the untouched
     rewrite that keeps the guard store's prune from eating
-    the counter mid-day."""
+    the counter mid-day — and its Dec 22, 2026 hardening: no
+    latching on a failed read, and a corrupt stored count
+    (unparseable, negative, or above the cap our own spends
+    can never cross) resets loudly to a conservative
+    in-memory count under a halved cap instead of reading
+    as a spent day."""
     if _pl_mem["loaded"]:
         return
-    _pl_mem["loaded"] = True
+    now = time.time() if now is None else now
+    if now < _pl_mem["retry_at"]:
+        return
     day = _day_key(now)
     _pl_mem["day"] = day
     stored = _store_read(_PROPLINE_API, "requests-" + day)
-    if stored is not None:
-        try:
-            count = int(stored.get("requests") or 0)
-        except (TypeError, ValueError):
-            count = 0
-        if count > _pl_mem["requests"]:
-            _pl_mem["requests"] = count
-        _store_write(_PROPLINE_API, "requests-" + day,
-                     {"day": day, "requests": _pl_mem["requests"]})
+    if stored is None:
+        if _store_down(now):
+            _pl_mem["retry_at"] = _store_health["down_until"]
+            return  # read failed (logged); memory is in charge
+        _pl_mem["loaded"] = True  # genuinely no row yet today
+        return
+    _pl_mem["loaded"] = True
+    raw = stored.get("requests")
+    try:
+        count = int(raw or 0)
+        sane = 0 <= count <= PROPLINE_DAILY_REQUEST_CAP
+    except (TypeError, ValueError):
+        count, sane = 0, False
+    if not sane:
+        print(f"[aobe-stats] PROPS SUPPLY SILENT RISK: durable "
+              f"daily counter for {day} is corrupt (requests="
+              f"{raw!r}); resetting to a conservative in-memory "
+              f"count under a halved cap for this process",
+              flush=True)
+        _pl_mem["requests"] = 0
+        _pl_mem["cap_override"] = PROPLINE_DAILY_REQUEST_CAP // 2
+        return
+    if count > _pl_mem["requests"]:
+        _pl_mem["requests"] = count
+    _store_write(_PROPLINE_API, "requests-" + day,
+                 {"day": day, "requests": _pl_mem["requests"]})
 
 
 def propline_requests_used(now=None):
@@ -365,15 +502,18 @@ def _pl_spend(cost=1, now=None):
     nothing) when the spend would cross
     PROPLINE_DAILY_REQUEST_CAP."""
     day = _day_key(now)
+    cap = _pl_mem["cap_override"] or PROPLINE_DAILY_REQUEST_CAP
     with _LOCK:
         _pl_load(now)
         if _pl_mem["day"] != day:
             _pl_mem["day"] = day
             _pl_mem["requests"] = 0
-        if _pl_mem["requests"] + cost > PROPLINE_DAILY_REQUEST_CAP:
+            _pl_mem["cap_override"] = None
+            cap = PROPLINE_DAILY_REQUEST_CAP
+        if _pl_mem["requests"] + cost > cap:
             print(f"[aobe-stats] propline: daily request cap "
                   f"reached ({_pl_mem['requests']}/"
-                  f"{PROPLINE_DAILY_REQUEST_CAP}); no calls "
+                  f"{cap}); no calls "
                   f"until tomorrow", flush=True)
             return False
         _pl_mem["requests"] += cost
@@ -701,10 +841,19 @@ def merge_props(prop_lines, game):
 # itself: dormancy, league, start window, cadence, credit cap.
 # ---------------------------------------------------------------------------
 
-def maybe_refresh(game, now=None):
+def maybe_refresh(game, now=None, force=False):
     """Fetch (or don't) fresh prop lines for one of our games.
     Returns True when an event-odds call was made and parsed.
-    All the reasons to NOT call return False quietly."""
+    All the reasons to NOT call return False.
+
+    Dec 22, 2026: the failure reasons are no longer quiet — a
+    failed events fetch, a missing match and a failed odds
+    fetch each leave a throttled PROPS SUPPLY line in the log
+    (their silence is what let the Dec 20/22 outages run for
+    hours unnoticed). force=True (the app.py supply watchdog)
+    skips the cadence and attempt throttles that can latch a
+    stall; it NEVER skips dormancy, the league/window gates,
+    or the vendor budget caps."""
     if not enabled() or not game:
         return False
     spec = LEAGUES.get(game.get("league") or "")
@@ -727,19 +876,42 @@ def maybe_refresh(game, now=None):
     # every REFRESH_FAR_S (8h). Worst-case burn ~16-20
     # credits/game instead of ~48.
     cadence = REFRESH_S if start - now <= REFRESH_NEAR_S else REFRESH_FAR_S
-    if row and row.get("fetched_at") \
-            and now - float(row["fetched_at"]) < cadence:
+    fetched_at = None
+    if row and row.get("fetched_at") is not None:
+        try:
+            fetched_at = float(row["fetched_at"])
+        except (TypeError, ValueError):
+            # Dec 22, 2026: a malformed durable row used to
+            # raise ValueError right here; the warmer swallowed
+            # it and the game never refreshed again. Treat the
+            # row as never fetched and say so.
+            _supply_log(game_id,
+                        f"malformed durable props row for game "
+                        f"{game_id} (fetched_at="
+                        f"{row.get('fetched_at')!r}); treating "
+                        f"it as never fetched", now)
+    if not force and fetched_at \
+            and now - fetched_at < cadence:
         return False  # refreshed inside the cadence window
     with _LOCK:
         last_try = _attempts.get(game_id, 0)
-    if now - last_try < ATTEMPT_RETRY_S:
+    if not force and now - last_try < ATTEMPT_RETRY_S:
         return False  # a recent attempt failed or found no match
     events = _events(sport_key, now)
     if events is None:
+        _supply_log(game_id,
+                    f"events fetch failed for {sport_key}; "
+                    f"game {game_id} refresh skipped", now)
         _stamp_attempt(game_id, now)
         return False
     event = match_event(events, game)
     if event is None:
+        _supply_log(game_id,
+                    f"no matching event for game {game_id} "
+                    f"({game.get('league')} "
+                    f"{game.get('away', '?')} @ "
+                    f"{game.get('home', '?')}); refresh skipped",
+                    now)
         _stamp_attempt(game_id, now)
         return False
     if propline_active():
@@ -763,6 +935,9 @@ def maybe_refresh(game, now=None):
     if not isinstance(payload, dict):
         # The credits are spent (the call was issued); the prior
         # cached lines, if any, stay exactly as they were.
+        _supply_log(game_id,
+                    f"event-odds fetch failed for game "
+                    f"{game_id}; keeping prior lines", now)
         _stamp_attempt(game_id, now)
         return False
     lines = parse_event_props(payload, market_map)
@@ -780,7 +955,7 @@ def maybe_refresh(game, now=None):
         vendor = "propline"
         budget = (f"{cost} request, "
                   f"{propline_requests_used(now)}/"
-                  f"{PROPLINE_DAILY_REQUEST_CAP} today")
+                  f"{_pl_mem['cap_override'] or PROPLINE_DAILY_REQUEST_CAP} today")
     else:
         vendor = "odds-api"
         budget = (f"{cost} credits, "
@@ -808,6 +983,11 @@ def _reset_memory():
         _props_mem.clear()
         _attempts.clear()
         _credits_mem.update({"month": None, "credits": 0,
-                             "loaded": False})
+                             "loaded": False, "retry_at": 0.0,
+                             "cap_override": None})
         _pl_mem.update({"day": None, "requests": 0,
-                        "loaded": False})
+                        "loaded": False, "retry_at": 0.0,
+                        "cap_override": None})
+        _store_health.update({"down_until": 0.0, "logged_at": 0.0,
+                              "fails": 0})
+        _supply_log_at.clear()

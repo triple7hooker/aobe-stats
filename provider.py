@@ -2155,6 +2155,19 @@ class RealProviderMixin:
     # out the full cadence mark (Dec 16, 2026).
     WARM_RETRY_S = 150
 
+    # Dec 22, 2026 (props supply permanent fix): per-game
+    # throttle stamps for the supply-raise log below.
+    _supply_raise_at = {}
+
+    def _log_supply_raise(self, game_id, exc):
+        now = time.time()
+        if now - self._supply_raise_at.get(game_id, 0) < 1800:
+            return
+        self._supply_raise_at[game_id] = now
+        print(f"[aobe-stats] PROPS SUPPLY SILENT RISK: prop "
+              f"refresh raised for game {game_id} "
+              f"({exc.__class__.__name__}: {exc})", flush=True)
+
     def _warm_worker(self, game_ids):
         try:
             for gid in game_ids:
@@ -2180,8 +2193,16 @@ class RealProviderMixin:
                     if warm_game is not None:
                         try:
                             oddsapi.maybe_refresh(warm_game)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            # Dec 22, 2026 (props supply
+                            # permanent fix): a raising supply
+                            # path used to die right here,
+                            # silently, every warm cycle — this
+                            # blanket swallow is how the Dec
+                            # 20/22 /props outages stayed
+                            # invisible for hours. Log it,
+                            # throttled per game.
+                            self._log_supply_raise(gid, exc)
                     # The props build goes FIRST (Dec 16, 2026):
                     # /props reads only the player caches, and
                     # when it waited behind the enrichment, the
