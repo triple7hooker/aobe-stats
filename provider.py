@@ -2062,6 +2062,44 @@ class RealProviderMixin:
                 pass
         return True
 
+    def _warm_budget_blocker(self):
+        """(client name, requests today, warm ceiling) for the
+        first client at or over its warm ceiling, or None when
+        every client has warm headroom. The naming twin of
+        _warm_budget_ok: that one answers the warmer's yes/no,
+        this one says WHO is over, so the refusal can be
+        logged (Dec 22, 2026 diagnosis — see _maybe_warm_live)."""
+        for name, client in (getattr(self, "_clients", None)
+                             or {}).items():
+            try:
+                ceiling = getattr(client, "warm_ceiling", None)
+                if ceiling is None:
+                    ceiling = self.WARM_BUDGET_CEILING
+                used = client.requests_today()
+                if used >= ceiling:
+                    return (name, used, ceiling)
+            except Exception:
+                pass
+        return None
+
+    # Dec 22, 2026 (diagnosis): per-client throttle stamps
+    # for the warm-gate log below.
+    _warm_gate_log_at = {}
+
+    def _log_warm_gate(self, blocker):
+        name, used, ceiling = blocker
+        now = time.time()
+        if now - self._warm_gate_log_at.get(name, 0) < 1800:
+            return
+        self._warm_gate_log_at[name] = now
+        print(f"[aobe-stats] PROPS SUPPLY SILENT RISK: warmer "
+              f"paused — API-Sports client {name} is at "
+              f"{used}/{ceiling} warm requests for the vendor "
+              f"day, so prop refreshes and player builds are "
+              f"not running; the props board can only refill "
+              f"when the vendor day rolls over (00:00 UTC) or "
+              f"the ceiling moves", flush=True)
+
     def _maybe_warm_live(self):
         """Build the game-page detail layers (enrichment, props,
         pre-game windows) for the day's games on a background
@@ -2078,7 +2116,23 @@ class RealProviderMixin:
             return
         if os.environ.get("AOBE_WARM_LIVE") != "1":
             return
-        if not self._warm_budget_ok():
+        blocker = self._warm_budget_blocker()
+        if blocker is not None:
+            # Dec 22, 2026 (diagnosis): this refusal used to
+            # be silent, and because the count behind it is
+            # DURABLE (apisports._budget_load folds the stored
+            # count into every new process) it outlives
+            # restarts — the warmer, the ONLY caller of
+            # oddsapi.maybe_refresh, could be off for the rest
+            # of the vendor day while the slate, home and Edge
+            # stayed healthy under the higher daily budget,
+            # and nothing anywhere said so. That is the exact
+            # shape of the Dec 22 outage: fetches at 08:03,
+            # then zero attempts and zero supply lines after
+            # the 08:30 restart. The gate still gates — the
+            # ceiling is real money discipline — but now it
+            # says so, throttled, with the count.
+            self._log_warm_gate(blocker)
             return
         now = time.time()
         live = [g for g in (self._slate or [])

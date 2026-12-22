@@ -1243,7 +1243,62 @@ def _board_snap_persist():
 
 _PROPS_WATCHDOG_FORCE_S = 1800.0   # at most one forced pass / 30 min
 _PROPS_WATCHDOG_GAMES = 4          # games per forced pass
-_props_watchdog = {"empty_since": None, "force_at": 0.0}
+_props_watchdog = {"empty_since": None, "force_at": 0.0,
+                   "loaded": False}
+
+# Dec 22, 2026 (diagnosis of the post-fix outage): the empty
+# clock used to live only in this process's memory, so the
+# 08:30 deploy restart re-blinded the watchdog for a full
+# 7200s while the board had already been empty since 02:43 —
+# it could not have produced a single PROPS SUPPLY line
+# before ~10:31 no matter what the supply layer did. The
+# stamp now persists in the settings store (the same durable
+# home as the board snapshots), so a restart resumes the
+# clock instead of restarting it.
+_PROPS_WATCHDOG_SETTING = "props_watchdog_empty_since"
+_PROPS_WATCHDOG_STAMP_MAX_AGE = 7 * 86400.0
+
+
+def _props_watchdog_clock_load():
+    """The persisted emptiness stamp (epoch), or None."""
+    try:
+        raw = _bb_setting_get(_PROPS_WATCHDOG_SETTING)
+        return float(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _props_watchdog_clock_store(value):
+    try:
+        _bb_setting_set(_PROPS_WATCHDOG_SETTING,
+                        "" if value is None
+                        else repr(float(value)))
+    except Exception:
+        pass
+
+
+def _props_watchdog_set_empty_since(value):
+    """Set the emptiness clock, writing through to the
+    durable store on change only (the keeper ticks every
+    ~20s; a steady state must not write)."""
+    if _props_watchdog["empty_since"] == value:
+        return
+    _props_watchdog["empty_since"] = value
+    _props_watchdog_clock_store(value)
+
+
+def _props_watchdog_hydrate(now):
+    """First pass of the process: fold the persisted stamp
+    into memory, so the emptiness clock survives restarts.
+    A stamp from the future (a test clock, a skewed host) or
+    older than a week is not a live outage — ignore it."""
+    if _props_watchdog["loaded"]:
+        return
+    _props_watchdog["loaded"] = True
+    stored = _props_watchdog_clock_load()
+    if stored is not None and stored <= now \
+            and now - stored <= _PROPS_WATCHDOG_STAMP_MAX_AGE:
+        _props_watchdog["empty_since"] = stored
 
 
 def _props_due_games(now=None):
@@ -1277,6 +1332,7 @@ def _props_supply_watchdog(now=None):
     forced refresh was attempted. State lives in
     _props_watchdog; tests drive it with explicit `now`."""
     now = time.time() if now is None else now
+    _props_watchdog_hydrate(now)
     try:
         entries = provider.props_board(40)
     except Exception:
@@ -1284,14 +1340,14 @@ def _props_supply_watchdog(now=None):
     if not entries:
         entries = _board_snap_load("props") or []
     if entries:
-        _props_watchdog["empty_since"] = None
+        _props_watchdog_set_empty_since(None)
         return False
     due = _props_due_games(now)
     if not due:
-        _props_watchdog["empty_since"] = None
+        _props_watchdog_set_empty_since(None)
         return False
     if _props_watchdog["empty_since"] is None:
-        _props_watchdog["empty_since"] = now
+        _props_watchdog_set_empty_since(now)
         return False
     empty_for = now - _props_watchdog["empty_since"]
     if empty_for < _BOARD_SNAP_MAX_AGE.get("props", 7200.0):
@@ -1310,6 +1366,22 @@ def _props_supply_watchdog(now=None):
                   f"refresh raised for game {game.get('id')} "
                   f"({exc.__class__.__name__}: {exc})",
                   flush=True)
+        # Dec 22, 2026 (diagnosis): a forced refresh only
+        # refills the line cache — the board itself is built
+        # by the player builds, whose only automatic driver
+        # is the warmer, and the warmer can be budget-gated
+        # shut (see provider._maybe_warm_live). Kick the
+        # build for the same game, exactly as the warm
+        # worker does right after its refresh, so a watchdog
+        # pass can actually refill the board instead of
+        # only re-buying lines nobody renders.
+        # players_for_game self-bounds (async build, short
+        # wait) and the vendor client's own daily budget
+        # stays the hard stop underneath it.
+        try:
+            provider.players_for_game(game.get("id"))
+        except Exception:
+            pass
     return True
 
 
