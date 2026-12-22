@@ -55,6 +55,7 @@ import apisports
 import oddsapi
 from apisports import (
     TTL_GAME_STATS,
+    TTL_GAME_STATS_FINAL,
     TTL_INJURIES,
     TTL_LIVE,
     TTL_LIVE_PLAYERS,
@@ -1378,6 +1379,24 @@ def _parallel_map(fn, items):
             _POOL_LOCAL.depth -= 1
 
     return list(_FETCH_POOL.map(run, items))
+
+
+def _twin_refused(client, path):
+    """True when a param-spelling fallback call (the "game" twin
+    of an "id" ask, in the raw box-score / team-stats helpers)
+    would only buy a second refusal: the path's last failure
+    inside the window was the vendor's per-minute rate limit.
+    The twin exists for a wrong param guess on a healthy vendor,
+    whose refusal is a validation error — never a rate limit —
+    so the twin still fires then; under a rate limit it doubles
+    the burn and the breaker strikes at exactly the wrong
+    moment (Dec 22, 2026). Duck-typed stub clients (tests,
+    tooling) may not carry the probe: for them the twin always
+    fires, exactly as before this fix."""
+    try:
+        return bool(client._ratelimited_recently(path))
+    except Exception:
+        return False
 
 
 def _entry_belongs_to_team(entry, teams_row, team_id):
@@ -2921,8 +2940,18 @@ class FootballProvider(RealProviderMixin, SportProvider):
             # grid and the Edge board could never fill before
             # tip-off.)
             return self._fetch_af_season_stats(game, meta)
+        # Dec 22, 2026 (rate-limit fix): a final's team stats can
+        # never change again, so they cache for
+        # TTL_GAME_STATS_FINAL instead of being re-bought all
+        # day; and a refusal is negative-cached for
+        # TTL_PLAYER_FAIL, so while the vendor is refusing, the
+        # enrich cadence serves the honest empty grid from the
+        # failure cache instead of re-buying the refusal.
+        stats_ttl = TTL_GAME_STATS_FINAL \
+            if game["status"] == "final" else TTL_GAME_STATS
         raw = self._af().get("/games/statistics/teams",
-                             {"game": game["id"]}, ttl=TTL_GAME_STATS)
+                             {"game": game["id"]}, ttl=stats_ttl,
+                             neg_ttl=apisports.TTL_PLAYER_FAIL)
         if not raw:
             return None
         if game["status"] == "live":
@@ -2991,7 +3020,8 @@ class FootballProvider(RealProviderMixin, SportProvider):
         client = self._af()
         raw = client.get("/games/statistics/players",
                          {"id": game_id}, ttl=ttl)
-        if raw is None:
+        if raw is None and not _twin_refused(
+                client, "/games/statistics/players"):
             raw = client.get("/games/statistics/players",
                              {"game": game_id}, ttl=ttl)
         return raw
@@ -3907,7 +3937,12 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             # glance grid promises season rates, so aggregate each
             # team's own recent finals instead (see football).
             return self._fetch_bb_season_stats(game, meta)
-        raw = self._bb_game_team_stats_raw(game["id"], TTL_GAME_STATS)
+        # Dec 22, 2026 (rate-limit fix): finals cache for
+        # TTL_GAME_STATS_FINAL, as on the football side — a
+        # final's numbers never change again.
+        stats_ttl = TTL_GAME_STATS_FINAL \
+            if game["status"] == "final" else TTL_GAME_STATS
+        raw = self._bb_game_team_stats_raw(game["id"], stats_ttl)
         if not raw:
             return None
         return apisports.map_bb_team_stats(
@@ -3917,13 +3952,23 @@ class BasketballProvider(RealProviderMixin, SportProvider):
     def _bb_game_team_stats_raw(self, game_id, ttl):
         """Raw /games/statistics/teams response for one game. The
         documented game parameter is "id"; "game" — the odds
-        endpoint's spelling — is tried once on failure."""
+        endpoint's spelling — is tried once on failure. Two
+        Dec 22, 2026 rate-limit guards: a failure is
+        negative-cached for TTL_PLAYER_FAIL (this helper also
+        feeds the upcoming-game season aggregation, which fans
+        out up to 20 of these calls per game), and the twin
+        spelling is skipped when the first call just drew the
+        vendor's rate limit — then it could only buy a second
+        refusal (see _twin_refused)."""
         client = self._bb()
         raw = client.get("/games/statistics/teams",
-                         {"id": game_id}, ttl=ttl)
-        if raw is None:
+                         {"id": game_id}, ttl=ttl,
+                         neg_ttl=apisports.TTL_PLAYER_FAIL)
+        if raw is None and not _twin_refused(
+                client, "/games/statistics/teams"):
             raw = client.get("/games/statistics/teams",
-                             {"game": game_id}, ttl=ttl)
+                             {"game": game_id}, ttl=ttl,
+                             neg_ttl=apisports.TTL_PLAYER_FAIL)
         return raw
 
     def _fetch_bb_season_stats(self, game, meta):
@@ -3994,7 +4039,8 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         client = self._bb()
         raw = client.get("/games/statistics/players",
                          {"id": game_id}, ttl=ttl)
-        if raw is None:
+        if raw is None and not _twin_refused(
+                client, "/games/statistics/players"):
             raw = client.get("/games/statistics/players",
                              {"game": game_id}, ttl=ttl)
         return raw
