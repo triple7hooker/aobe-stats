@@ -4763,6 +4763,16 @@ HOME_AD = """<div class="sponsorbox" data-slot="home-1" style="border-style:soli
 </div>
 """
 
+ETSY_HOUSE_AD = """<div class="sponsorbox" data-slot="etsy-house" style="border-style:solid; border-color:#ffc933; background:#fffdf4;">
+  <p class="sponsorbox-tag">HOUSE AD &mdash; FROM OUR OWN SHOP</p>
+  <p style="margin:0 0 6px;"><a href="https://www.etsy.com/shop/ThegloryshopByPayne" target="_blank" rel="noopener"><img src="{{ url_for('static', filename='etsy-big-game-party-kit.png') }}" alt="Big Game Party Kit" style="width:100%; max-width:520px; display:block; margin:0 auto; border-radius:10px;"></a></p>
+  <p style="margin:0 0 4px; color:#16283f; font-size:22px; font-weight:900;">BIG GAME PARTY KIT &mdash; $7.77</p>
+  <p style="margin:0 0 6px; color:#16283f; font-size:16px;">Bingo, trivia, prediction cards, banner &amp; more &mdash; 34 printable pages for game day.</p>
+  <p style="margin:0 0 12px; color:#44586e; font-size:14px;">More football kits in the shop: bingo, trivia &amp; decor singles from $2.77.</p>
+  <p style="margin:0;"><a href="https://www.etsy.com/shop/ThegloryshopByPayne" target="_blank" rel="noopener" style="background:#ffc933; color:#16283f; font-weight:900; font-size:17px; padding:10px 26px; border-radius:10px; text-decoration:none; display:inline-block;">SHOP ON ETSY</a></p>
+</div>
+"""
+
 HOME = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
@@ -4817,6 +4827,7 @@ HOME = """<!doctype html>
   {% endfor %}
 {% endif %}
 {% if ns.count < 4 %}""" + HOME_AD + """{% endif %}
+""" + ETSY_HOUSE_AD + """
 <!--/bb-board--></div>
 """ + FOOTER + """
 </div></body></html>
@@ -5469,7 +5480,7 @@ player — his hit rates, last-10 log, and tonight's matchup.</p>
 {% endfor %}
 {% endfor %}
 {% endif %}
-""" + FOOTER + """
+""" + ETSY_HOUSE_AD + FOOTER + """
 </div></body></html>
 """
 
@@ -5854,6 +5865,7 @@ PRO = """<!doctype html>
   here — <a href="mailto:{{ support_email }}">email us</a> and let's
   talk.</p>
 </div>
+""" + ETSY_HOUSE_AD + """
 
 <div class="move" style="margin-top:14px">
   <div class="ttl">What sponsors get</div>
