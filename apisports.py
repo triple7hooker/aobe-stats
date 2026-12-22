@@ -300,6 +300,31 @@ def _undelivered(exc):
                       (socket.gaierror, ConnectionRefusedError))
 
 
+def _http_error_envelope(exc):
+    """The vendor's errors envelope from an HTTP error response's
+    body, or None. API-Sports delivers many refusals as a non-200
+    status WITH the same JSON envelope the 200 path carries
+    ({"errors": {"rateLimit": ...}} for the per-minute cap,
+    {"errors": {"requests": ...}} for the daily one). get()'s
+    generic failure path used to discard that body unread, so
+    the log showed only "HTTPError" and the vendor's own reason
+    never reached it — the Dec 22 diagnoses repeatedly had to
+    guess at refusals this helper now quotes. Best-effort by
+    design: an unreadable or envelope-less body is simply None,
+    and the caller falls back to the old failure line."""
+    if not isinstance(exc, urllib.error.HTTPError):
+        return None
+    try:
+        payload = json.loads(exc.read().decode("utf-8"))
+    except Exception:
+        return None
+    if isinstance(payload, dict):
+        errors = payload.get("errors")
+        if errors:
+            return errors
+    return None
+
+
 class ApiSportsClient:
     """Thin GET client for one API-Sports host.
 
@@ -692,9 +717,23 @@ class ApiSportsClient:
                 with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
             except Exception as exc:  # HTTP error, timeout, bad JSON, no net
-                print(f"[aobe-stats] api-sports {self.name}: GET {path} "
-                      f"failed ({exc.__class__.__name__}) — request "
-                      f"#{count} today", flush=True)
+                envelope = _http_error_envelope(exc)
+                if envelope is not None:
+                    # The vendor answered with a non-200 status
+                    # AND its errors envelope (Dec 22, 2026,
+                    # diagnosis 3): quote the envelope exactly as
+                    # the 200-with-errors path below does, so a
+                    # refusal's reason is in the log in the
+                    # vendor's own words either way.
+                    print(f"[aobe-stats] api-sports {self.name}: "
+                          f"GET {path} returned errors "
+                          f"{envelope!r} (HTTP {exc.code}) — "
+                          f"request #{count} today", flush=True)
+                else:
+                    print(f"[aobe-stats] api-sports {self.name}: "
+                          f"GET {path} failed "
+                          f"({exc.__class__.__name__}) — request "
+                          f"#{count} today", flush=True)
                 if _undelivered(exc):
                     # The vendor never saw this one; do not let
                     # it spend the day (see _refund_undelivered).

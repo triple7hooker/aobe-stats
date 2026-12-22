@@ -1769,6 +1769,8 @@ class RealProviderMixin:
         self._af_form_degraded = {}  # team id -> same, per team form
         self._warm_seen = {}    # game id -> epoch of last warm build
         self._warm_busy = False
+        self._warm_since = 0.0  # when the running warm pass began
+        self._warm_latch_log_at = 0.0  # stuck-latch log throttle
         self._warm_lock = threading.Lock()
         self._enrich_inflight = set()   # (game id, part) fetches out
         self._players_inflight = set()  # game ids, props build out
@@ -2181,8 +2183,32 @@ class RealProviderMixin:
             return
         with self._warm_lock:
             if self._warm_busy:
+                # Dec 22, 2026 (diagnosis 3): this return used to
+                # be silent at ANY age, so a warm worker hung on
+                # an unbounded call (the durable-store connect
+                # carries no timeout) latched the warmer off for
+                # the life of the process with nothing in the log
+                # — builds simply stopped, indistinguishable from
+                # a healthy idle. A pass still running after ten
+                # minutes with games due is not a pass, it is a
+                # stall: say so, throttled, with the age. The
+                # latch itself is unchanged (no second worker is
+                # started; spend behavior is identical).
+                age = now - self._warm_since \
+                    if self._warm_since else 0.0
+                if age > 600 and \
+                        now - self._warm_latch_log_at >= 1800:
+                    self._warm_latch_log_at = now
+                    print(f"[aobe-stats] PROPS SUPPLY SILENT "
+                          f"RISK: {self.sport} warm worker has "
+                          f"held the warm latch for {int(age)}s "
+                          f"with {len(due)} game(s) due — builds "
+                          f"are not running in this process (a "
+                          f"hung vendor or store call is the "
+                          f"usual cause)", flush=True)
                 return
             self._warm_busy = True
+            self._warm_since = now
         threading.Thread(target=self._warm_worker, args=(due,),
                          daemon=True, name="aobe-warm").start()
 
@@ -2295,6 +2321,7 @@ class RealProviderMixin:
         finally:
             with self._warm_lock:
                 self._warm_busy = False
+                self._warm_since = 0.0
 
     def _apply_snapshots(self, g):
         opened = apisports.line_open_now(g["id"])
