@@ -1249,6 +1249,29 @@ def _board_snap_load(kind):
         return None
 
 
+def _board_snap_age(kind):
+    """(age_seconds, entry_count) of the durable snapshot for
+    one board kind, or None when there is no usable snapshot
+    (missing, another Denver day). Unlike _board_snap_load this
+    ignores the freshness window: the safeguard layer needs to
+    know a snapshot EXISTS and how old it is even past the
+    window the routes serve it under."""
+    try:
+        raw = _bb_setting_get("snap_board_" + kind)
+        if not raw:
+            return None
+        snap = json.loads(raw)
+        if snap.get("day") != datetime.now(DENVER).date().isoformat():
+            return None
+        data = snap.get("data")
+        if not isinstance(data, list):
+            return None
+        return (time.time() - float(snap.get("at") or 0),
+                len(data))
+    except Exception:
+        return None
+
+
 def _board_snap_persist():
     """Keeper step (throttled to ~once a minute): write the current
     games / props / edge boards through to the durable store."""
@@ -1451,6 +1474,394 @@ def _seed_edge_cache():
             if _edge_cache.get("rows") is None:
                 _edge_cache["rows"] = seeded
                 _edge_cache["at"] = time.time() - _EDGE_CACHE_TTL_S + 20.0
+
+
+# ---------------------------------------------------------------------------
+# Safeguard layer (Dec 22, 2026 — the owner's order: fail-proofs
+# on every surface, NEVER silent, "just like if it were the
+# emergency systems"). The day's two outages are the spec:
+# /props stood empty ~10 hours before anyone noticed, and the
+# game-page team stats emptied through a rate-limit spiral the
+# owner found himself. He must never be the monitoring system
+# again. Three parts:
+#
+#   1. /admin/health reports every surface's state from REAL
+#      internal signals — client last-success stamps, breaker
+#      states, slate contents, cache stamps — never invented.
+#   2. Degraded-mode rendering: a surface with last-good real
+#      data serves it, labeled "Updating — showing the latest
+#      numbers we have", instead of going bare (the client and
+#      the board snapshots carry the data; the game page and
+#      /props carry the label).
+#   3. Self-logging: every transition into degraded/empty while
+#      games are in play writes a loud SAFEGUARD line, and so
+#      does the recovery — "fixed" is only ever read off the
+#      live state, never assumed from code.
+#
+# Finals are their own sub-surface (game_stats.finals): on
+# Dec 22 the live grids healed within minutes of the rate-limit
+# fix while a final's page (/game/528104) still stood empty —
+# one blended stats state would have called that healthy.
+# ---------------------------------------------------------------------------
+
+_PROCESS_START = time.time()
+
+_STATE_RANK = {"ok": 0, "degraded": 1, "empty": 2}
+
+
+def _worse(a, b):
+    return a if _STATE_RANK[a] >= _STATE_RANK[b] else b
+
+
+def _surface_states(s):
+    """Pure decision layer for the safeguard states: raw signals
+    in (plain data, ages in seconds or None), per-surface
+    {state, reason, last_good_age_s} out. Kept free of the app
+    objects so the check suite can drive it with simulated
+    signals and prove the states match the simulated reality.
+    The boot grace: inside the first 180s of a process, an
+    "empty" downgrades to "degraded" — the keeper pays the
+    cold builds at boot, and a deploy must not read as an
+    outage before its first cycles have run."""
+    boot = s.get("process_age_s", 0) < 180.0
+    out = {}
+
+    sc = s["scores"]
+    if sc["games"] == 0:
+        if sc["snapshot_games"]:
+            state, reason = "degraded", \
+                "slate empty; the home board serves its snapshot"
+        else:
+            state, reason = "empty", \
+                "no games on the slate and no snapshot behind it"
+    elif sc["games_breaker_open"]:
+        state, reason = "degraded", \
+            "scores path breaker open; serving the last slate"
+    elif sc["games_last_ok_age_s"] is None:
+        state, reason = "degraded", \
+            "games on the slate but no successful slate fetch " \
+            "yet this process"
+    elif sc["live"] and sc["games_last_ok_age_s"] > 300:
+        state, reason = "degraded", \
+            "slate refresh overdue with games live"
+    else:
+        state, reason = "ok", "slate current"
+    out["scores"] = {"state": state, "reason": reason,
+                     "last_good_age_s": sc["games_last_ok_age_s"]}
+
+    for name, key in (("game_stats_live", "live"),
+                      ("game_stats_finals", "finals")):
+        gs = s[key]
+        if gs["games"] == 0:
+            state, reason = "ok", f"no {key} games on the slate"
+        elif gs["with_stats"] >= gs["games"] and \
+                not gs["breaker_open"]:
+            state, reason = "ok", "grids filled"
+        elif gs["with_stats"] >= gs["games"]:
+            state, reason = "degraded", \
+                "grids filled but the stats path breaker is open"
+        elif gs["with_stats"] == 0:
+            if key == "live":
+                if gs["breaker_open"] or \
+                        gs["path_last_ok_age_s"] is None or \
+                        gs["path_last_ok_age_s"] > 300:
+                    state, reason = "empty", \
+                        "live games in play and no team stats " \
+                        "are landing"
+                else:
+                    state, reason = "degraded", \
+                        "stats landing but live grids not " \
+                        "filled yet"
+            else:
+                if gs["breaker_open"] or \
+                        gs["path_last_ok_age_s"] is None or \
+                        gs["path_last_ok_age_s"] > 600:
+                    state, reason = "empty", \
+                        "finals on the slate and no finals " \
+                        "stats are landing"
+                elif gs["last_landing_age_s"] is None and \
+                        s.get("process_age_s", 0) > 600:
+                    state, reason = "empty", \
+                        "no finals stats have landed this process"
+                else:
+                    state, reason = "degraded", \
+                        "finals on the slate, none carries " \
+                        "stats yet"
+        else:
+            state, reason = "degraded", \
+                f"{gs['games'] - gs['with_stats']} of " \
+                f"{gs['games']} {key} games missing stats"
+            if key == "finals" and \
+                    gs["last_landing_age_s"] is not None and \
+                    gs["last_landing_age_s"] <= 1800:
+                state, reason = "ok", \
+                    "finals stats landing; coverage fills by " \
+                    "warm rotation"
+        out[name] = {"state": state, "reason": reason,
+                     "last_good_age_s": gs["last_landing_age_s"]}
+
+    pr = s["props"]
+    if pr["due"] == 0:
+        state, reason = "ok", "no prop games due"
+        last_good = pr["board_age_s"]
+    elif pr["board_entries"] > 0:
+        if pr["board_age_s"] is not None and pr["board_age_s"] > 900:
+            state, reason = "degraded", \
+                "board serving player builds older than the " \
+                "player TTL"
+        else:
+            state, reason = "ok", "board filled"
+        last_good = pr["board_age_s"]
+    elif pr["snapshot_entries"] > 0:
+        state, reason = "degraded", \
+            "live board empty; serving the durable snapshot"
+        last_good = pr["snapshot_age_s"]
+    else:
+        state, reason = "empty", \
+            "prop games due and the board is empty"
+        last_good = pr["board_age_s"]
+    out["props"] = {"state": state, "reason": reason,
+                    "last_good_age_s": last_good}
+
+    ed = s["edge"]
+    if ed["rows"]:
+        if ed["cache_age_s"] is not None and ed["cache_age_s"] > 300:
+            state, reason = "degraded", \
+                "board not rebuilt inside four cache windows"
+        else:
+            state, reason = "ok", "board built"
+        last_good = ed["cache_age_s"]
+    elif ed["snapshot_entries"] > 0:
+        state, reason = "degraded", \
+            "no build yet; the route serves the durable snapshot"
+        last_good = ed["snapshot_age_s"]
+    elif ed["slate_games"] == 0:
+        state, reason = "ok", "no games on the slate"
+        last_good = ed["cache_age_s"]
+    else:
+        state, reason = "empty", \
+            "games on the slate and no Edge board"
+        last_good = ed["cache_age_s"]
+    out["edge"] = {"state": state, "reason": reason,
+                   "last_good_age_s": last_good}
+
+    if boot:
+        for block in out.values():
+            if block["state"] == "empty":
+                block["state"] = "degraded"
+                block["reason"] += " (process warming up)"
+    return out
+
+
+def _min_age(ages):
+    """The freshest of a set of ages (None-safe)."""
+    vals = [a for a in ages if a is not None]
+    return min(vals) if vals else None
+
+
+def _gather_health_signals(now=None):
+    """Read the app's real state into the plain signal dict
+    _surface_states decides on. Every value comes from an
+    object that actually serves visitors — the slate dicts
+    themselves (what a game page would render), the clients'
+    last-success and breaker state, the player caches behind
+    /props, the Edge cache, the durable snapshots. Nothing is
+    fetched and nothing is estimated. NOTE (Dec 22, 2026): the
+    older /admin/odds-markets team_stats_probe can lag reality
+    — it reads through the negative cache and reported
+    stats_landed:false for a game whose own page showed full
+    stats two minutes later. Where a probe and the slate
+    disagree, the slate (live page content) is ground truth;
+    that is why this gather reads the slate dicts first and
+    treats client stamps as supporting evidence."""
+    now = time.time() if now is None else now
+    try:
+        games = [g for g in provider.todays_games()
+                 if g.get("league") in DATA_LEAGUES]
+    except Exception:
+        games = []
+
+    def _has_stats(g):
+        try:
+            return bool((g.get("stats") or {}).get("away"))
+        except Exception:
+            return False
+
+    signals = {"now": now, "process_age_s": now - _PROCESS_START}
+    signals["scores"] = {
+        "games": len(games),
+        "live": sum(1 for g in games if g.get("status") == "live"),
+        "games_last_ok_age_s": None,
+        "games_breaker_open": False,
+        "snapshot_games": 0,
+    }
+    for key, status in (("live", "live"), ("finals", "final")):
+        cls = [g for g in games if g.get("status") == status]
+        signals[key] = {
+            "games": len(cls),
+            "with_stats": sum(1 for g in cls if _has_stats(g)),
+            "last_landing_age_s": None,
+            "path_last_ok_age_s": None,
+            "breaker_open": False,
+        }
+    games_ok_ages, stats_ok_ages = [], []
+    games_breaker = stats_breaker = False
+    landings = {"live": [], "finals": []}
+    board_ages = []
+    for sub in (getattr(provider, "providers", None) or {}).values():
+        try:
+            landed = sub.stats_landings(now)
+        except Exception:
+            landed = {}
+        for status, key in (("live", "live"), ("final", "finals")):
+            if landed.get(status) is not None:
+                landings[key].append(landed[status])
+        try:
+            clients = sub.client_health(now)
+        except Exception:
+            clients = {}
+        for cdata in clients.values():
+            paths = cdata.get("paths") or {}
+            gpath = paths.get("/games") or {}
+            if gpath.get("last_ok_age_s") is not None:
+                games_ok_ages.append(gpath["last_ok_age_s"])
+            if (gpath.get("breaker") or {}).get("open"):
+                games_breaker = True
+            spath = paths.get("/games/statistics/teams") or {}
+            if spath.get("last_ok_age_s") is not None:
+                stats_ok_ages.append(spath["last_ok_age_s"])
+            if (spath.get("breaker") or {}).get("open"):
+                stats_breaker = True
+        try:
+            supply = sub.props_supply(now)
+        except Exception:
+            supply = {}
+        if supply.get("newest_prop_build_age_s") is not None:
+            board_ages.append(supply["newest_prop_build_age_s"])
+    signals["scores"]["games_last_ok_age_s"] = _min_age(games_ok_ages)
+    signals["scores"]["games_breaker_open"] = games_breaker
+    snap = _board_snap_age("games")
+    if snap:
+        signals["scores"]["snapshot_games"] = snap[1]
+    for key in ("live", "finals"):
+        signals[key]["last_landing_age_s"] = _min_age(landings[key])
+        signals[key]["path_last_ok_age_s"] = _min_age(stats_ok_ages)
+        signals[key]["breaker_open"] = stats_breaker
+
+    try:
+        entries = provider.props_board(40)
+    except Exception:
+        entries = []
+    snap = _board_snap_age("props")
+    signals["props"] = {
+        "due": len(_props_due_games(now)),
+        "board_entries": len(entries),
+        "board_age_s": _min_age(board_ages),
+        "snapshot_entries": snap[1] if snap else 0,
+        "snapshot_age_s": snap[0] if snap else None,
+    }
+
+    with _edge_cache_lock:
+        rows, at = _edge_cache.get("rows"), _edge_cache.get("at") or 0.0
+    snap = _board_snap_age("edge")
+    signals["edge"] = {
+        "rows": len(rows) if rows else 0,
+        "cache_age_s": (now - at) if rows else None,
+        "snapshot_entries": snap[1] if snap else 0,
+        "snapshot_age_s": snap[0] if snap else None,
+        "slate_games": len(games),
+    }
+    return signals
+
+
+def _surface_health(now=None):
+    """The full /admin/health document: per-surface states from
+    _surface_states over freshly gathered signals, with the
+    signal details attached so a reader (human or watch) can
+    see WHY a surface reads as it does."""
+    now = time.time() if now is None else now
+    signals = _gather_health_signals(now)
+    states = _surface_states(signals)
+    overall = "ok"
+    for block in states.values():
+        overall = _worse(overall, block["state"])
+    game_stats_state = _worse(states["game_stats_live"]["state"],
+                              states["game_stats_finals"]["state"])
+
+    def _block(name, sig):
+        b = dict(states[name])
+        b["signals"] = {k: v for k, v in sig.items()}
+        return b
+
+    health = {
+        "generated_at": datetime.now(DENVER).isoformat(
+            timespec="seconds"),
+        "process_age_s": int(signals["process_age_s"]),
+        "overall": overall,
+        "surfaces": {
+            "scores": _block("scores", signals["scores"]),
+            "game_stats": {
+                "state": game_stats_state,
+                "live": _block("game_stats_live", signals["live"]),
+                "finals": _block("game_stats_finals",
+                                 signals["finals"]),
+            },
+            "props": _block("props", signals["props"]),
+            "edge": _block("edge", signals["edge"]),
+        },
+    }
+    _safeguard_log(health, now)
+    return health
+
+
+_safeguard_seen = {}   # surface name -> (state, since epoch)
+
+
+def _safeguard_log(health, now=None):
+    """Loud, greppable transition lines (Dec 22, 2026): a
+    surface ENTERING degraded/empty logs SAFEGUARD at once, and
+    its return to ok logs the recovery with how long it was
+    bad — the log alone can then prove an outage's shape and
+    its end. Steady states log nothing. Driven by the keeper
+    every tick and by every /admin/health read, so transitions
+    are caught even between watch polls."""
+    now = time.time() if now is None else now
+    blocks = {
+        "scores": health["surfaces"]["scores"],
+        "game_stats_live": health["surfaces"]["game_stats"]["live"],
+        "game_stats_finals":
+            health["surfaces"]["game_stats"]["finals"],
+        "props": health["surfaces"]["props"],
+        "edge": health["surfaces"]["edge"],
+    }
+    for name, block in blocks.items():
+        state = block["state"]
+        prev = _safeguard_seen.get(name)
+        if prev is not None and prev[0] == state:
+            continue
+        _safeguard_seen[name] = (state, now)
+        if state in ("degraded", "empty"):
+            print(f"[aobe-stats] SAFEGUARD {name} {state} "
+                  f"{block['reason']} (last good "
+                  f"{block['last_good_age_s']}s ago)",
+                  flush=True)
+        elif prev is not None and prev[0] in ("degraded", "empty"):
+            print(f"[aobe-stats] SAFEGUARD {name} ok recovered "
+                  f"after {int(now - prev[1])}s {prev[0]} — "
+                  f"{block['reason']}", flush=True)
+
+
+def _safeguard_pass():
+    """Keeper step: compute the surface states and log any
+    transition. Cheap reads only — this runs every tick."""
+    _surface_health()
+
+
+@app.route("/admin/health")
+def admin_health():
+    if not _admin_ok(request.args.get("key", "")):
+        abort(403)
+    return jsonify(_surface_health())
 
 
 # ---------------------------------------------------------------------------
@@ -5286,6 +5697,9 @@ GAME = """<!doctype html>
 {% endif %}
 
 <h3 class="block">The numbers that matter{% if g.status != 'live' %} · season rates{% endif %}</h3>
+{% if g.stats_stale_age %}
+<p class="factnote">Updating — showing the latest numbers we have{% if g.stats_stale_age >= 120 %} (from {{ (g.stats_stale_age // 60)|int }} min ago){% endif %}. Fresh numbers land the moment the feed answers again.</p>
+{% endif %}
 <div class="statgrid">
   {% for label in stat_labels %}
   <div class="statcard">
@@ -5651,6 +6065,9 @@ PROPS = """<!doctype html>
 today's board, ranked by how often the player has beaten the line in
 his last 10 games. Past results — facts, not a prediction.</p>
 """ + STORE_AD + """
+{% if props_stale_note %}
+<p class="factnote" style="margin-bottom:14px">{{ props_stale_note }}</p>
+{% endif %}
 {% if entries %}
 {% for e in entries %}
 <div class="propcard">
@@ -7892,6 +8309,15 @@ def _keeper_tick():
         _props_supply_watchdog()
     except Exception:
         pass
+    try:
+        # Dec 22, 2026 (safeguards): surface-state pass — log a
+        # SAFEGUARD line the moment any surface degrades or
+        # empties, and again when it recovers. The surfaces must
+        # report themselves; nobody should have to find a bare
+        # page by hand ever again.
+        _safeguard_pass()
+    except Exception:
+        pass
 
 
 def _keeper_loop():
@@ -8020,11 +8446,42 @@ def _props_empty_log():
           "durable snapshot both empty", flush=True)
 
 
+def _props_board_age(now=None):
+    """Age (seconds) of the newest prop-carrying player build
+    behind the /props board, freshest across both families, or
+    None when no build carries props. The board's last-good
+    age for the degraded-mode label and /admin/health."""
+    now = time.time() if now is None else now
+    ages = []
+    for sub in (getattr(provider, "providers", None) or {}).values():
+        try:
+            supply = sub.props_supply(now)
+        except Exception:
+            supply = {}
+        if supply.get("newest_prop_build_age_s") is not None:
+            ages.append(supply["newest_prop_build_age_s"])
+    return min(ages) if ages else None
+
+
 @app.route("/props")
 def props_board():
     entries = provider.props_board(40)
-    if not entries:
+    stale_note = ""
+    if entries:
+        # Degraded mode (Dec 22, 2026 safeguards): a board whose
+        # newest prop-carrying build is older than the player
+        # TTL is last-good data — serve it, and say so.
+        age = _props_board_age()
+        if age is not None and age > 900:
+            stale_note = "Updating — showing the latest " \
+                         "numbers we have."
+    else:
         entries = _board_snap_load("props") or []
+        if entries:
+            # The live board is empty and the durable snapshot
+            # is covering: real numbers, honestly labeled.
+            stale_note = "Updating — showing the latest " \
+                         "numbers we have."
     if not entries:
         _props_empty_log()
     user = current_user()
@@ -8035,6 +8492,7 @@ def props_board():
         entries = entries[:_PROPS_FREE_COUNT]
     return render_template_string(
         PROPS, entries=entries, locked_count=locked,
+        props_stale_note=stale_note,
         teams=provider.props_teams())
 
 
