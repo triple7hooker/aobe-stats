@@ -1399,6 +1399,25 @@ def _twin_refused(client, path):
         return False
 
 
+def _serve_stale_age(client, path, params):
+    """The age (seconds) of the data behind one exact ask when
+    the client served it STALE — its last-good cache entry under
+    the degraded-mode rule (Dec 22, 2026 safeguards) — or None
+    when the answer was fresh or there is no entry. Duck-typed
+    like _twin_refused: stub clients without entry_state read
+    as fresh, exactly as before this layer existed."""
+    fn = getattr(client, "entry_state", None)
+    if fn is None:
+        return None
+    try:
+        st = fn(path, params)
+    except Exception:
+        return None
+    if st and st.get("stale"):
+        return st.get("age_s")
+    return None
+
+
 def _entry_belongs_to_team(entry, teams_row, team_id):
     """True when a box-score entry belongs to team_id in this game.
     By team id first. When the entry's team id matches NEITHER side
@@ -1748,6 +1767,17 @@ class RealProviderMixin:
     # board — which reads only these caches — never recovered
     # during the evening slate.
     EMPTY_PLAYER_TTL_S = 120
+    # A FAILED team-stats fetch is retried after this long, not
+    # after the part's full cadence (Dec 22, 2026 safeguards —
+    # the finals gap): the enrich mark used to be stamped in
+    # full even when the fetch landed nothing, so one refusal
+    # inside a breaker window froze a final's grid for the whole
+    # 900s non-live cadence while live games (120s cadence)
+    # healed in minutes — exactly the split seen live that
+    # evening, live grids back, finals grids still bare. A
+    # landed fetch keeps its full cadence; only the failure
+    # mark is backdated, and only by the difference.
+    STATS_FAIL_RETRY_S = 120
     # A pregame build whose team form was decided while some games
     # were unprobed (failed fetches) is provisional: it is cached
     # for this long, not the full player TTL, so the next look
@@ -1806,6 +1836,21 @@ class RealProviderMixin:
         #                             scoring build's team form was
         #                             decided on unprobed games
         self._scoring_inflight = set()  # game ids, scoring build out
+        # Safeguard layer (Dec 22, 2026): game-stats bookkeeping.
+        # _stats_ok_at maps a game status ("live" / "final" /
+        # "upcoming") to the epoch stats last LANDED for a game
+        # of that class in this process — the finals class is
+        # tracked apart from live on purpose: on Dec 22 the live
+        # path healed minutes after the rate-limit fix while
+        # finals pages stood empty, and a single blended stamp
+        # would have called the surface healthy. _stats_serve
+        # maps a game id to the age (seconds) of the stats data
+        # its last fetch was served from when that data was
+        # STALE (the client's last-good entry under the
+        # degraded-mode rule), else None; _enrich pops it to
+        # label the page honestly.
+        self._stats_ok_at = {}
+        self._stats_serve = {}
         self._slate_building = False
         self._slate_lock = threading.Lock()
         self._fixtures = {}     # game id -> (game dict, meta) for
@@ -2195,9 +2240,21 @@ class RealProviderMixin:
                                      g.get("start_ts") is None,
                                      g.get("start_ts") or 0,
                                      self._warm_seen.get(g["id"], 0)))
-        due = [g["id"] for g in live + upcoming] + \
-              [g["id"] for g in finals[:6]]
-        due = self._cap_warm_due(due)
+        due = self._cap_warm_due(
+            [g["id"] for g in live + upcoming])
+        # Dec 22, 2026 (safeguards, finals fix): the finals ride
+        # AFTER the cap, not inside it. The combined list used to
+        # be capped as one, so on any slate with 20+ live/upcoming
+        # games the finals — appended last — never made a single
+        # pass, and their pages could only fill from a visitor's
+        # own click: the Dec 15 promise ("one warm build per 6
+        # hours keeps post-game clicks instant") was silently
+        # void on exactly the big slates that produce the most
+        # finals. The spend stays bounded by the same gates as
+        # before: at most 6 finals per pass, each re-warmed at
+        # most once per 6h (the _warm_seen cadence above), their
+        # stats riding the hour-long finals cache.
+        due += [g["id"] for g in finals[:6]]
         if not due:
             return
         with self._warm_lock:
@@ -2412,7 +2469,8 @@ class RealProviderMixin:
                 lambda f, k=key: self._enrich_inflight.discard(k))
             futs[part] = fut
 
-        if now - marks.get("stats", 0) > (TTL_GAME_STATS if live else 900):
+        stats_cadence = TTL_GAME_STATS if live else 900
+        if now - marks.get("stats", 0) > stats_cadence:
             submit("stats", self._fetch_stats, g, meta)
         if now - marks.get("odds", 0) > odds_ttl:
             submit("odds", self._fetch_lines, g, meta, odds_ttl)
@@ -2443,7 +2501,26 @@ class RealProviderMixin:
         if landed:
             if stats:
                 g["stats"] = stats
-            marks["stats"] = now
+                # Safeguards (Dec 22, 2026): stamp the landing
+                # per status class (the health endpoint's
+                # last-good age for the live and finals
+                # sub-surfaces) and carry the serve's stale age
+                # onto the game dict, where the page labels it.
+                self._stats_ok_at[g["status"]] = now
+                stale_age = self._stats_serve.pop(gid, None)
+                if stale_age is not None:
+                    g["stats_stale_age"] = stale_age
+                else:
+                    g.pop("stats_stale_age", None)
+                marks["stats"] = now
+            else:
+                # Landed nothing: retry on the short failure
+                # cadence, not the part's full one (see
+                # STATS_FAIL_RETRY_S) — a refusal must not
+                # freeze a grid for 15 minutes.
+                self._stats_serve.pop(gid, None)
+                marks["stats"] = now - max(
+                    0, stats_cadence - self.STATS_FAIL_RETRY_S)
         # Live lines move fast: a live game's odds re-poll every
         # TTL_ODDS_LIVE (60s) instead of the 5-minute pre-game
         # cadence, so line snapshots land while the game is on.
@@ -2804,6 +2881,58 @@ class RealProviderMixin:
                 return g
         return None
 
+    # -- safeguard read-outs (Dec 22, 2026) ----------------------
+    # Plain-data views over this provider's real state, composed
+    # by app.py's /admin/health. Read-only and cheap: dict reads
+    # and the cache-only board build the /props route itself
+    # uses. Nothing here fetches.
+
+    HEALTH_PATHS = ("/games", "/games/statistics/teams",
+                    "/teams/statistics", "/games/statistics/players",
+                    "/odds")
+
+    def client_health(self, now=None):
+        """Per created client: today's spend and, per vendor
+        path, the age of the last successful fetch and the
+        circuit-breaker state."""
+        now = time.time() if now is None else now
+        out = {}
+        for name, client in self._clients.items():
+            paths = {}
+            for path in self.HEALTH_PATHS:
+                paths[path] = {
+                    "last_ok_age_s": client.last_ok_age(path, now),
+                    "breaker": client.breaker_state(path, now),
+                }
+            out[name] = {"requests_today": client.requests_today(),
+                         "daily_budget": client.daily_budget,
+                         "paths": paths}
+        return out
+
+    def stats_landings(self, now=None):
+        """Age (seconds) of the last team-stats landing per game
+        status class, or None per class never landed in this
+        process. Live and finals stay apart (see _init_real)."""
+        now = time.time() if now is None else now
+        return {status: (now - at)
+                for status, at in self._stats_ok_at.items()}
+
+    def props_supply(self, now=None):
+        """The props supply behind this provider's board: how
+        many entries the board carries and the age of the
+        NEWEST player build that carries real prop lines — the
+        board's last-good age. A board served entirely from
+        older builds is stale by exactly that age."""
+        now = time.time() if now is None else now
+        newest = None
+        for ts, built in self._player_cache.values():
+            if any(p.get("props") for p in built):
+                if newest is None or ts > newest:
+                    newest = ts
+        return {"board_entries": len(self.props_board(40)),
+                "newest_prop_build_age_s":
+                    (now - newest) if newest is not None else None}
+
 
 class FootballProvider(RealProviderMixin, SportProvider):
     sport = "football"
@@ -2949,9 +3078,14 @@ class FootballProvider(RealProviderMixin, SportProvider):
         # failure cache instead of re-buying the refusal.
         stats_ttl = TTL_GAME_STATS_FINAL \
             if game["status"] == "final" else TTL_GAME_STATS
-        raw = self._af().get("/games/statistics/teams",
-                             {"game": game["id"]}, ttl=stats_ttl,
-                             neg_ttl=apisports.TTL_PLAYER_FAIL)
+        client = self._af()
+        raw = client.get("/games/statistics/teams",
+                         {"game": game["id"]}, ttl=stats_ttl,
+                         neg_ttl=apisports.TTL_PLAYER_FAIL)
+        # Safeguards (Dec 22, 2026): remember whether the answer
+        # was served stale, so _enrich can label the page.
+        self._stats_serve[game["id"]] = _serve_stale_age(
+            client, "/games/statistics/teams", {"game": game["id"]})
         if not raw:
             return None
         if game["status"] == "live":
@@ -2990,6 +3124,19 @@ class FootballProvider(RealProviderMixin, SportProvider):
         common = [k for k in per_side["away"] if k in per_side["home"]]
         if not common:
             return None
+        # Safeguards: the grid is stale when either side's season
+        # answer was; its age is the older of the two.
+        stale_ages = []
+        for side in ("away", "home"):
+            age = _serve_stale_age(
+                client, "/teams/statistics",
+                {"league": meta.get("league_id"),
+                 "season": meta["season"],
+                 "team": meta[f"{side}_id"]})
+            if age is not None:
+                stale_ages.append(age)
+        self._stats_serve[game["id"]] = \
+            max(stale_ages) if stale_ages else None
         return {side: {k: per_side[side][k] for k in common}
                 for side in ("away", "home")}
 
@@ -3964,11 +4111,21 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         raw = client.get("/games/statistics/teams",
                          {"id": game_id}, ttl=ttl,
                          neg_ttl=apisports.TTL_PLAYER_FAIL)
+        served = {"id": game_id}
         if raw is None and not _twin_refused(
                 client, "/games/statistics/teams"):
             raw = client.get("/games/statistics/teams",
                              {"game": game_id}, ttl=ttl,
                              neg_ttl=apisports.TTL_PLAYER_FAIL)
+            served = {"game": game_id}
+        # Safeguards (Dec 22, 2026): record which spelling
+        # answered and whether its data was served stale, keyed
+        # by the game the stats describe — _fetch_stats (the
+        # page game) and _fetch_bb_season_stats (its finals) read
+        # it back from _stats_serve.
+        self._stats_serve[game_id] = _serve_stale_age(
+            client, "/games/statistics/teams", served) \
+            if raw is not None else None
         return raw
 
     def _fetch_bb_season_stats(self, game, meta):
@@ -3980,10 +4137,12 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         usable finals keeps the whole grid absent — never totals
         dressed as rates, never another team's numbers."""
         per_side = {}
+        final_ids = []
         for side in ("away", "home"):
             tid = meta[f"{side}_id"]
             finals = self._bb_recent_finals(
                 tid, meta["season"], meta.get("league_id"))[:10]
+            final_ids.extend(r.get("id") for r in finals)
             totals, played = {}, 0
             raws = _parallel_map(
                 lambda r: self._bb_game_team_stats_raw(
@@ -4000,6 +4159,16 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             if not played:
                 return None
             per_side[side] = (apisports._bb_stat_inputs(totals), played)
+        # Safeguards: fold the finals' serve records into this
+        # game's — the aggregated grid is stale when any final
+        # behind it was, at the oldest such age.
+        stale_ages = []
+        for fid in final_ids:
+            age = self._stats_serve.pop(fid, None)
+            if age is not None:
+                stale_ages.append(age)
+        self._stats_serve[game["id"]] = \
+            max(stale_ages) if stale_ages else None
         return apisports.bb_labels_pair(
             per_side["home"][0], per_side["away"][0],
             home_games=per_side["home"][1],
