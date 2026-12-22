@@ -108,7 +108,21 @@ TTL_LIVE = 15          # games list / a slate containing live games:
                        # provider._league_ttl for the rule that only
                        # leagues with a game in progress earn it.
 TTL_SLATE = 300        # a slate with nothing live (5 min)
-TTL_GAME_STATS = 60    # team statistics for one game
+TTL_GAME_STATS = 120   # team statistics for one live game (Dec 22,
+                       # 2026 rate-limit fix: doubled from 60 — a
+                       # live game's counting stats move on the
+                       # scale of possessions, not seconds, and at
+                       # 60s the slate-wide stats calls alone could
+                       # keep the vendor's per-minute bucket full
+                       # enough to draw 429s, trip the breaker, and
+                       # hold every grid empty; see also
+                       # TTL_GAME_STATS_FINAL below and the
+                       # negative caching in provider._fetch_stats)
+TTL_GAME_STATS_FINAL = 3600  # team statistics for a FINAL game:
+                       # the numbers can never change again, so a
+                       # fetched copy serves for an hour instead
+                       # of being re-bought on every cache cycle
+                       # for the rest of the day (Dec 22, 2026)
 TTL_LIVE_PLAYERS = 60  # one game's player box score while it is live
 TTL_ODDS = 300         # odds for one game (5 min) — the snapshot cadence
 TTL_ODDS_LIVE = 60     # odds for a LIVE game (1 min): lines move fast
@@ -325,6 +339,49 @@ def _http_error_envelope(exc):
     return None
 
 
+# Param names that always carry one of the vendor's numeric ids.
+_ID_PARAMS = ("id", "game", "player", "team")
+
+
+def _bad_id_param(params):
+    """(name, value) for the first id-shaped param whose value is
+    not a numeric id, else None. Every id these APIs issue is an
+    integer (the mappers in this module coerce with int()), so a
+    value that is neither an int nor a digit string — a slug, a
+    season string, a name — can only draw the vendor's validation
+    refusal ("The id field must be a number"), spend a request,
+    and feed the circuit breaker; get() refuses it before any of
+    that (Dec 22, 2026: a burst of ~12 such calls inside ~4
+    seconds on the football client, request numbers #8172-#8194).
+    Digit strings pass: their URL encoding IS the id."""
+    for name in _ID_PARAMS:
+        if name not in params:
+            continue
+        v = params[name]
+        if isinstance(v, bool):
+            return name, v
+        if isinstance(v, int):
+            continue
+        if isinstance(v, str) and v.strip().isdigit():
+            continue
+        return name, v
+    return None
+
+
+def _errors_ratelimit(errors):
+    """True when a vendor errors envelope is the per-minute rate
+    limit speaking: its key or its message names the limit (the
+    basketball refusal reads {'rateLimit': 'Too many requests.
+    You have exceeded the limit of requests per minute of your
+    subscription.'})."""
+    try:
+        blob = str(errors).lower()
+    except Exception:
+        return False
+    return "ratelimit" in blob.replace(" ", "") \
+        or "too many requests" in blob
+
+
 class ApiSportsClient:
     """Thin GET client for one API-Sports host.
 
@@ -385,6 +442,9 @@ class ApiSportsClient:
         # re-asked. Kept apart from _cache so a failure entry can
         # never pose as a (stale) success anywhere.
         self._neg_cache = {}
+        # Throttle stamps for the non-numeric-id refusal log (see
+        # _bad_id_param / _log_bad_id): (path, param) -> epoch.
+        self._bad_id_log_at = {}
 
     def _key_lock(self, key):
         with _LOCK:
@@ -606,7 +666,8 @@ class ApiSportsClient:
         with self._breaker_lock:
             st = self._breaker.setdefault(
                 path, {"streak": 0, "open_until": 0.0,
-                       "logged_at": 0.0})
+                       "logged_at": 0.0, "fail_kind": None,
+                       "fail_at": 0.0})
             quiet = now - st["logged_at"] < 60.0
             if not quiet:
                 st["logged_at"] = now
@@ -616,12 +677,14 @@ class ApiSportsClient:
                   f"serving stale/fallback, no request spent",
                   flush=True)
 
-    def _note_failure(self, path, key=None, neg_ttl=0):
+    def _note_failure(self, path, key=None, neg_ttl=0, kind="errors"):
         """Record one failed fetch: remember the failure against
         the key when the caller opted into negative caching, and
         advance the path's breaker streak — tripping it LOUD at
         the threshold. Our own budget refusal never lands here:
-        it is not the vendor failing."""
+        it is not the vendor failing. kind names WHY the fetch
+        failed ("ratelimit", "http", "transport", "errors") and
+        is kept with its timestamp for _ratelimited_recently."""
         if neg_ttl and key is not None:
             with _LOCK:
                 self._neg_cache[key] = time.time() + neg_ttl
@@ -631,8 +694,11 @@ class ApiSportsClient:
         with self._breaker_lock:
             st = self._breaker.setdefault(
                 path, {"streak": 0, "open_until": 0.0,
-                       "logged_at": 0.0})
+                       "logged_at": 0.0, "fail_kind": None,
+                       "fail_at": 0.0})
             st["streak"] += 1
+            st["fail_kind"] = kind
+            st["fail_at"] = time.time()
             trip = st["streak"] >= threshold \
                 and st["open_until"] <= time.time()
             if trip:
@@ -654,11 +720,56 @@ class ApiSportsClient:
             with _LOCK:
                 self._neg_cache.pop(key, None)
 
+    def _ratelimited_recently(self, path, within_s=120.0):
+        """True when this path's most recent failure, inside the
+        window, was the vendor's per-minute rate limit (an HTTP
+        429 or a rateLimit errors envelope). The param-spelling
+        fallbacks in provider.py consult this before firing
+        their twin call: the twin exists to survive a wrong
+        param guess on a HEALTHY vendor (its refusal is a
+        validation error, never a rate limit, so the twin still
+        fires then), but under a rate-limit refusal the twin
+        can only buy a second refusal and a second breaker
+        strike — on Dec 22, 2026 that doubling is part of how
+        the statistics breaker kept re-tripping inside a
+        single 429 window."""
+        with self._breaker_lock:
+            st = self._breaker.get(path)
+            if not st:
+                return False
+            return st.get("fail_kind") == "ratelimit" \
+                and time.time() - st.get("fail_at", 0.0) < within_s
+
+    def _log_bad_id(self, path, name, value):
+        """Loud, throttled refusal of a non-numeric id param
+        (see _bad_id_param): one line per (path, param) per 5
+        minutes, naming the offending value so the caller can
+        be found from the log alone. No request is spent and
+        the breaker never hears about it — the vendor did not
+        fail; the caller did."""
+        now = time.time()
+        key = (path, name)
+        if now - self._bad_id_log_at.get(key, 0.0) < 300:
+            return
+        self._bad_id_log_at[key] = now
+        print(f"[aobe-stats] api-sports {self.name}: REFUSED "
+              f"{path} with non-numeric {name}={value!r} — no "
+              f"request spent; the caller passed an id this "
+              f"API never issues", flush=True)
+
     def get(self, path, params=None, ttl=TTL_SLATE, neg_ttl=0):
         if not self.api_key:
             return None
         self._budget_load()
         params = {k: v for k, v in (params or {}).items() if v is not None}
+        bad = _bad_id_param(params)
+        if bad is not None:
+            # A non-numeric id can only draw the vendor's
+            # validation refusal; refuse it here, before the
+            # cache, the budget, the pacing and the breaker
+            # ever hear about it (see _bad_id_param).
+            self._log_bad_id(path, bad[0], bad[1])
+            return None
         key = (path, tuple(sorted(params.items())))
         now = time.time()
         with _LOCK:
@@ -729,30 +840,36 @@ class ApiSportsClient:
                           f"GET {path} returned errors "
                           f"{envelope!r} (HTTP {exc.code}) — "
                           f"request #{count} today", flush=True)
+                    kind = "ratelimit" if exc.code == 429 \
+                        or _errors_ratelimit(envelope) else "http"
                 else:
                     print(f"[aobe-stats] api-sports {self.name}: "
                           f"GET {path} failed "
                           f"({exc.__class__.__name__}) — request "
                           f"#{count} today", flush=True)
+                    kind = "transport"
                 if _undelivered(exc):
                     # The vendor never saw this one; do not let
                     # it spend the day (see _refund_undelivered).
                     self._refund_undelivered()
-                self._note_failure(path, key, neg_ttl)
+                self._note_failure(path, key, neg_ttl, kind)
                 return None
             errors = payload.get("errors") if isinstance(payload, dict) else None
             if errors:
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                       f"returned errors {errors!r} — request #{count} today",
                       flush=True)
-                self._note_failure(path, key, neg_ttl)
+                self._note_failure(
+                    path, key, neg_ttl,
+                    "ratelimit" if _errors_ratelimit(errors)
+                    else "errors")
                 return None
             response = payload.get("response") if isinstance(payload, dict) else None
             if not isinstance(response, list):
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                       f"malformed envelope — request #{count} today",
                       flush=True)
-                self._note_failure(path, key, neg_ttl)
+                self._note_failure(path, key, neg_ttl, "errors")
                 return None
             print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                   f"{params or ''} — request #{count} today", flush=True)
