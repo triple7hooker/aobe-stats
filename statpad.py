@@ -184,6 +184,16 @@ def last_miss():
     return dict(_last_miss)
 
 
+def note_miss(reason):
+    """Public seam for the providers (Dec 23, 2026, round
+    3): when a gap-fill attempt dies OUTSIDE this module —
+    an exception escaping fetch_team_stats into the
+    provider's hands — the provider records the miss here,
+    so the attempt still names itself in last_miss()
+    instead of vanishing. Same record _note_miss keeps."""
+    _note_miss(reason)
+
+
 def _note_match(how):
     """Record how the most recent successful match was made
     (Dec 23, 2026, round 2 — diagnostics only): "exact"
@@ -689,7 +699,7 @@ def _team_points(box, sp_game, team_id, is_home):
     return float(total) if seen else None
 
 
-def fetch_team_stats(sport, game, minutes=None):
+def _fetch_team_stats_inner(sport, game, minutes=None):
     """The glance-grid payload for one game from Statpad —
     {"away": {label: value}, "home": {...}} in the exact
     shape (and formats) the API-Sports mappers return — or
@@ -762,4 +772,30 @@ def fetch_team_stats(sport, game, minutes=None):
         if payload is None:
             _note_miss("box-has-no-team-stats")
         return payload
+    _note_miss("unsupported-sport")
     return None
+
+
+def fetch_team_stats(sport, game, minutes=None):
+    """The glance-grid payload for one game from Statpad, or
+    None (see _fetch_team_stats_inner for the contract).
+
+    DEC 23, 2026 — ROUND 3 (no silent path survives). The
+    inner function's every deliberate exit already records
+    its miss reason — but an EXCEPTION on the post-match
+    path (a shape surprise in the real box body: the sums,
+    the points walk, the label derivation) escaped the
+    module entirely, and the caller's bounded collect read
+    the dead future as "landed nothing": the attempt left
+    a recorded MATCH, no recorded MISS, and no landing —
+    indistinguishable from a slow fetch, invisible for
+    hours. This wrapper is the net: any exception on the
+    way through is recorded as a miss naming its class
+    ("exception:<ClassName>") and answered None, exactly
+    the module's failure doctrine — never raise into a
+    caller, and now never vanish either."""
+    try:
+        return _fetch_team_stats_inner(sport, game, minutes)
+    except Exception as exc:
+        _note_miss("exception:" + exc.__class__.__name__)
+        return None
