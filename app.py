@@ -1552,6 +1552,17 @@ def _surface_states(s):
     for name, key in (("game_stats_live", "live"),
                       ("game_stats_finals", "finals")):
         gs = s[key]
+        # F3 (Dec 22, 2026): the surface's last-good age is the
+        # newest real data behind ANY of the page's stats
+        # blocks, and a page serving team form / player lines
+        # with a bare glance grid is degraded — never "empty".
+        # "Empty" now means what a visitor would mean by it:
+        # no stats block of any kind is landing.
+        page_n = gs.get("with_page_stats", 0)
+        _ages = [a for a in (gs["last_landing_age_s"],
+                             gs.get("page_last_landing_age_s"))
+                 if a is not None]
+        last_good = min(_ages) if _ages else None
         if gs["games"] == 0:
             state, reason = "ok", f"no {key} games on the slate"
         elif gs["with_stats"] >= gs["games"] and \
@@ -1560,6 +1571,10 @@ def _surface_states(s):
         elif gs["with_stats"] >= gs["games"]:
             state, reason = "degraded", \
                 "grids filled but the stats path breaker is open"
+        elif page_n > 0:
+            state, reason = "degraded", \
+                f"{key} pages serve team form and player " \
+                f"lines, but the glance grid is bare"
         elif gs["with_stats"] == 0:
             if key == "live":
                 if gs["breaker_open"] or \
@@ -1598,7 +1613,7 @@ def _surface_states(s):
                     "finals stats landing; coverage fills by " \
                     "warm rotation"
         out[name] = {"state": state, "reason": reason,
-                     "last_good_age_s": gs["last_landing_age_s"]}
+                     "last_good_age_s": last_good}
 
     pr = s["props"]
     if pr["due"] == 0:
@@ -1687,6 +1702,33 @@ def _gather_health_signals(now=None):
         except Exception:
             return False
 
+    subs_by_sport = getattr(provider, "providers", None) or {}
+
+    def _has_page_stats(g):
+        """F3 (Dec 22, 2026): would this game's PAGE serve any
+        stats block right now — the glance grid, the box-score
+        player lines riding the game dict, or a cached pregame
+        shell carrying team form / leaders? Health used to
+        count only the grid; on Dec 22 evening the shells and
+        lines were landing while the grid path spiralled, and
+        the surface cried empty over pages carrying numbers.
+        The instrument now measures what pages serve."""
+        if _has_stats(g):
+            return True
+        try:
+            if g.get("live_players"):
+                return True
+        except Exception:
+            pass
+        sub = subs_by_sport.get(g.get("sport"))
+        fn = getattr(sub, "pregame_serves_stats", None)
+        if fn is not None:
+            try:
+                return bool(fn(g.get("id")))
+            except Exception:
+                return False
+        return False
+
     signals = {"now": now, "process_age_s": now - _PROCESS_START}
     signals["scores"] = {
         "games": len(games),
@@ -1700,13 +1742,17 @@ def _gather_health_signals(now=None):
         signals[key] = {
             "games": len(cls),
             "with_stats": sum(1 for g in cls if _has_stats(g)),
+            "with_page_stats": sum(
+                1 for g in cls if _has_page_stats(g)),
             "last_landing_age_s": None,
+            "page_last_landing_age_s": None,
             "path_last_ok_age_s": None,
             "breaker_open": False,
         }
     games_ok_ages, stats_ok_ages = [], []
     games_breaker = stats_breaker = False
     landings = {"live": [], "finals": []}
+    page_landings = {"live": [], "finals": []}
     board_ages = []
     for sub in (getattr(provider, "providers", None) or {}).values():
         try:
@@ -1716,6 +1762,13 @@ def _gather_health_signals(now=None):
         for status, key in (("live", "live"), ("final", "finals")):
             if landed.get(status) is not None:
                 landings[key].append(landed[status])
+        try:
+            landed_page = sub.page_stats_landings(now)
+        except Exception:
+            landed_page = {}
+        for status, key in (("live", "live"), ("final", "finals")):
+            if landed_page.get(status) is not None:
+                page_landings[key].append(landed_page[status])
         try:
             clients = sub.client_health(now)
         except Exception:
@@ -1745,6 +1798,8 @@ def _gather_health_signals(now=None):
         signals["scores"]["snapshot_games"] = snap[1]
     for key in ("live", "finals"):
         signals[key]["last_landing_age_s"] = _min_age(landings[key])
+        signals[key]["page_last_landing_age_s"] = _min_age(
+            page_landings[key])
         signals[key]["path_last_ok_age_s"] = _min_age(stats_ok_ages)
         signals[key]["breaker_open"] = stats_breaker
 
