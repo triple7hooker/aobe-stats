@@ -473,6 +473,16 @@ class ApiSportsClient:
         # calling old data fresh.
         self._last_ok = {}
         self._stored_at = {}
+        # _last_empty maps a path to the epoch of its most
+        # recent EMPTY answer (a parsed 200 whose response list
+        # was empty) from a caller that opted into empty-answer
+        # handling (see get()'s empty_neg_ttl). Kept apart from
+        # _last_ok on purpose: an empty answer is the vendor
+        # answering with NO data, and letting it stamp the
+        # last-success clock made the health read claim the
+        # statistics path was healthy while no grid ever landed
+        # (Dec 22, 2026, landing diagnosis).
+        self._last_empty = {}
 
     def _key_lock(self, key):
         with _LOCK:
@@ -867,6 +877,18 @@ class ApiSportsClient:
             return None
         return (time.time() if now is None else now) - at
 
+    def last_empty_age(self, path, now=None):
+        """Seconds since this path's last EMPTY answer (a parsed
+        200 with an empty response list) from a caller using
+        empty-answer handling, or None when no caller has drawn
+        one this process. The split from last_ok_age is the
+        point: a path can be answering promptly and still be
+        landing nothing."""
+        at = self._last_empty.get(path)
+        if at is None:
+            return None
+        return (time.time() if now is None else now) - at
+
     def breaker_state(self, path, now=None, lane=""):
         """The path+lane's circuit-breaker state as plain data:
         whether it is open (and for how much longer), the
@@ -925,7 +947,7 @@ class ApiSportsClient:
               f"API never issues", flush=True)
 
     def get(self, path, params=None, ttl=TTL_SLATE, neg_ttl=0,
-            lane=""):
+            lane="", empty_neg_ttl=0):
         if not self.api_key:
             return None
         self._budget_load()
@@ -1038,10 +1060,21 @@ class ApiSportsClient:
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                       f"returned errors {errors!r} — request #{count} today",
                       flush=True)
+                # Dec 22, 2026 (landing fix): the lane MUST be
+                # passed here. This call dropped it, so every
+                # 200-with-errors refusal — the evening's dominant
+                # refusal shape — was charged to the DEFAULT lane:
+                # the page lane's breaker never tripped (health
+                # read breaker_open=false over bare grids for
+                # hours), _ratelimited_recently looked in the
+                # page lane and found nothing, so the param-
+                # spelling twins kept firing into rate limits,
+                # and a page-lane probe's verdict never cleared
+                # its probing flag.
                 self._note_failure(
                     path, key, neg_ttl,
                     "ratelimit" if _errors_ratelimit(errors)
-                    else "errors")
+                    else "errors", lane)
                 return hit[1] if hit else None  # stale, see above
             response = payload.get("response") if isinstance(payload, dict) else None
             if not isinstance(response, list):
@@ -1049,6 +1082,28 @@ class ApiSportsClient:
                       f"malformed envelope — request #{count} today",
                       flush=True)
                 self._note_failure(path, key, neg_ttl, "errors", lane)
+                return hit[1] if hit else None  # stale, see above
+            if not response and empty_neg_ttl:
+                # Dec 22, 2026 (landing fix): the vendor answered
+                # with NO rows. For a caller that opted in (the
+                # team-statistics fetches for live/final games),
+                # an empty answer is not a success: do not stamp
+                # the last-ok clock with it, do not cache it for
+                # the caller's full TTL (a final's first empty
+                # answer used to freeze its grid for the whole
+                # 3600s finals TTL), and do not feed the breaker
+                # (a just-tipped game honestly has no statistics
+                # yet). Negative-cache the ask for empty_neg_ttl
+                # so the retry cadence, not the cache, decides
+                # when to ask again, and stamp the empty clock
+                # so health can name the condition.
+                self._last_empty[path] = time.time()
+                with _LOCK:
+                    self._neg_cache[key] = \
+                        time.time() + empty_neg_ttl
+                print(f"[aobe-stats] api-sports {self.name}: GET {path} "
+                      f"{params or ''} answered EMPTY — request "
+                      f"#{count} today", flush=True)
                 return hit[1] if hit else None  # stale, see above
             print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                   f"{params or ''} — request #{count} today", flush=True)
