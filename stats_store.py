@@ -32,6 +32,16 @@ was already final: those numbers can never change again, and
 the providers treat a final-flagged row as permanent — served
 forever, never re-bought.
 
+Dec 22, 2026 (Statpad transition): a row also records WHICH
+feed landed it — the optional `source` column ("apisports" /
+"statpad"), added by a guarded migration so a store created
+before tonight gains it in place. Source is bookkeeping for
+the page's honest labeling (a stored serve can still say
+whose numbers they are); it changes nothing about what is
+stored or served. A store whose migration cannot run keeps
+working exactly as before, with source simply unrecorded:
+record() accepts and drops it, load_source() answers None.
+
 FAILURE DOCTRINE: this store is additive cover, never a new
 way to break. Every function here swallows its own errors.
 If the factory was never registered (tests, tooling), or the
@@ -48,7 +58,7 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS team_stats_store ("
     "sport TEXT NOT NULL, game_id TEXT NOT NULL, "
     "payload_json TEXT NOT NULL, landed_at REAL NOT NULL, "
-    "is_final INTEGER NOT NULL DEFAULT 0, "
+    "is_final INTEGER NOT NULL DEFAULT 0, source TEXT, "
     "PRIMARY KEY (sport, game_id))")
 
 _UPSERT_SQL = (
@@ -60,13 +70,28 @@ _UPSERT_SQL = (
     "landed_at = excluded.landed_at, "
     "is_final = excluded.is_final")
 
+_UPSERT_SOURCE_SQL = (
+    "INSERT INTO team_stats_store "
+    "(sport, game_id, payload_json, landed_at, is_final, source) "
+    "VALUES (?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(sport, game_id) DO UPDATE SET "
+    "payload_json = excluded.payload_json, "
+    "landed_at = excluded.landed_at, "
+    "is_final = excluded.is_final, "
+    "source = excluded.source")
+
 _SELECT_SQL = (
     "SELECT payload_json, landed_at, is_final FROM "
     "team_stats_store WHERE sport = ? AND game_id = ?")
 
+_SELECT_SOURCE_SQL = (
+    "SELECT source FROM team_stats_store "
+    "WHERE sport = ? AND game_id = ?")
+
 _factory = {"get_conn": None}
 _ensure_lock = threading.Lock()
 _ensured = {"done": False}
+_source_col = {"ok": False}
 _warned = {"bad_payload": False}
 
 
@@ -88,7 +113,13 @@ def _conn():
 def _ensure_table(conn):
     """Create the table once per process (idempotent DDL,
     once-guarded like counter.py's, so the hot paths never
-    pay a schema round trip per call)."""
+    pay a schema round trip per call). Also runs the guarded
+    source-column migration: a table created before the
+    Statpad transition has no `source` column, so it is
+    added in place when missing. A migration that cannot
+    run (an exotic connection wrapper, a locked store)
+    only costs the source bookkeeping — _source_col stays
+    False and every function proceeds without it."""
     if _ensured["done"]:
         return
     with _ensure_lock:
@@ -96,17 +127,33 @@ def _ensure_table(conn):
             return
         conn.execute(_SCHEMA_SQL)
         conn.commit()
+        try:
+            cols = [r[1] for r in conn.execute(
+                "PRAGMA table_info(team_stats_store)").fetchall()]
+            if cols and "source" not in cols:
+                conn.execute(
+                    "ALTER TABLE team_stats_store "
+                    "ADD COLUMN source TEXT")
+                conn.commit()
+            _source_col["ok"] = True
+        except Exception:
+            _source_col["ok"] = False
         _ensured["done"] = True
 
 
-def record(sport, game_id, payload, is_final, landed_at):
+def record(sport, game_id, payload, is_final, landed_at,
+           source=None):
     """Write-through: store one landed payload. `payload` is
     the mapped glance-grid dict the provider landed (both
     sides); `landed_at` is the epoch that data landed (the
     caller backdates it when the landing was served stale, so
-    the store never makes old data look new). Returns True
-    when the row landed. Any failure — no factory, store
-    down, payload not JSON-serializable — returns False and
+    the store never makes old data look new). `source` names
+    the feed that landed it ("apisports" / "statpad") and is
+    recorded when the store carries the column; it is pure
+    bookkeeping — a store without the column drops it and
+    the row lands exactly as before. Returns True when the
+    row landed. Any failure — no factory, store down,
+    payload not JSON-serializable — returns False and
     changes nothing: a landing the store cannot keep is still
     a landing, served from memory exactly as before."""
     if not payload:
@@ -127,13 +174,51 @@ def record(sport, game_id, payload, is_final, landed_at):
         if conn is None:
             return False
         _ensure_table(conn)
-        conn.execute(_UPSERT_SQL,
-                     (str(sport), str(game_id), body,
-                      float(landed_at), 1 if is_final else 0))
+        if _source_col["ok"]:
+            conn.execute(_UPSERT_SOURCE_SQL,
+                         (str(sport), str(game_id), body,
+                          float(landed_at), 1 if is_final else 0,
+                          str(source) if source else None))
+        else:
+            conn.execute(_UPSERT_SQL,
+                         (str(sport), str(game_id), body,
+                          float(landed_at), 1 if is_final else 0))
         conn.commit()
         return True
     except Exception:
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def load_source(sport, game_id):
+    """The feed that landed one game's stored row —
+    "apisports" / "statpad" — or None: no row, a row landed
+    before sources were recorded, no factory, a store
+    without the column, or the store unreachable. Same
+    failure doctrine as load(): every failure is a quiet
+    None, and the caller serves the payload unlabeled,
+    which is exactly the pre-transition behavior."""
+    conn = None
+    try:
+        conn = _conn()
+        if conn is None:
+            return None
+        _ensure_table(conn)
+        if not _source_col["ok"]:
+            return None
+        row = conn.execute(
+            _SELECT_SOURCE_SQL,
+            (str(sport), str(game_id))).fetchone()
+        if row is None or not row[0]:
+            return None
+        return str(row[0])
+    except Exception:
+        return None
     finally:
         if conn is not None:
             try:
