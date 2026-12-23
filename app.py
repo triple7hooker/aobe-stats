@@ -1984,7 +1984,13 @@ def _surface_health(now=None):
     # failure could not name its own cause from outside;
     # this block closes that. Read-only, defensive: any
     # surprise leaves health exactly as it was.
-    _sp = getattr(provider, "statpad", None)
+    try:
+        import sys as _sys
+        _pmod = _sys.modules.get("provider")
+        _sp = (getattr(_pmod, "statpad", None)
+               if _pmod is not None else None)
+    except Exception:
+        _sp = None
     if _sp is not None:
         try:
             health["statpad"] = {
