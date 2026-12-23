@@ -1975,6 +1975,27 @@ def _surface_health(now=None):
             "edge": _block("edge", signals["edge"]),
         },
     }
+    # Statpad co-source diagnostics (Dec 23, 2026, round 2):
+    # the gap-filler's own account of itself — whether it is
+    # keyed, how many calls it has made this process, why its
+    # most recent attempt missed, and how its most recent
+    # match was made. Round 1's last_miss() hook shipped
+    # unread by any surface, which is why the Dec 23 live
+    # failure could not name its own cause from outside;
+    # this block closes that. Read-only, defensive: any
+    # surprise leaves health exactly as it was.
+    _sp = getattr(provider, "statpad", None)
+    if _sp is not None:
+        try:
+            health["statpad"] = {
+                "enabled": _sp.enabled(),
+                "primary": _sp.primary_mode(),
+                "calls": _sp.call_count(),
+                "last_miss": _sp.last_miss(),
+                "last_match": _sp.last_match(),
+            }
+        except Exception:
+            pass
     _safeguard_log(health, now)
     return health
 
