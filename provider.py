@@ -1350,6 +1350,37 @@ _FETCH_POOL = ThreadPoolExecutor(max_workers=12,
 _POOL_LOCAL = threading.local()
 
 
+def _submit_fetch(fn, *args):
+    """Submit one fetch build to the shared pool, depth-marked.
+
+    Dec 23, 2026 (round 4): _parallel_map's anti-deadlock
+    guard runs a fan-out inline when the caller is already
+    inside a pool task (depth >= 1) — but it can only see
+    callers that entered through _parallel_map's own run()
+    wrapper. The layer builders (_enrich's parts, players,
+    pregame, scoring windows) submitted with raw
+    _FETCH_POOL.submit, which never sets the marker, so a
+    pool worker running an aggregation build entered
+    _parallel_map at depth 0, fanned its sub-fetches out to
+    the same pool and blocked on them. When a warm storm put
+    enough workers inside blocking fan-outs at once, every
+    worker was a parent waiting on children that could never
+    get a worker, and the pool seized for the life of the
+    process — game stats, player builds and every other
+    pool-fed layer silently stopped while the request-thread
+    paths (slate, scores, Edge) stayed healthy. Every fetch
+    build now goes through here, so a fan-out inside any pool
+    task runs inline on the task's own thread and the wait
+    graph stays acyclic."""
+    def run(*a):
+        _POOL_LOCAL.depth = getattr(_POOL_LOCAL, "depth", 0) + 1
+        try:
+            return fn(*a)
+        finally:
+            _POOL_LOCAL.depth -= 1
+    return _FETCH_POOL.submit(run, *args)
+
+
 def _parallel_map(fn, items):
     """fn over items on the shared fetch pool, results in input
     order. One item runs inline — no pool hop for the common
@@ -1802,6 +1833,9 @@ class RealProviderMixin:
     # finishes behind the scenes and fills the caches (Dec 13, 2026 —
     # game pages hung 25s+ when the feeds answered slowly).
     ENRICH_WAIT_S = 2.0
+    # A submitted enrich part that has not finished inside
+    # this window is treated as wedged and evicted (round 4).
+    ENRICH_INFLIGHT_EVICT_S = 300
     LAYER_WAIT_S = 2.0
     # An EMPTY player build (a crawl that failed or raced a
     # rate limit) is cached only this long, not the full player
@@ -1888,7 +1922,7 @@ class RealProviderMixin:
         self._warm_since = 0.0  # when the running warm pass began
         self._warm_latch_log_at = 0.0  # stuck-latch log throttle
         self._warm_lock = threading.Lock()
-        self._enrich_inflight = set()   # (game id, part) fetches out
+        self._enrich_inflight = {}   # (game id, part) -> (future, epoch out)
         self._players_inflight = set()  # game ids, props build out
         self._pregame_inflight = set()  # game ids, pregame build out
         self._scoring_cache = {}    # game id -> (epoch, window|None):
@@ -2892,12 +2926,32 @@ class RealProviderMixin:
 
         def submit(part, fn, *args):
             key = (gid, part)
-            if key in self._enrich_inflight:
-                return
-            fut = _FETCH_POOL.submit(fn, *args)
-            self._enrich_inflight.add(key)
-            fut.add_done_callback(
-                lambda f, k=key: self._enrich_inflight.discard(k))
+            out = self._enrich_inflight.get(key)
+            if out is not None:
+                ofut, oat = out
+                if not ofut.done() and \
+                        now - oat <= self.ENRICH_INFLIGHT_EVICT_S:
+                    return
+                # Finished but not yet swept, or out so long it
+                # can only be wedged (round 4: one hung fetch
+                # used to silence its game for the life of the
+                # process): this build starts fresh. The old
+                # future's sweep checks identity, so it cannot
+                # evict the replacement when it finally stirs.
+                if not ofut.done():
+                    print(f"[aobe-stats] {self.sport}: evicting "
+                          f"a wedged {part} fetch for game {gid} "
+                          f"(out {int(now - oat)}s) and retrying",
+                          flush=True)
+                self._enrich_inflight.pop(key, None)
+            fut = _submit_fetch(fn, *args)
+            self._enrich_inflight[key] = (fut, now)
+
+            def _sweep(f, k=key):
+                cur = self._enrich_inflight.get(k)
+                if cur is not None and cur[0] is f:
+                    self._enrich_inflight.pop(k, None)
+            fut.add_done_callback(_sweep)
             futs[part] = fut
 
         stats_cadence = TTL_GAME_STATS if live else 900
@@ -3046,7 +3100,7 @@ class RealProviderMixin:
             return cached[1] if cached else []
         g = next((x for x in (self._slate or []) if x["id"] == game_id),
                  None)
-        fut = _FETCH_POOL.submit(self._fetch_players, g, meta)
+        fut = _submit_fetch(self._fetch_players, g, meta)
         self._players_inflight.add(game_id)
 
         def _land(f, gid=game_id):
@@ -3145,7 +3199,7 @@ class RealProviderMixin:
                  None)
         if g is None:
             return None
-        fut = _FETCH_POOL.submit(self._fetch_pregame, g, meta)
+        fut = _submit_fetch(self._fetch_pregame, g, meta)
         self._pregame_inflight.add(game_id)
 
         def _land(f, gid=game_id, status=g["status"]):
@@ -3207,7 +3261,7 @@ class RealProviderMixin:
 
     def _submit_scoring_build(self, g, meta):
         game_id = g["id"]
-        fut = _FETCH_POOL.submit(self._fetch_scoring_window, g, meta)
+        fut = _submit_fetch(self._fetch_scoring_window, g, meta)
         self._scoring_inflight.add(game_id)
 
         def _land(f, gid=game_id):
@@ -5730,9 +5784,9 @@ class AllSportsProvider:
             return
         futs = []
         for gid in ids:
-            futs.append(_FETCH_POOL.submit(self.game, gid))
+            futs.append(_submit_fetch(self.game, gid))
             if players:
-                futs.append(_FETCH_POOL.submit(
+                futs.append(_submit_fetch(
                     self.players_for_game, gid))
         deadline = time.time() + deadline_s
         for f in futs:
