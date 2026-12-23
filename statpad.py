@@ -48,6 +48,26 @@ bend it.
 FAILURE DOCTRINE: like stats_store, this module never
 raises into a caller. Any transport error, bad JSON, or
 shape surprise answers None — the pre-Statpad behavior.
+
+DEC 23, 2026 — THE EMPTY TEAMS LIST. The first real test
+(the morning after this module deployed) found the grids
+still bare with Statpad wired in. Cause, verified against
+Statpad's own published sample bodies — the untrimmed real
+API responses they offer for download (NBA, NCAAB, NFL,
+NCAAF): the box score's `teams` list, the team-totals list
+this module was built to read, ships EMPTY (`"teams": []`,
+`"period_scores": []` too) while `players` is fully
+populated. The docs describe the totals list; the API does
+not currently fill it. So fetch_team_stats now derives a
+team's totals from its player lines whenever the totals
+list does not describe the team — the same counting stats,
+summed. On the vendor's own NCAAB sample the player sums
+reproduce the final exactly (Wagner 41, UConn 83). The
+official totals, when Statpad starts filling them, still
+win: the teams list is read first, player sums second.
+And because the silent-None doctrine made this failure
+invisible for hours, the module now records the reason
+for its most recent miss (last_miss()) for diagnostics.
 """
 
 import json
@@ -77,6 +97,7 @@ _DENVER = ZoneInfo("America/Denver")
 _lock = threading.Lock()
 _last_call = {"at": 0.0}
 _calls = {"n": 0}
+_last_miss = {"reason": None, "at": 0.0}
 _games_cache = {}   # (league, key) -> (fetched_at, games, teams)
 _box_cache = {}     # (league, game_id) -> (fetched_at, box)
 
@@ -109,12 +130,31 @@ def call_count():
     return _calls["n"]
 
 
+def _note_miss(reason):
+    """Record why the most recent gap-fill attempt missed
+    (Dec 23, 2026 — diagnostics only; behavior is unchanged:
+    a miss is still a silent None to the caller)."""
+    _last_miss["reason"] = reason
+    _last_miss["at"] = time.time()
+
+
+def last_miss():
+    """A copy of the most recent miss record:
+    {"reason": str|None, "at": epoch}. Reasons:
+    "no-key", "league-unsupported", "games-list-unreachable",
+    "no-matching-game", "scores-disagree", "ambiguous-match",
+    "boxscore-unreachable", "box-has-no-team-stats"."""
+    return dict(_last_miss)
+
+
 def reset_for_tests():
     with _lock:
         _games_cache.clear()
         _box_cache.clear()
         _calls["n"] = 0
         _last_call["at"] = 0.0
+        _last_miss["reason"] = None
+        _last_miss["at"] = 0.0
 
 
 # -- transport -----------------------------------------------------
@@ -294,10 +334,13 @@ def _find_game(league, game):
         day = datetime.now(_DENVER).strftime("%Y-%m-%d")
         queries.append(({"date": day, "tz": "America/Denver"},
                         f"date:{day}"))
+    saw_list = False
+    saw_disagree = False
     for params, cache_key in queries:
         listed = _games_list(league, params, cache_key)
         if not listed:
             continue
+        saw_list = True
         games, _teams = listed
         found = []
         for sp in games:
@@ -319,10 +362,23 @@ def _find_game(league, game):
                 found.append((sp, False))
             elif swapped and _scores_agree(game, sp, True):
                 found.append((sp, True))
+            elif direct or swapped:
+                # The teams matched; only the printed scores
+                # kept this candidate out (Dec 23, 2026 —
+                # recorded so a live-feed timing skew is
+                # distinguishable from a missing game).
+                saw_disagree = True
         if len(found) == 1:
             return found[0]
         if len(found) > 1:
+            _note_miss("ambiguous-match")
             return None  # ambiguous: honest empty (doctrine)
+    if not saw_list:
+        _note_miss("games-list-unreachable")
+    elif saw_disagree:
+        _note_miss("scores-disagree")
+    else:
+        _note_miss("no-matching-game")
     return None
 
 
@@ -418,15 +474,114 @@ def _bb_inputs(stats, pts):
             "pts": pts}
 
 
+def _player_lines(box, team_id):
+    """The stat dicts of one team's player lines in a box
+    score — the part of the box Statpad actually fills
+    (Dec 23, 2026; see the module header)."""
+    for entry in box.get("players") or []:
+        if isinstance(entry, dict) \
+                and entry.get("team_id") == team_id:
+            yield entry.get("stats") or {}
+
+
+def _bb_inputs_from_players(box, team_id, pts):
+    """One team's basketball counting inputs summed from its
+    player lines — the fallback when the box score's teams
+    list does not describe the team (today: always, the list
+    ships empty). Same return contract as _bb_inputs. The
+    turnover input is the sum of PLAYER turnovers: team
+    turnovers (shot-clock violations and the like, which the
+    totals list carries as the gap between `turnovers` and
+    `total_turnovers`) have no player to hang on, so the
+    input runs a little light rather than inventing them.
+    A core code no line carries at all answers None — a sum
+    over nothing is not a statistic."""
+    keys = ("field_goals_made", "field_goals_att",
+            "free_throws_att", "offensive_rebounds",
+            "defensive_rebounds", "three_points_made")
+    sums = dict.fromkeys(keys, 0.0)
+    present = set()
+    tov = 0.0
+    tov_seen = False
+    for stats in _player_lines(box, team_id):
+        bb = stats.get("basketball") or {}
+        for k in keys:
+            v = _num(bb.get(k))
+            if v is not None:
+                sums[k] += v
+                present.add(k)
+        v = _num(bb.get("turnovers"))
+        if v is not None:
+            tov += v
+            tov_seen = True
+    if len(present) < len(keys) or not tov_seen:
+        return None
+    return {"fgm": sums["field_goals_made"],
+            "fga": sums["field_goals_att"],
+            "fta": sums["free_throws_att"], "tov": tov,
+            "oreb": sums["offensive_rebounds"],
+            "dreb": sums["defensive_rebounds"],
+            "tpm": sums["three_points_made"], "pts": pts}
+
+
+def _fb_flat_from_players(box, team_id):
+    """One team's football totals derivable from its player
+    lines: total yards (passing + rushing, the feed's own
+    lines — sack yardage rides wherever the feed puts it,
+    exactly as the official box score books it) and
+    turnovers (fumbles lost + interceptions thrown). Third
+    downs, red zone and plays are situational, not player
+    sums, so they stay absent and the label layer omits
+    them — the honest-thin rule the NCAAF note in STAGE.md
+    already states for this source."""
+    yards = 0.0
+    seen_yards = False
+    to = 0.0
+    seen_to = False
+    for stats in _player_lines(box, team_id):
+        pas = stats.get("passing") or {}
+        rus = stats.get("rushing") or {}
+        fum = stats.get("fumbles") or {}
+        py = _num(pas.get("net_yards"))
+        if py is None:
+            py = _num(pas.get("yards"))
+        ry = _num(rus.get("yards"))
+        for v in (py, ry):
+            if v is not None:
+                yards += v
+                seen_yards = True
+        parts = [_num(fum.get("lost")),
+                 _num(pas.get("interceptions"))]
+        if any(p is not None for p in parts):
+            to += sum(p or 0.0 for p in parts)
+            seen_to = True
+    flat = {}
+    if seen_yards:
+        flat["total_yards"] = yards
+    if seen_to:
+        flat["turnovers"] = to
+    return flat
+
+
 def _team_points(box, sp_game, team_id, is_home):
     """A team's points for the ratings derivation: the game's
-    printed score first, else the sum of its period scores
-    in the box score."""
+    printed score first, else the sum of its players' points
+    (Dec 23, 2026), else the sum of its period scores in the
+    box score (also shipped empty in the vendor's samples —
+    kept last, for the day it fills)."""
     score = sp_game.get("home_score" if is_home else "away_score")
     if isinstance(score, int):
         return float(score)
     total = 0
     seen = False
+    for stats in _player_lines(box, team_id):
+        pts = _num((stats.get("basketball") or {}).get("points"))
+        if pts is not None:
+            total += pts
+            seen = True
+    if seen:
+        return float(total)
+    total = 0
     for ps in box.get("period_scores") or []:
         if isinstance(ps, dict) and ps.get("team_id") == team_id:
             pts = _num(ps.get("points"))
@@ -447,17 +602,20 @@ def fetch_team_stats(sport, game, minutes=None):
     computes the same way (elapsed minutes live, 60 final).
     """
     if not enabled():
+        _note_miss("no-key")
         return None
     league = str(game.get("league") or "").lower()
     if league not in ("nfl", "ncaaf", "nba", "ncaab"):
+        _note_miss("league-unsupported")
         return None
     found = _find_game(league, game)
     if not found:
-        return None
+        return None  # _find_game recorded the reason
     sp_game, swapped = found
     is_final = game.get("status") == "final"
     box = _boxscore(league, sp_game["id"], is_final)
     if not box:
+        _note_miss("boxscore-unreachable")
         return None
     by_team = {}
     for entry in box.get("teams") or []:
@@ -465,19 +623,27 @@ def fetch_team_stats(sport, game, minutes=None):
             by_team[entry["team_id"]] = entry.get("stats") or {}
     home_id = sp_game.get("home_team_id")
     away_id = sp_game.get("away_team_id")
-    if home_id not in by_team or away_id not in by_team:
+    if not home_id or not away_id:
+        _note_miss("box-has-no-team-stats")
         return None
     # OUR home side is Statpad's home side unless the match
     # came in swapped; the payload is keyed by OUR sides.
     our_home_id, our_away_id = (away_id, home_id) if swapped \
         else (home_id, away_id)
     if sport == "football":
+        # The official totals list first; the player-line
+        # sums when it does not describe the team (Dec 23,
+        # 2026 — today the list ships empty; see header).
+        def flat_for(team_id):
+            flat = _fb_flat(by_team.get(team_id))
+            return flat or _fb_flat_from_players(box, team_id)
         away = apisports.af_team_labels(
-            _fb_flat(by_team[our_away_id]), minutes)
+            flat_for(our_away_id), minutes)
         home = apisports.af_team_labels(
-            _fb_flat(by_team[our_home_id]), minutes)
+            flat_for(our_home_id), minutes)
         common = [k for k in away if k in home]
         if not common:
+            _note_miss("box-has-no-team-stats")
             return None
         return {"away": {k: away[k] for k in common},
                 "home": {k: home[k] for k in common}}
@@ -486,7 +652,16 @@ def fetch_team_stats(sport, game, minutes=None):
                                 is_home=not swapped)
         away_pts = _team_points(box, sp_game, our_away_id,
                                 is_home=swapped)
-        return apisports.bb_labels_pair(
-            _bb_inputs(by_team[our_home_id], home_pts),
-            _bb_inputs(by_team[our_away_id], away_pts))
+        home_in = _bb_inputs(by_team.get(our_home_id), home_pts)
+        if home_in is None:
+            home_in = _bb_inputs_from_players(
+                box, our_home_id, home_pts)
+        away_in = _bb_inputs(by_team.get(our_away_id), away_pts)
+        if away_in is None:
+            away_in = _bb_inputs_from_players(
+                box, our_away_id, away_pts)
+        payload = apisports.bb_labels_pair(home_in, away_in)
+        if payload is None:
+            _note_miss("box-has-no-team-stats")
+        return payload
     return None
