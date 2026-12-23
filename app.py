@@ -5390,6 +5390,7 @@ HEADER = """
   <a class="{{ 'on' if request.path == '/' or request.path.startswith('/game') or request.path.startswith('/fight') else '' }}" href="{{ url_for('home') }}">Scores</a>
   <a class="{{ 'on' if request.path.startswith('/props') or request.path.startswith('/player') else '' }}" href="{{ url_for('props_board') }}">Props</a>
   <a class="{{ 'on' if request.path == '/edge' else '' }}" href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
+  <a class="{{ 'on' if request.path == '/baseball' else '' }}" href="{{ url_for('baseball_page') }}">Baseball</a>
   <a class="chatbtn {{ 'on' if request.path == '/chat' else '' }}" href="{{ url_for('chat_page') }}">Chat Room</a>
   <a class="{{ 'on' if request.path in ('/slip', '/ticket') else '' }}" href="{{ url_for('slip_page') if viewer_pro else url_for('pro_page') }}">My Ticket</a>
   <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">{% if paywall_on %}Pro{% else %}Advertise{% endif %}</a>
@@ -5971,6 +5972,9 @@ GAME = """<!doctype html>
 <h3 class="block">The numbers that matter{% if g.status != 'live' %} · season rates{% endif %}</h3>
 {% if g.stats_stale_age %}
 <p class="factnote">Updating — showing the latest numbers we have{% if g.stats_stale_age >= 120 %} (from {{ (g.stats_stale_age // 60)|int }} min ago){% endif %}. Fresh numbers land the moment the feed answers again.</p>
+{% endif %}
+{% if g.stats_source == 'statpad' %}
+<p class="factnote">Team numbers via Statpad.</p>
 {% endif %}
 <div class="statgrid">
   {% for label in stat_labels %}
@@ -7068,6 +7072,40 @@ SPONSORS_PAGE = """<!doctype html>
 </div></body></html>
 """
 
+# Baseball coming-soon page (Dec 22, 2026 — Randy's order:
+# "we could put something up there for baseball. Some kind of
+# message or something"). A static, honest message page: there
+# is NO baseball data on the site yet (the feed starts with
+# Spring Training, February 2027), so the page says exactly
+# that and shows nothing else. It calls no provider, reads no
+# slate, and renders the same whether the stats vendor is up
+# or down — a message page must never go bare and must never
+# invent numbers.
+BASEBALL_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
+<title>Baseball — AOBE Stats</title>
+<meta name="description" content="Baseball is coming to AOBE Stats — Spring Training, February 2027. Live scores and the full numbers that matter. No fake numbers, ever.">
+<link rel="canonical" href="https://aobestats.com/baseball">
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<h3 class="block">Baseball</h3>
+<div class="move">
+  <div class="note">Baseball is coming to AOBE Stats.
+  Spring Training — February 2027. Live scores and the full
+  numbers that matter, every game — same as football and
+  basketball. Until then, no fake numbers. When there's no
+  game, there's nothing to show — and we'd rather show you
+  nothing than something made up. Educated bets, not educated
+  guesses.</div>
+</div>
+""" + FOOTER + """
+</div></body></html>
+"""
+
 PRIVACY = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8004,6 +8042,16 @@ def sponsors_page():
         founding_spots=FOUNDING_SPOTS)
 
 
+@app.route("/baseball")
+def baseball_page():
+    # Baseball coming-soon (Dec 22, 2026): a static message
+    # page only — no provider call, no slate read, nothing that
+    # can go bare or invent a number. The feed arrives with
+    # Spring Training, February 2027; until then this page is
+    # the whole story, told straight.
+    return render_template_string(BASEBALL_PAGE)
+
+
 # ---------------------------------------------------------------------------
 # The Chat Room (Dec 20, 2026 — Randy's order).
 #
@@ -8206,7 +8254,8 @@ def sitemap():
     slate, so it never lists a game that is not there."""
     urls = [f"{SITE_URL}/", f"{SITE_URL}/props", f"{SITE_URL}/edge",
             f"{SITE_URL}/chat", f"{SITE_URL}/pro",
-            f"{SITE_URL}/sponsors", f"{SITE_URL}/privacy"]
+            f"{SITE_URL}/sponsors", f"{SITE_URL}/privacy",
+            f"{SITE_URL}/baseball"]
     for lg in DATA_LEAGUES:
         sport = LEAGUE_SPORT.get(lg)
         if sport:
