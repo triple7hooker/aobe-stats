@@ -1381,7 +1381,7 @@ def _parallel_map(fn, items):
     return list(_FETCH_POOL.map(run, items))
 
 
-def _twin_refused(client, path):
+def _twin_refused(client, path, lane=""):
     """True when a param-spelling fallback call (the "game" twin
     of an "id" ask, in the raw box-score / team-stats helpers)
     would only buy a second refusal: the path's last failure
@@ -1393,10 +1393,47 @@ def _twin_refused(client, path):
     moment (Dec 22, 2026). Duck-typed stub clients (tests,
     tooling) may not carry the probe: for them the twin always
     fires, exactly as before this fix."""
+    fn = getattr(client, "_ratelimited_recently", None)
+    if fn is None:
+        return False
     try:
-        return bool(client._ratelimited_recently(path))
+        return bool(fn(path, lane=lane))
+    except TypeError:
+        # A client from before the laned breakers: ask it the
+        # old way rather than treating it as never-refused.
+        try:
+            return bool(fn(path))
+        except Exception:
+            return False
     except Exception:
         return False
+
+
+def _get_laned(client, path, params, ttl, neg_ttl, lane):
+    """client.get() on a breaker lane (Dec 22, 2026 spiral fix),
+    for clients that carry the lane parameter. Duck-typed stub
+    clients (tests, tooling) whose get() predates lanes are
+    called exactly as before — the same tolerance _twin_refused
+    has always shown the probe it consults."""
+    try:
+        return client.get(path, params, ttl=ttl,
+                          neg_ttl=neg_ttl, lane=lane)
+    except TypeError:
+        return client.get(path, params, ttl=ttl, neg_ttl=neg_ttl)
+
+
+def _shell_serves_stats(built):
+    """True when a pregame shell carries any of the stats the
+    game page renders from it: the team-scoring windows
+    (team_form) or a team's player leaders. F3 (Dec 22, 2026):
+    health's page-truth test for the shell block — a shell with
+    neither is an empty build, not a landing."""
+    if not built:
+        return False
+    if built.get("team_form"):
+        return True
+    return any(t.get("has_leaders") or t.get("leaders")
+               for t in built.get("teams") or [])
 
 
 def _serve_stale_age(client, path, params):
@@ -1818,6 +1855,10 @@ class RealProviderMixin:
         self._af_form_degraded = {}  # team id -> same, per team form
         self._warm_seen = {}    # game id -> epoch of last warm build
         self._warm_busy = False
+        self._finals_warm_busy = False  # the lightweight finals
+        #                             stats pass has its own latch
+        #                             (Dec 22, 2026 spiral fix —
+        #                             see _maybe_warm_finals)
         self._warm_since = 0.0  # when the running warm pass began
         self._warm_latch_log_at = 0.0  # stuck-latch log throttle
         self._warm_lock = threading.Lock()
@@ -1851,6 +1892,20 @@ class RealProviderMixin:
         # label the page honestly.
         self._stats_ok_at = {}
         self._stats_serve = {}
+        # F3 (Dec 22, 2026): the PAGE-truth landing clock.
+        # _stats_ok_at above tracks only the glance grid
+        # (_fetch_stats). A game page serves three stats-bearing
+        # blocks — the grid, the pregame shell (team scoring
+        # windows + player leaders) and the box-score player
+        # lines — and on Dec 22 evening the shells and lines
+        # were landing while the grid path was spiralling, so
+        # health read "empty" for 46 minutes over pages that
+        # visibly carried numbers. _page_stats_ok_at stamps a
+        # class whenever ANY of the page's stats blocks lands
+        # for a game of that class, and health reads it beside
+        # the grid clock: grid bare + page blocks landing is
+        # degraded, never "empty".
+        self._page_stats_ok_at = {}
         self._slate_building = False
         self._slate_lock = threading.Lock()
         self._fixtures = {}     # game id -> (game dict, meta) for
@@ -2255,6 +2310,20 @@ class RealProviderMixin:
         # most once per 6h (the _warm_seen cadence above), their
         # stats riding the hour-long finals cache.
         due += [g["id"] for g in finals[:6]]
+        # Dec 22, 2026 (spiral fix): the finals ALSO get their
+        # own lightweight pass, fired now, on its own latch. F2
+        # put them back inside the rotation, but the rotation is
+        # a serial worker that runs the full props crawl for up
+        # to 20 live/upcoming games before it ever reaches the
+        # finals at the tail — on a busy evening a pass can run
+        # for many minutes, and a restart or a fresh slate resets
+        # the queue, so the finals' one stats fetch waited behind
+        # the heaviest work in the system while their pages stood
+        # empty. This pass runs game() only — the enrich, whose
+        # stats part is the page's core — so a final's numbers
+        # are attempted within moments of the slate landing, not
+        # at the end of the longest queue on the site.
+        self._maybe_warm_finals(finals)
         if not due:
             return
         with self._warm_lock:
@@ -2287,6 +2356,40 @@ class RealProviderMixin:
             self._warm_since = now
         threading.Thread(target=self._warm_worker, args=(due,),
                          daemon=True, name="aobe-warm").start()
+
+    def _maybe_warm_finals(self, finals):
+        """Start the lightweight finals stats pass (see the call
+        site in _maybe_warm_live): game() for at most 6 cadence-
+        due finals, on its own thread and latch, so the main
+        warm worker's progress can never starve it. The games
+        keep their place in the main rotation too — this pass
+        only guarantees the stats fetch is ATTEMPTED early; the
+        enrich marks it stamps make the rotation's later visit
+        a cache read."""
+        if not finals:
+            return
+        with self._warm_lock:
+            if self._finals_warm_busy:
+                return
+            self._finals_warm_busy = True
+        threading.Thread(
+            target=self._warm_finals_worker,
+            args=([g["id"] for g in finals[:6]],),
+            daemon=True, name="aobe-warm-finals").start()
+
+    def _warm_finals_worker(self, game_ids):
+        try:
+            for gid in game_ids:
+                if not self._warm_budget_ok():
+                    break
+                try:
+                    self.game(gid)
+                except Exception:
+                    pass
+                self._warm_seen[gid] = time.time()
+        finally:
+            with self._warm_lock:
+                self._finals_warm_busy = False
 
     # Dec 18, 2026 (dial-in pass, item 2): warm-rotation cap. One
     # warm pass builds at most this many games; the rest stay due
@@ -2507,6 +2610,7 @@ class RealProviderMixin:
                 # sub-surfaces) and carry the serve's stale age
                 # onto the game dict, where the page labels it.
                 self._stats_ok_at[g["status"]] = now
+                self._page_stats_ok_at[g["status"]] = now
                 stale_age = self._stats_serve.pop(gid, None)
                 if stale_age is not None:
                     g["stats_stale_age"] = stale_age
@@ -2549,6 +2653,9 @@ class RealProviderMixin:
         if landed:
             if lp:
                 g["live_players"] = lp
+                # F3: the box-score lines are one of the page's
+                # stats blocks — their landing is page truth too.
+                self._page_stats_ok_at[g["status"]] = now
             marks["players"] = now
 
     # -- players -------------------------------------------------------
@@ -2675,7 +2782,7 @@ class RealProviderMixin:
         fut = _FETCH_POOL.submit(self._fetch_pregame, g, meta)
         self._pregame_inflight.add(game_id)
 
-        def _land(f, gid=game_id):
+        def _land(f, gid=game_id, status=g["status"]):
             self._pregame_inflight.discard(gid)
             try:
                 built = f.result()
@@ -2683,6 +2790,10 @@ class RealProviderMixin:
                 print(f"[aobe-stats] {self.sport} pregame fetch failed: "
                       f"{exc}", flush=True)
                 built = None
+            if _shell_serves_stats(built):
+                # F3: a shell landing is a page-stats landing
+                # for the game's class, grid or no grid.
+                self._page_stats_ok_at[status] = time.time()
             self._pregame_ttl[gid] = (
                 self.DEGRADED_TTL_S
                 if self._pregame_degraded.pop(gid, False)
@@ -2900,10 +3011,24 @@ class RealProviderMixin:
         for name, client in self._clients.items():
             paths = {}
             for path in self.HEALTH_PATHS:
-                paths[path] = {
+                entry = {
                     "last_ok_age_s": client.last_ok_age(path, now),
                     "breaker": client.breaker_state(path, now),
                 }
+                if path == apisports.STATS_PATH:
+                    # Dec 22, 2026 (spiral fix): the statistics
+                    # breakers are laned — the headline state is
+                    # the PAGE lane's (the one game pages ride),
+                    # with each lane's state kept alongside so an
+                    # aggregation-lane trip reads as what it is
+                    # instead of blinding the page surface on
+                    # paper too.
+                    entry["breaker"] = client.breaker_state(
+                        path, now, "page")
+                    entry["lanes"] = {
+                        lane: client.breaker_state(path, now, lane)
+                        for lane in ("page", "aggregate")}
+                paths[path] = entry
             out[name] = {"requests_today": client.requests_today(),
                          "daily_budget": client.daily_budget,
                          "paths": paths}
@@ -2916,6 +3041,26 @@ class RealProviderMixin:
         now = time.time() if now is None else now
         return {status: (now - at)
                 for status, at in self._stats_ok_at.items()}
+
+    def page_stats_landings(self, now=None):
+        """F3: age (seconds) of the last PAGE-stats landing per
+        game status class — any of the game page's stats blocks
+        (glance grid, pregame shell, box-score lines) landing
+        for a game of that class — or None per class never
+        landed in this process. The grid clock above can read
+        "never" while this one is fresh; that split is exactly
+        the Dec 22 evening instrument bug."""
+        now = time.time() if now is None else now
+        return {status: (now - at)
+                for status, at in self._page_stats_ok_at.items()}
+
+    def pregame_serves_stats(self, game_id):
+        """F3: True when the cached pregame shell for this game
+        carries page stats (team form or leaders). Cache-only,
+        read-only — the health gather's per-game page-truth
+        test for the shell block."""
+        entry = self._pregame_cache.get(game_id)
+        return bool(entry and _shell_serves_stats(entry[1]))
 
     def props_supply(self, now=None):
         """The props supply behind this provider's board: how
@@ -3079,9 +3224,9 @@ class FootballProvider(RealProviderMixin, SportProvider):
         stats_ttl = TTL_GAME_STATS_FINAL \
             if game["status"] == "final" else TTL_GAME_STATS
         client = self._af()
-        raw = client.get("/games/statistics/teams",
-                         {"game": game["id"]}, ttl=stats_ttl,
-                         neg_ttl=apisports.TTL_PLAYER_FAIL)
+        raw = _get_laned(client, "/games/statistics/teams",
+                         {"game": game["id"]}, stats_ttl,
+                         apisports.TTL_PLAYER_FAIL, "page")
         # Safeguards (Dec 22, 2026): remember whether the answer
         # was served stale, so _enrich can label the page.
         self._stats_serve[game["id"]] = _serve_stale_age(
@@ -4096,7 +4241,7 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             raw, meta["home_id"], meta["away_id"],
             home_name=game["home"], away_name=game["away"])
 
-    def _bb_game_team_stats_raw(self, game_id, ttl):
+    def _bb_game_team_stats_raw(self, game_id, ttl, lane="page"):
         """Raw /games/statistics/teams response for one game. The
         documented game parameter is "id"; "game" — the odds
         endpoint's spelling — is tried once on failure. Two
@@ -4108,15 +4253,15 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         vendor's rate limit — then it could only buy a second
         refusal (see _twin_refused)."""
         client = self._bb()
-        raw = client.get("/games/statistics/teams",
-                         {"id": game_id}, ttl=ttl,
-                         neg_ttl=apisports.TTL_PLAYER_FAIL)
+        raw = _get_laned(client, "/games/statistics/teams",
+                         {"id": game_id}, ttl,
+                         apisports.TTL_PLAYER_FAIL, lane)
         served = {"id": game_id}
         if raw is None and not _twin_refused(
-                client, "/games/statistics/teams"):
-            raw = client.get("/games/statistics/teams",
-                             {"game": game_id}, ttl=ttl,
-                             neg_ttl=apisports.TTL_PLAYER_FAIL)
+                client, "/games/statistics/teams", lane):
+            raw = _get_laned(client, "/games/statistics/teams",
+                             {"game": game_id}, ttl,
+                             apisports.TTL_PLAYER_FAIL, lane)
             served = {"game": game_id}
         # Safeguards (Dec 22, 2026): record which spelling
         # answered and whether its data was served stale, keyed
@@ -4146,7 +4291,7 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             totals, played = {}, 0
             raws = _parallel_map(
                 lambda r: self._bb_game_team_stats_raw(
-                    r.get("id"), TTL_PLAYERS),
+                    r.get("id"), TTL_PLAYERS, lane="aggregate"),
                 finals)
             for raw in raws:
                 flat = apisports.bb_team_flat(raw, tid, game[side])
