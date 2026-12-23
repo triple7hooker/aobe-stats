@@ -1,0 +1,492 @@
+"""Statpad co-source for game-page team stats.
+
+Dec 22, 2026 — the dual-run transition. Randy's order: "Make
+the transition, switch to Statpad. Maintain what we have —
+can they both run together?" They can, and this module is
+the second runner. API-Sports stays fully wired (paid
+through Jan 11, 2027); Statpad stands beside it in the
+GAP-FILLER seat: when the primary's team-statistics answer
+for a game comes back empty — the failure that left the
+grids bare for six hours on Dec 22 — the providers ask
+Statpad for the same game instead, map its box score into
+the SAME glance-grid payload the API-Sports mappers produce
+(same label functions, same formats), and the landing flows
+through the exact path any landing takes: page render,
+landing clocks, and the durable store's write-through
+(stats_store.py, with the source recorded).
+
+A later flip needs no code change: STATS_PRIMARY=statpad
+makes the providers ask Statpad FIRST for live/final team
+stats, with API-Sports as the fallback. The default (unset,
+or anything else) is the gap-filler arrangement above.
+
+KEY DISCIPLINE: the key is read from the STATPAD_API_KEY
+environment variable at call time — never hardcoded, never
+logged. With no key set, enabled() is False, every entry
+point answers None without a network touch, and the site
+behaves exactly as it did before this module existed.
+
+BUDGET DISCIPLINE (the free tier is 2,500 requests a month
+at 1 request/second): REST only, no stream. Calls happen
+only for games the primary came back empty on. The day's
+games list is cached per league, so a whole slate's matching
+costs one list call; box scores cache per game; the client
+paces itself to one call per MIN_INTERVAL_S across the
+whole process. The providers add a per-game negative cache
+on top, so a game Statpad cannot describe is not re-asked
+every enrich cycle.
+
+MATCHING DOCTRINE: a Statpad game fills an API-Sports game
+only when BOTH teams match (name/market, with the alias as
+corroboration) and, when both feeds print a score, the
+scores agree under the match's orientation. Anything less
+— one side, two candidate games, a score that disagrees —
+answers None. Honest empty beats somebody else's numbers;
+that is the site's standing law, and a second feed does not
+bend it.
+
+FAILURE DOCTRINE: like stats_store, this module never
+raises into a caller. Any transport error, bad JSON, or
+shape surprise answers None — the pre-Statpad behavior.
+"""
+
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import apisports
+
+BASE = "https://api.statpad.dev"
+TIMEOUT_S = 8.0
+# Free tier: 1 request/second. The client paces every call
+# process-wide; tests may lower this, production must not
+# raise it above the tier's rate.
+MIN_INTERVAL_S = 1.05
+_GAMES_TTL_S = 120.0        # a league-day's list, per process
+_BOX_TTL_S = 90.0           # a live game's box score
+_BOX_FINAL_TTL_S = 3600.0   # a finished game's box score
+_MAX_PAGES = 3              # games-list pages followed per day
+_DENVER = ZoneInfo("America/Denver")
+
+_lock = threading.Lock()
+_last_call = {"at": 0.0}
+_calls = {"n": 0}
+_games_cache = {}   # (league, key) -> (fetched_at, games, teams)
+_box_cache = {}     # (league, game_id) -> (fetched_at, box)
+
+
+# -- configuration -------------------------------------------------
+
+def api_key():
+    """The Statpad key from the environment, or None. Read at
+    call time so a key set (or rotated) in Render takes effect
+    without a code change — and so tests can toggle it."""
+    return os.environ.get("STATPAD_API_KEY") or None
+
+
+def enabled():
+    return bool(api_key())
+
+
+def primary_mode():
+    """True when STATS_PRIMARY names Statpad: the providers
+    then ask Statpad first and API-Sports second. Anything
+    else — unset included — is the gap-filler arrangement."""
+    return (os.environ.get("STATS_PRIMARY") or "") \
+        .strip().lower() == "statpad"
+
+
+def call_count():
+    """Process-wide Statpad calls made (tests and burn
+    accounting read this; nothing in production depends on
+    it)."""
+    return _calls["n"]
+
+
+def reset_for_tests():
+    with _lock:
+        _games_cache.clear()
+        _box_cache.clear()
+        _calls["n"] = 0
+        _last_call["at"] = 0.0
+
+
+# -- transport -----------------------------------------------------
+
+def _get(path, params=None):
+    """One paced, keyed GET against the Statpad API. Parsed
+    JSON on success; None on ANY failure — no key, transport
+    error, non-200, bad JSON. Never raises."""
+    key = api_key()
+    if not key:
+        return None
+    url = BASE + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    with _lock:
+        wait = MIN_INTERVAL_S - (time.monotonic() - _last_call["at"])
+        if wait > 0:
+            time.sleep(wait)
+        _last_call["at"] = time.monotonic()
+        _calls["n"] += 1
+    req = urllib.request.Request(url, headers={
+        "Authorization": "Bearer " + key,
+        "Accept": "application/json",
+        "User-Agent": "aobe-stats/1.0 (statpad co-source)",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            body = resp.read()
+    except Exception:
+        return None
+    try:
+        return json.loads(body.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _cursor_of(payload):
+    """The next-page cursor from a list payload, in whatever
+    shape it arrived (a bare string, or an object carrying
+    one), or None when the list is complete."""
+    cur = (payload or {}).get("next_cursor")
+    if isinstance(cur, str):
+        return cur or None
+    if isinstance(cur, dict):
+        for k in ("cursor", "next", "after", "id"):
+            v = cur.get(k)
+            if isinstance(v, str) and v:
+                return v
+    return None
+
+
+def _games_list(league, params, cache_key):
+    """The games for one league query (a schedule day, or a
+    from/to window), following up to _MAX_PAGES pages.
+    Returns (games, teams_by_id) or None on failure. Cached
+    per query: a slate's worth of gap-fills costs one list
+    call, not one per game."""
+    now = time.monotonic()
+    hit = _games_cache.get((league, cache_key))
+    if hit is not None and now - hit[0] < _GAMES_TTL_S:
+        return hit[1], hit[2]
+    games, teams = [], {}
+    page_params = dict(params)
+    for _ in range(_MAX_PAGES):
+        payload = _get(f"/v1/{league}/games", page_params)
+        if not isinstance(payload, dict):
+            if not games:
+                return None
+            break
+        for g in payload.get("data") or []:
+            if isinstance(g, dict):
+                games.append(g)
+        for t in payload.get("teams") or []:
+            if isinstance(t, dict) and t.get("id"):
+                teams[t["id"]] = t
+        cursor = _cursor_of(payload)
+        if not cursor:
+            break
+        page_params = dict(params, cursor=cursor)
+    _games_cache[(league, cache_key)] = (now, games, teams)
+    return games, teams
+
+
+def _boxscore(league, game_id, is_final):
+    """One game's box score, cached per game (long for
+    finals — their numbers cannot change; the durable store
+    is the permanent cover, this cache only spares repeat
+    asks inside one process)."""
+    now = time.monotonic()
+    hit = _box_cache.get((league, game_id))
+    if hit is not None:
+        ttl = _BOX_FINAL_TTL_S if is_final else _BOX_TTL_S
+        if now - hit[0] < ttl:
+            return hit[1]
+    payload = _get(f"/v1/{league}/games/{game_id}/boxscore")
+    if not isinstance(payload, dict):
+        return None
+    _box_cache[(league, game_id)] = (now, payload)
+    return payload
+
+
+# -- matching --------------------------------------------------------
+
+def _norm(text):
+    return apisports.norm_team_name(text or "")
+
+
+def _side_match(our_name, our_abbr, market, name, alias):
+    """Does one of Statpad's teams describe OUR team? Strong
+    on names: our full name equals their market (the school /
+    city half) or their market+name combined, or one contains
+    the other with a sane length. The alias (abbreviation)
+    corroborates: alias + a market that appears in our name
+    also matches. Anything weaker is not a match — see the
+    module's matching doctrine."""
+    ours = _norm(our_name)
+    mkt = _norm(market)
+    combined = _norm(f"{market or ''} {name or ''}")
+    if ours and mkt and (ours == mkt or ours == combined
+                         or combined.startswith(ours)
+                         or (len(ours) >= 4 and ours in combined)):
+        return True
+    if our_abbr and alias \
+            and str(our_abbr).upper() == str(alias).upper() \
+            and mkt and (mkt in ours or ours in combined):
+        return True
+    return False
+
+
+def _game_side_idents(game, side):
+    """(market, name, alias) Statpad prints for one side of
+    one of its games."""
+    return (game.get(f"{side}_team_market"),
+            game.get(f"{side}_team_name"),
+            game.get(f"{side}_team_alias"))
+
+
+def _scores_agree(game, sp_game, swapped):
+    """When both feeds print a score, the match must agree
+    with it under its orientation. A feed that has not
+    printed one yet (None) cannot disagree."""
+    ours = (game.get("away_score"), game.get("home_score"))
+    if not all(isinstance(v, int) for v in ours):
+        return True
+    if swapped:
+        theirs = (sp_game.get("home_score"), sp_game.get("away_score"))
+    else:
+        theirs = (sp_game.get("away_score"), sp_game.get("home_score"))
+    if not all(isinstance(v, int) for v in theirs):
+        return True
+    return ours == theirs
+
+
+def _find_game(league, game):
+    """Statpad's game for OUR game dict, or None. Tries the
+    game's Denver schedule day first, then one from/to
+    window around its start (a late game can sit on either
+    side of a date line depending on the feed's day). Both
+    teams must match, exactly one candidate may survive,
+    and printed scores must agree."""
+    start_ts = game.get("start_ts")
+    queries = []
+    if start_ts:
+        day = datetime.fromtimestamp(start_ts, _DENVER) \
+            .strftime("%Y-%m-%d")
+        queries.append(({"date": day, "tz": "America/Denver"},
+                        f"date:{day}"))
+        frm = datetime.utcfromtimestamp(start_ts - 20 * 3600) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+        to = datetime.utcfromtimestamp(start_ts + 8 * 3600) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+        queries.append(({"from": frm, "to": to},
+                        f"win:{int(start_ts // 3600)}"))
+    else:
+        day = datetime.now(_DENVER).strftime("%Y-%m-%d")
+        queries.append(({"date": day, "tz": "America/Denver"},
+                        f"date:{day}"))
+    for params, cache_key in queries:
+        listed = _games_list(league, params, cache_key)
+        if not listed:
+            continue
+        games, _teams = listed
+        found = []
+        for sp in games:
+            if not isinstance(sp, dict) or not sp.get("id"):
+                continue
+            hm = _game_side_idents(sp, "home")
+            am = _game_side_idents(sp, "away")
+            direct = (
+                _side_match(game.get("away"), game.get("away_abbr"),
+                            *am)
+                and _side_match(game.get("home"),
+                                game.get("home_abbr"), *hm))
+            swapped = (
+                _side_match(game.get("away"), game.get("away_abbr"),
+                            *hm)
+                and _side_match(game.get("home"),
+                                game.get("home_abbr"), *am))
+            if direct and _scores_agree(game, sp, False):
+                found.append((sp, False))
+            elif swapped and _scores_agree(game, sp, True):
+                found.append((sp, True))
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            return None  # ambiguous: honest empty (doctrine)
+    return None
+
+
+# -- mapping ---------------------------------------------------------
+
+def _num(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _fb_flat(stats):
+    """One team's Statpad football totals, curated into the
+    flat vocabulary apisports.af_team_labels already reads —
+    so a Statpad landing formats EXACTLY like an API-Sports
+    one (same labels, same rate strings). Codes per Statpad's
+    football docs (teams list): offense carries first_downs,
+    yards, turnovers and (NFL) plays / yards_per_play /
+    red_zone_*; the recorded-sample efficiency spelling
+    (third_down_att / third_down_conv) is accepted too.
+    A code Statpad does not fill stays absent, and the label
+    layer simply omits that label — never an invented one."""
+    stats = stats or {}
+    off = stats.get("offense") or {}
+    pas = stats.get("passing") or {}
+    fum = stats.get("fumbles") or {}
+    eff = stats.get("efficiency") or {}
+    flat = {}
+    yards = _num(off.get("yards"))
+    if yards is not None:
+        flat["total_yards"] = yards
+    plays = _num(off.get("plays"))
+    if plays is not None:
+        flat["total_plays"] = plays
+    ypp = _num(off.get("yards_per_play"))
+    if ypp is not None:
+        flat["yards_per_play"] = ypp
+    conv = _num(off.get("third_down_conversions"))
+    if conv is None:
+        conv = _num(eff.get("third_down_conv"))
+    att = _num(off.get("third_down_attempts"))
+    if att is None:
+        att = _num(eff.get("third_down_att"))
+    if conv is not None:
+        flat["third_down_conversions"] = conv
+    if att is not None:
+        flat["third_down_attempts"] = att
+    rzm = _num(off.get("red_zone_made"))
+    rza = _num(off.get("red_zone_attempts"))
+    if rzm is not None:
+        flat["red_zone_made"] = rzm
+    if rza is not None:
+        flat["red_zone_attempts"] = rza
+    to = _num(off.get("turnovers"))
+    if to is None:
+        parts = [_num(fum.get("lost")), _num(pas.get("interceptions"))]
+        if any(p is not None for p in parts):
+            to = sum(p or 0.0 for p in parts)
+    if to is not None:
+        flat["turnovers"] = to
+    return flat
+
+
+def _bb_inputs(stats, pts):
+    """One team's Statpad basketball totals as the counting
+    inputs apisports.bb_labels_pair derives from — the same
+    contract _bb_stat_inputs fills on the API-Sports side, so
+    the ratings math and formats are identical. Codes per
+    Statpad's basketball docs (teams list, one `basketball`
+    category). pts comes from the game's score (the totals
+    list carries no points code)."""
+    bb = (stats or {}).get("basketball") or {}
+    fgm = _num(bb.get("field_goals_made"))
+    fga = _num(bb.get("field_goals_att"))
+    fta = _num(bb.get("free_throws_att"))
+    tov = _num(bb.get("total_turnovers"))
+    if tov is None:
+        tov = _num(bb.get("turnovers"))
+    oreb = _num(bb.get("offensive_rebounds"))
+    dreb = _num(bb.get("defensive_rebounds"))
+    tpm = _num(bb.get("three_points_made"))
+    if None in (fgm, fga, fta, tov, oreb, dreb):
+        return None
+    return {"fgm": fgm, "fga": fga, "fta": fta, "tov": tov,
+            "oreb": oreb, "dreb": dreb, "tpm": tpm or 0.0,
+            "pts": pts}
+
+
+def _team_points(box, sp_game, team_id, is_home):
+    """A team's points for the ratings derivation: the game's
+    printed score first, else the sum of its period scores
+    in the box score."""
+    score = sp_game.get("home_score" if is_home else "away_score")
+    if isinstance(score, int):
+        return float(score)
+    total = 0
+    seen = False
+    for ps in box.get("period_scores") or []:
+        if isinstance(ps, dict) and ps.get("team_id") == team_id:
+            pts = _num(ps.get("points"))
+            if pts is not None:
+                total += pts
+                seen = True
+    return float(total) if seen else None
+
+
+def fetch_team_stats(sport, game, minutes=None):
+    """The glance-grid payload for one game from Statpad —
+    {"away": {label: value}, "home": {...}} in the exact
+    shape (and formats) the API-Sports mappers return — or
+    None: no key, no matching game, an unusable box score,
+    any failure. `sport` is the provider's ("football" /
+    "basketball"); the league comes from the game itself.
+    `minutes` is the football pace input the API-Sports path
+    computes the same way (elapsed minutes live, 60 final).
+    """
+    if not enabled():
+        return None
+    league = str(game.get("league") or "").lower()
+    if league not in ("nfl", "ncaaf", "nba", "ncaab"):
+        return None
+    found = _find_game(league, game)
+    if not found:
+        return None
+    sp_game, swapped = found
+    is_final = game.get("status") == "final"
+    box = _boxscore(league, sp_game["id"], is_final)
+    if not box:
+        return None
+    by_team = {}
+    for entry in box.get("teams") or []:
+        if isinstance(entry, dict) and entry.get("team_id"):
+            by_team[entry["team_id"]] = entry.get("stats") or {}
+    home_id = sp_game.get("home_team_id")
+    away_id = sp_game.get("away_team_id")
+    if home_id not in by_team or away_id not in by_team:
+        return None
+    # OUR home side is Statpad's home side unless the match
+    # came in swapped; the payload is keyed by OUR sides.
+    our_home_id, our_away_id = (away_id, home_id) if swapped \
+        else (home_id, away_id)
+    if sport == "football":
+        away = apisports.af_team_labels(
+            _fb_flat(by_team[our_away_id]), minutes)
+        home = apisports.af_team_labels(
+            _fb_flat(by_team[our_home_id]), minutes)
+        common = [k for k in away if k in home]
+        if not common:
+            return None
+        return {"away": {k: away[k] for k in common},
+                "home": {k: home[k] for k in common}}
+    if sport == "basketball":
+        home_pts = _team_points(box, sp_game, our_home_id,
+                                is_home=not swapped)
+        away_pts = _team_points(box, sp_game, our_away_id,
+                                is_home=swapped)
+        return apisports.bb_labels_pair(
+            _bb_inputs(by_team[our_home_id], home_pts),
+            _bb_inputs(by_team[our_away_id], away_pts))
+    return None
