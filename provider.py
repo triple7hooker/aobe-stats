@@ -2756,8 +2756,22 @@ class RealProviderMixin:
                     minutes = None
             elif game["status"] == "final":
                 minutes = 60.0
-        payload = statpad.fetch_team_stats(self.sport, game,
-                                           minutes)
+        try:
+            payload = statpad.fetch_team_stats(
+                self.sport, game, minutes)
+        except Exception as exc:
+            # Dec 23, 2026 (round 3): the module's doctrine is
+            # never to raise — but a raise must never be able
+            # to vanish either. Name it in the module's own
+            # miss record and in the log, then take the
+            # ordinary miss path below (negative cache, honest
+            # empty) exactly as a recorded miss does.
+            statpad.note_miss(
+                "exception:" + exc.__class__.__name__)
+            print(f"[aobe-stats] statpad gap-fill raised "
+                  f"{exc.__class__.__name__} for game {gid} "
+                  f"({exc})", flush=True)
+            payload = None
         if payload:
             self._statpad_neg.pop(gid, None)
             self._stats_source_pending[gid] = "statpad"
@@ -2768,6 +2782,90 @@ class RealProviderMixin:
             return payload
         self._statpad_neg[gid] = now
         return None
+
+    def _apply_stats_landing(self, g, stats, at):
+        """Apply one landed team-stats payload to its game
+        dict, exactly as a landing has always been applied:
+        the payload on the dict, the landing clocks stamped
+        per status class (the health endpoint's last-good
+        ages), the serve's stale age carried for the page's
+        label, the landing's source labeled, any stored
+        serve replaced, the write-through to the durable
+        store, and the enrich mark stamped. Shared by
+        _enrich's collect path (the fetch finished inside
+        the deadline) and _stats_late_catch (it finished
+        after) — a landing is a landing either way, and the
+        bookkeeping must not differ by which thread noticed
+        first. (Extracted Dec 23, 2026, round 3; the body is
+        the collect path's own, unchanged.)"""
+        gid = g["id"]
+        g["stats"] = stats
+        # Safeguards (Dec 22, 2026): stamp the landing
+        # per status class (the health endpoint's
+        # last-good age for the live and finals
+        # sub-surfaces) and carry the serve's stale age
+        # onto the game dict, where the page labels it.
+        self._stats_ok_at[g["status"]] = at
+        self._page_stats_ok_at[g["status"]] = at
+        stale_age = self._stats_serve.pop(gid, None)
+        if stale_age is not None:
+            g["stats_stale_age"] = stale_age
+        else:
+            g.pop("stats_stale_age", None)
+        # Statpad transition (Dec 22, 2026): a landing
+        # the gap-filler produced carries its source
+        # onto the game dict, where the page labels it;
+        # an API-Sports landing clears any source a
+        # previous serve left behind. Either way the
+        # write-through below records the true source
+        # with the stored row.
+        source = self._stats_source_pending.pop(gid, None)
+        if source:
+            g["stats_source"] = source
+        else:
+            g.pop("stats_source", None)
+        # Persistence layer (Dec 22, 2026): fresh data
+        # replaces any stored serve on this dict, and
+        # the landing is written through to the durable
+        # store so the NEXT drought — or the next
+        # process — has it to serve.
+        g.pop("stats_from_store", None)
+        self._stats_store_put(
+            g, stats, stale_age,
+            source=source or "apisports")
+        self._enrich_at.setdefault(gid, {})["stats"] = at
+
+    def _stats_late_catch(self, g, fut):
+        """Done-callback for a stats fetch that outran
+        _enrich's collect deadline (Dec 23, 2026, round 3).
+        The future has finished by the time this runs: a
+        payload it carries is applied as the landing it
+        always was; an empty result changes nothing (the
+        enrich that submitted it already took the honest-
+        empty path, and the failure cadence governs the
+        retry); an exception is the fetch's own business —
+        since round 3 the Statpad module records its own
+        exceptions as miss reasons, and the API-Sports
+        client logs its refusals, so nothing here needs to
+        speak for it. Logged (throttled per provider) so
+        the rescue is visible in the site's own record."""
+        try:
+            payload = fut.result()
+        except Exception:
+            return
+        if not payload:
+            return
+        last_log = getattr(self, "_late_stats_log_at", 0.0)
+        now = time.time()
+        if now - last_log >= 300:
+            self._late_stats_log_at = now
+            print(f"[aobe-stats] {self.sport}: stats for game "
+                  f"{g['id']} landed AFTER the enrich deadline "
+                  f"and were applied by the late catch "
+                  f"(source "
+                  f"{self._stats_source_pending.get(g['id']) or 'apisports'})",
+                  flush=True)
+        self._apply_stats_landing(g, payload, now)
 
     def _enrich(self, g):
         meta = self._meta.get(g["id"])
@@ -2852,43 +2950,27 @@ class RealProviderMixin:
                 return True, None
 
         landed, stats = collect("stats")
+        if not landed:
+            # Dec 23, 2026 (round 3): the stats fetch is still
+            # running past the collect deadline. Its result
+            # used to die with this call's local futures dict
+            # — a completed Statpad fill (the primary's empty
+            # answer, the list call, the pacing pause and the
+            # box call together run past the 2s page budget)
+            # was computed in full and then dropped, attempt
+            # after attempt, leaving a recorded match, no
+            # miss and no landing. The late catch applies it
+            # when it finishes: the page that paid for this
+            # build has already rendered honestly, and the
+            # landing reaches the slate dict, the landing
+            # clocks and the durable store moments later.
+            _sfut = futs.get("stats")
+            if _sfut is not None:
+                _sfut.add_done_callback(
+                    lambda f, g=g: self._stats_late_catch(g, f))
         if landed:
             if stats:
-                g["stats"] = stats
-                # Safeguards (Dec 22, 2026): stamp the landing
-                # per status class (the health endpoint's
-                # last-good age for the live and finals
-                # sub-surfaces) and carry the serve's stale age
-                # onto the game dict, where the page labels it.
-                self._stats_ok_at[g["status"]] = now
-                self._page_stats_ok_at[g["status"]] = now
-                stale_age = self._stats_serve.pop(gid, None)
-                if stale_age is not None:
-                    g["stats_stale_age"] = stale_age
-                else:
-                    g.pop("stats_stale_age", None)
-                # Statpad transition (Dec 22, 2026): a landing
-                # the gap-filler produced carries its source
-                # onto the game dict, where the page labels it;
-                # an API-Sports landing clears any source a
-                # previous serve left behind. Either way the
-                # write-through below records the true source
-                # with the stored row.
-                source = self._stats_source_pending.pop(gid, None)
-                if source:
-                    g["stats_source"] = source
-                else:
-                    g.pop("stats_source", None)
-                # Persistence layer (Dec 22, 2026): fresh data
-                # replaces any stored serve on this dict, and
-                # the landing is written through to the durable
-                # store so the NEXT drought — or the next
-                # process — has it to serve.
-                g.pop("stats_from_store", None)
-                self._stats_store_put(
-                    g, stats, stale_age,
-                    source=source or "apisports")
-                marks["stats"] = now
+                self._apply_stats_landing(g, stats, now)
             else:
                 # Landed nothing: retry on the short failure
                 # cadence, not the part's full one (see
