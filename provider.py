@@ -1409,15 +1409,19 @@ def _twin_refused(client, path, lane=""):
         return False
 
 
-def _get_laned(client, path, params, ttl, neg_ttl, lane):
+def _get_laned(client, path, params, ttl, neg_ttl, lane,
+               empty_neg_ttl=0):
     """client.get() on a breaker lane (Dec 22, 2026 spiral fix),
     for clients that carry the lane parameter. Duck-typed stub
     clients (tests, tooling) whose get() predates lanes are
     called exactly as before — the same tolerance _twin_refused
-    has always shown the probe it consults."""
+    has always shown the probe it consults. empty_neg_ttl
+    (landing fix) rides the same pass-through: a client too old
+    to know it falls back to the pre-landing call shape."""
     try:
         return client.get(path, params, ttl=ttl,
-                          neg_ttl=neg_ttl, lane=lane)
+                          neg_ttl=neg_ttl, lane=lane,
+                          empty_neg_ttl=empty_neg_ttl)
     except TypeError:
         return client.get(path, params, ttl=ttl, neg_ttl=neg_ttl)
 
@@ -1906,6 +1910,16 @@ class RealProviderMixin:
         # the grid clock: grid bare + page blocks landing is
         # degraded, never "empty".
         self._page_stats_ok_at = {}
+        # Landing fix (Dec 22, 2026): the SHAPE of the last
+        # team-statistics answer per game id — row count, the
+        # team ids its rows carry, the flattened stat keys per
+        # side, whether the mapper produced labels. Written by
+        # _note_stats_shape on every _fetch_stats, read by the
+        # admin probe: the instrument that separates "the vendor
+        # is answering empty" from "the vendor answers in a
+        # shape the (UNVERIFIED) mappers cannot read", the two
+        # suspects the Dec 22 evening spiral left standing.
+        self._stats_shape = {}
         self._slate_building = False
         self._slate_lock = threading.Lock()
         self._fixtures = {}     # game id -> (game dict, meta) for
@@ -2382,11 +2396,27 @@ class RealProviderMixin:
             for gid in game_ids:
                 if not self._warm_budget_ok():
                     break
+                built = None
                 try:
-                    self.game(gid)
+                    built = self.game(gid)
                 except Exception:
                     pass
-                self._warm_seen[gid] = time.time()
+                if built is not None and \
+                        (built.get("stats") or {}).get("away"):
+                    self._warm_seen[gid] = time.time()
+                else:
+                    # Dec 22, 2026 (landing fix): the stamp used
+                    # to be unconditional, so a final whose stats
+                    # fetch landed nothing was marked warmed for
+                    # the full 6h cadence — the pass had "run",
+                    # the grid stayed bare, and nothing retried
+                    # the game until the next day-part. A final
+                    # that did not land retries on the short
+                    # retry cadence instead (the backdate is
+                    # against the 21600s finals cadence filter
+                    # in _maybe_warm_live).
+                    self._warm_seen[gid] = \
+                        time.time() - 21600 + self.WARM_RETRY_S
         finally:
             with self._warm_lock:
                 self._finals_warm_busy = False
@@ -3002,6 +3032,46 @@ class RealProviderMixin:
                     "/teams/statistics", "/games/statistics/players",
                     "/odds")
 
+    def _note_stats_shape(self, game_id, raw, meta, mapped,
+                          home_name=None, away_name=None,
+                          client=None):
+        """Remember the SHAPE of one team-statistics answer for
+        the admin probe (see _stats_shape in _init_real): row
+        count, the team ids the rows carry, the flattened stat
+        keys found for each side, and whether the mapper made
+        labels. Schema only — never payload values. Diagnostics
+        must never break the fetch they describe: any surprise
+        here is swallowed."""
+        try:
+            rec = {"at": time.time(),
+                   "rows": len(raw) if isinstance(raw, list)
+                   else None,
+                   "mapped": bool(mapped)}
+            if client is not None:
+                # When nothing came back, say whether the fetch
+                # just drew an EMPTY answer (the client's empty
+                # clock is fresh) or a refusal / cache refusal
+                # (it is not) — the probe's sharpest split.
+                _lea = getattr(client, "last_empty_age", None)
+                rec["empty_answer_age_s"] = (
+                    _lea(apisports.STATS_PATH)
+                    if _lea is not None else None)
+            if isinstance(raw, list) and raw:
+                rec["team_ids"] = [
+                    (r.get("team") or {}).get("id")
+                    for r in raw[:4] if isinstance(r, dict)]
+                sides = apisports._assign_stat_sides(
+                    raw, (meta or {}).get("home_id"),
+                    (meta or {}).get("away_id"),
+                    home_name, away_name)
+                rec["flat_keys"] = {
+                    side: sorted(flat.keys())[:48]
+                    for side, flat in sides.items()}
+                rec["sides_joined"] = sorted(sides.keys())
+            self._stats_shape[game_id] = rec
+        except Exception:
+            pass
+
     def client_health(self, now=None):
         """Per created client: today's spend and, per vendor
         path, the age of the last successful fetch and the
@@ -3011,8 +3081,11 @@ class RealProviderMixin:
         for name, client in self._clients.items():
             paths = {}
             for path in self.HEALTH_PATHS:
+                _lea = getattr(client, "last_empty_age", None)
                 entry = {
                     "last_ok_age_s": client.last_ok_age(path, now),
+                    "last_empty_age_s": _lea(path, now)
+                    if _lea is not None else None,
                     "breaker": client.breaker_state(path, now),
                 }
                 if path == apisports.STATS_PATH:
@@ -3226,12 +3299,33 @@ class FootballProvider(RealProviderMixin, SportProvider):
         client = self._af()
         raw = _get_laned(client, "/games/statistics/teams",
                          {"game": game["id"]}, stats_ttl,
-                         apisports.TTL_PLAYER_FAIL, "page")
+                         apisports.TTL_PLAYER_FAIL, "page",
+                         apisports.TTL_PLAYER_FAIL)
+        served = {"game": game["id"]}
+        if not raw and not _twin_refused(
+                client, "/games/statistics/teams", "page"):
+            # Dec 22, 2026 (landing fix): this call never had
+            # the param-spelling fallback the players call got.
+            # The players endpoint's documented param is "id";
+            # if the teams endpoint wants the same spelling,
+            # asking only with "game" draws an empty answer
+            # forever and the grid can never land. Try "id"
+            # once on failure — twin-guarded exactly like the
+            # basketball helper, so under a rate limit it can
+            # never double the burn.
+            raw = _get_laned(client, "/games/statistics/teams",
+                             {"id": game["id"]}, stats_ttl,
+                             apisports.TTL_PLAYER_FAIL, "page",
+                             apisports.TTL_PLAYER_FAIL)
+            served = {"id": game["id"]}
         # Safeguards (Dec 22, 2026): remember whether the answer
         # was served stale, so _enrich can label the page.
         self._stats_serve[game["id"]] = _serve_stale_age(
-            client, "/games/statistics/teams", {"game": game["id"]})
+            client, "/games/statistics/teams", served) \
+            if raw is not None else None
         if not raw:
+            self._note_stats_shape(game["id"], raw, meta, None,
+                                   client=client)
             return None
         if game["status"] == "live":
             minutes = apisports.af_minutes_elapsed(meta)
@@ -3239,10 +3333,15 @@ class FootballProvider(RealProviderMixin, SportProvider):
             minutes = 60.0
         else:
             minutes = None
-        return apisports.map_af_team_stats(
+        mapped = apisports.map_af_team_stats(
             raw, meta["home_id"], meta["away_id"], minutes,
             home_name=self._feed_team_name(game, meta, "home"),
             away_name=self._feed_team_name(game, meta, "away"))
+        self._note_stats_shape(
+            game["id"], raw, meta, mapped,
+            home_name=self._feed_team_name(game, meta, "home"),
+            away_name=self._feed_team_name(game, meta, "away"))
+        return mapped
 
     def _fetch_af_season_stats(self, game, meta):
         """Season-rate glance stats for an upcoming football game:
@@ -4236,10 +4335,16 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             if game["status"] == "final" else TTL_GAME_STATS
         raw = self._bb_game_team_stats_raw(game["id"], stats_ttl)
         if not raw:
+            self._note_stats_shape(game["id"], raw, meta, None,
+                                   client=self._bb())
             return None
-        return apisports.map_bb_team_stats(
+        mapped = apisports.map_bb_team_stats(
             raw, meta["home_id"], meta["away_id"],
             home_name=game["home"], away_name=game["away"])
+        self._note_stats_shape(
+            game["id"], raw, meta, mapped,
+            home_name=game["home"], away_name=game["away"])
+        return mapped
 
     def _bb_game_team_stats_raw(self, game_id, ttl, lane="page"):
         """Raw /games/statistics/teams response for one game. The
@@ -4255,13 +4360,15 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         client = self._bb()
         raw = _get_laned(client, "/games/statistics/teams",
                          {"id": game_id}, ttl,
-                         apisports.TTL_PLAYER_FAIL, lane)
+                         apisports.TTL_PLAYER_FAIL, lane,
+                         apisports.TTL_PLAYER_FAIL)
         served = {"id": game_id}
         if raw is None and not _twin_refused(
                 client, "/games/statistics/teams", lane):
             raw = _get_laned(client, "/games/statistics/teams",
                              {"game": game_id}, ttl,
-                             apisports.TTL_PLAYER_FAIL, lane)
+                             apisports.TTL_PLAYER_FAIL, lane,
+                             apisports.TTL_PLAYER_FAIL)
             served = {"game": game_id}
         # Safeguards (Dec 22, 2026): record which spelling
         # answered and whether its data was served stale, keyed
