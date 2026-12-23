@@ -53,6 +53,7 @@ from datetime import datetime, timedelta
 
 import apisports
 import oddsapi
+import stats_store
 from apisports import (
     TTL_GAME_STATS,
     TTL_GAME_STATS_FINAL,
@@ -1819,6 +1820,13 @@ class RealProviderMixin:
     # landed fetch keeps its full cadence; only the failure
     # mark is backdated, and only by the difference.
     STATS_FAIL_RETRY_S = 120
+    # Persistence layer (Dec 22, 2026): how long a durable-store
+    # MISS for one game is trusted before the store is asked
+    # again (see _stats_store_get). Hits are trusted for the
+    # life of the process — the write-through refreshes them —
+    # so this only bounds how stale a "never landed" answer can
+    # be for a game another surface lands in the meantime.
+    _STATS_STORE_MISS_TTL = 120
     # A pregame build whose team form was decided while some games
     # were unprobed (failed fetches) is provisional: it is cached
     # for this long, not the full player TTL, so the next look
@@ -1920,6 +1928,20 @@ class RealProviderMixin:
         # shape the (UNVERIFIED) mappers cannot read", the two
         # suspects the Dec 22 evening spiral left standing.
         self._stats_shape = {}
+        # Persistence layer (Dec 22, 2026): per-game cache of
+        # durable-store lookups for team stats — game id ->
+        # (row, checked_at), row being stats_store.load()'s
+        # (payload, landed_at, is_final) or None. A landed row
+        # is cached for the life of the process (the
+        # write-through below refreshes it on every landing);
+        # a miss is re-checked at most once per
+        # _STATS_STORE_MISS_TTL so a game that lands later —
+        # here or on another surface — is picked up without a
+        # store read on every enrich. The store itself is
+        # stats_store.py: additive cover only, and every one
+        # of its failures reads as "no row", which is exactly
+        # the pre-store behavior.
+        self._stats_store_cache = {}
         self._slate_building = False
         self._slate_lock = threading.Lock()
         self._fixtures = {}     # game id -> (game dict, meta) for
@@ -2284,6 +2306,25 @@ class RealProviderMixin:
         finals = [g for g in (self._slate or [])
                   if g["status"] == "final"
                   and now - self._warm_seen.get(g["id"], 0) >= 21600]
+        # Persistence layer (Dec 22, 2026): a final whose
+        # permanent numbers are already in the durable store
+        # leaves the warm queue entirely — it is warm, from the
+        # store, and no pass may spend a vendor call re-buying
+        # numbers that cannot change. The check runs BEFORE any
+        # build is queued, and the game takes a full warm stamp
+        # so it does not re-enter the due list (and re-pay the
+        # store read) every tick. _enrich applies the same rule
+        # on the page path, so a stored final is covered even
+        # if it reaches a build some other way.
+        if finals:
+            kept = []
+            for g in finals:
+                row = self._stats_store_get(g["id"])
+                if row is not None and row[2]:
+                    self._warm_seen[g["id"]] = now
+                else:
+                    kept.append(g)
+            finals = kept
         # Full-slate rotation (Dec 16, 2026): the cycle used to
         # cap itself at 12 upcoming games and 24 total, so on a
         # 66-game slate most games were NEVER warmed — and /props,
@@ -2569,6 +2610,58 @@ class RealProviderMixin:
         self._enrich(g)
         return g
 
+    # -- durable team-stats store (Dec 22, 2026) ----------------
+    # The persistence layer's provider side. The store itself
+    # (stats_store.py) never raises and answers None for every
+    # failure, so everything below degrades to the pre-store
+    # behavior on its own; these helpers only add the per-game
+    # lookup cache and the serve/write plumbing _enrich and the
+    # warmer share.
+
+    def _stats_store_get(self, game_id):
+        """The durable store's row for one game —
+        (payload, landed_at, is_final) — or None. Cached per
+        process (see _init_real): a hit is final until the
+        write-through replaces it; a miss is re-checked after
+        _STATS_STORE_MISS_TTL."""
+        now = time.time()
+        hit = self._stats_store_cache.get(game_id)
+        if hit is not None:
+            row, checked_at = hit
+            if row is not None or \
+                    now - checked_at < self._STATS_STORE_MISS_TTL:
+                return row
+        row = stats_store.load(self.sport, game_id)
+        self._stats_store_cache[game_id] = (row, now)
+        return row
+
+    def _stats_store_put(self, game, payload, stale_age):
+        """Write-through for one landing: the payload goes to
+        the durable store stamped with the epoch its data
+        actually landed — backdated by the serve's stale age
+        when the client served the landing from its own
+        last-good cache, so a stored row never makes old data
+        look new — and the lookup cache takes the same row."""
+        landed_at = time.time() - (stale_age or 0)
+        is_final = game["status"] == "final"
+        if stats_store.record(self.sport, game["id"], payload,
+                              is_final, landed_at):
+            self._stats_store_cache[game["id"]] = (
+                (payload, landed_at, is_final), time.time())
+
+    def _serve_stats_from_store(self, g, row, now):
+        """Put a stored payload on the game dict the way a
+        landing is put there — plus the two honest labels: the
+        store marker (health counts the grid as serving saved
+        numbers, never as a fresh landing) and the stale age
+        at its TRUE value, so the page's existing label reads
+        "(from N min ago)" with the real N. The landing clocks
+        are deliberately NOT stamped: no landing happened."""
+        payload, landed_at, _is_final = row
+        g["stats"] = payload
+        g["stats_from_store"] = landed_at
+        g["stats_stale_age"] = max(0.0, now - landed_at)
+
     def _enrich(self, g):
         meta = self._meta.get(g["id"])
         if meta is None:
@@ -2603,7 +2696,28 @@ class RealProviderMixin:
             futs[part] = fut
 
         stats_cadence = TTL_GAME_STATS if live else 900
-        if now - marks.get("stats", 0) > stats_cadence:
+        # Persistence layer (Dec 22, 2026): a final whose
+        # permanent numbers are already in the durable store is
+        # served from the store and the vendor is NEVER asked
+        # for them again — the store check happens here, before
+        # any submit, so neither a page view nor a warm pass can
+        # spend a call re-buying numbers that cannot change.
+        # The mark takes the full cadence: the serve is a
+        # landing-grade serve, and re-checking sooner would
+        # only re-read the same row. A row landed while the
+        # game was still live (not final-flagged) does NOT take
+        # this shortcut — the true final numbers may still
+        # differ by the last plays, so the fetch below runs and
+        # this row serves only as the failure fallback.
+        store_served_final = False
+        if g["status"] == "final":
+            row = self._stats_store_get(gid)
+            if row is not None and row[2]:
+                self._serve_stats_from_store(g, row, now)
+                marks["stats"] = now
+                store_served_final = True
+        if not store_served_final and \
+                now - marks.get("stats", 0) > stats_cadence:
             submit("stats", self._fetch_stats, g, meta)
         if now - marks.get("odds", 0) > odds_ttl:
             submit("odds", self._fetch_lines, g, meta, odds_ttl)
@@ -2646,6 +2760,13 @@ class RealProviderMixin:
                     g["stats_stale_age"] = stale_age
                 else:
                     g.pop("stats_stale_age", None)
+                # Persistence layer (Dec 22, 2026): fresh data
+                # replaces any stored serve on this dict, and
+                # the landing is written through to the durable
+                # store so the NEXT drought — or the next
+                # process — has it to serve.
+                g.pop("stats_from_store", None)
+                self._stats_store_put(g, stats, stale_age)
                 marks["stats"] = now
             else:
                 # Landed nothing: retry on the short failure
@@ -2653,6 +2774,18 @@ class RealProviderMixin:
                 # STATS_FAIL_RETRY_S) — a refusal must not
                 # freeze a grid for 15 minutes.
                 self._stats_serve.pop(gid, None)
+                # Persistence layer (Dec 22, 2026): before the
+                # honest empty, the durable store gets its say.
+                # A game that has EVER landed has a row; serving
+                # it — labeled at its true age by the existing
+                # stale mechanism — is the whole point of the
+                # store. A game with no row keeps the honest
+                # empty it has today. Either way the retry
+                # cadence is the failure cadence: a stored serve
+                # must not suppress the heal attempts.
+                row = self._stats_store_get(gid)
+                if row is not None:
+                    self._serve_stats_from_store(g, row, now)
                 marks["stats"] = now - max(
                     0, stats_cadence - self.STATS_FAIL_RETRY_S)
         # Live lines move fast: a live game's odds re-poll every
