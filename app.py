@@ -969,6 +969,18 @@ def _stats_diag_probe(sub, game):
         rec["stats_landed"] = False
         rec["reason"] = f"probe raised {exc.__class__.__name__}"
         return rec
+    # Landing fix (Dec 22, 2026): the SHAPE of the answer the
+    # probe's own fetch just drew — rows, team ids, flattened
+    # stat keys per side — recorded by the provider on every
+    # _fetch_stats. This is what separates "the vendor answered
+    # empty" (rows 0) from "the vendor answered in a shape the
+    # mappers cannot read" (rows 2, keys named here), the two
+    # suspects the evening's spiral left standing.
+    shape = (getattr(sub, "_stats_shape", None) or {}).get(
+        game.get("id"))
+    if shape is not None:
+        rec["raw_shape"] = dict(
+            shape, age_s=round(time.time() - shape["at"], 1))
     if not stats:
         rec["stats_landed"] = False
         rec["reason"] = ("fetch returned nothing — vendor refusal, "
@@ -1612,6 +1624,19 @@ def _surface_states(s):
                 state, reason = "ok", \
                     "finals stats landing; coverage fills by " \
                     "warm rotation"
+        # Landing fix (Dec 22, 2026): when nothing has landed
+        # but the statistics path is drawing EMPTY answers, name
+        # that in the reason. "No stats landing" over a path
+        # whose last success reads fresh looks like a fetch
+        # problem; a vendor answering with no rows is a data
+        # problem, and the alarm text should say which.
+        if gs["games"] > 0 and gs["with_stats"] == 0 and \
+                gs.get("path_last_empty_age_s") is not None and \
+                gs["path_last_empty_age_s"] <= 900:
+            reason += (
+                " — the vendor is answering statistics calls "
+                "with no data (last empty answer "
+                f"{int(gs['path_last_empty_age_s'])}s ago)")
         out[name] = {"state": state, "reason": reason,
                      "last_good_age_s": last_good}
 
@@ -1750,6 +1775,7 @@ def _gather_health_signals(now=None):
             "breaker_open": False,
         }
     games_ok_ages, stats_ok_ages = [], []
+    stats_empty_ages = []
     games_breaker = stats_breaker = False
     landings = {"live": [], "finals": []}
     page_landings = {"live": [], "finals": []}
@@ -1783,6 +1809,8 @@ def _gather_health_signals(now=None):
             spath = paths.get("/games/statistics/teams") or {}
             if spath.get("last_ok_age_s") is not None:
                 stats_ok_ages.append(spath["last_ok_age_s"])
+            if spath.get("last_empty_age_s") is not None:
+                stats_empty_ages.append(spath["last_empty_age_s"])
             if (spath.get("breaker") or {}).get("open"):
                 stats_breaker = True
         try:
@@ -1801,6 +1829,8 @@ def _gather_health_signals(now=None):
         signals[key]["page_last_landing_age_s"] = _min_age(
             page_landings[key])
         signals[key]["path_last_ok_age_s"] = _min_age(stats_ok_ages)
+        signals[key]["path_last_empty_age_s"] = _min_age(
+            stats_empty_ages)
         signals[key]["breaker_open"] = stats_breaker
 
     try:
