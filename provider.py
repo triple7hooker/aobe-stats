@@ -53,6 +53,7 @@ from datetime import datetime, timedelta
 
 import apisports
 import oddsapi
+import statpad
 import stats_store
 from apisports import (
     TTL_GAME_STATS,
@@ -1827,6 +1828,19 @@ class RealProviderMixin:
     # so this only bounds how stale a "never landed" answer can
     # be for a game another surface lands in the meantime.
     _STATS_STORE_MISS_TTL = 120
+    # Statpad transition (Dec 22, 2026): how long a Statpad
+    # miss for one game is trusted before Statpad is asked
+    # again. The gap-filler only fires when API-Sports came
+    # back empty, and the enrich failure cadence retries the
+    # primary every STATS_FAIL_RETRY_S — without this cache a
+    # game Statpad cannot describe (no match, no box score)
+    # would be re-asked on every retry and burn the free
+    # tier's small monthly budget on a drought night. Five
+    # minutes bounds the waste; a game that Statpad starts
+    # describing mid-drought is picked up within one cache
+    # life, and Statpad's own list/box caches absorb the
+    # rest (see statpad.py).
+    _STATPAD_NEG_TTL = 300
     # A pregame build whose team form was decided while some games
     # were unprobed (failed fetches) is provisional: it is cached
     # for this long, not the full player TTL, so the next look
@@ -1942,6 +1956,22 @@ class RealProviderMixin:
         # of its failures reads as "no row", which is exactly
         # the pre-store behavior.
         self._stats_store_cache = {}
+        # Statpad transition (Dec 22, 2026): the co-source's
+        # bookkeeping. _statpad_neg: game id -> epoch of the
+        # last Statpad miss (see _STATPAD_NEG_TTL).
+        # _stats_source_pending: game id -> the feed whose
+        # landing is in flight ("statpad"), popped by _enrich
+        # when the landing is applied so the page can label
+        # the source and the write-through can record it.
+        # _stats_source_cache: game id -> the source the
+        # durable store recorded for its row, so a store serve
+        # labels its source too. Sources ride BESIDE the
+        # payload, never inside it: the grid's labels are the
+        # payload's keys, and a bookkeeping key would render
+        # as a bogus stat row.
+        self._statpad_neg = {}
+        self._stats_source_pending = {}
+        self._stats_source_cache = {}
         self._slate_building = False
         self._slate_lock = threading.Lock()
         self._fixtures = {}     # game id -> (game dict, meta) for
@@ -2633,21 +2663,39 @@ class RealProviderMixin:
                 return row
         row = stats_store.load(self.sport, game_id)
         self._stats_store_cache[game_id] = (row, now)
+        if row is not None \
+                and game_id not in self._stats_source_cache:
+            # Statpad transition (Dec 22, 2026): remember
+            # which feed landed the row, so a store serve can
+            # label its source beside its true age. A store
+            # that never recorded one answers None and the
+            # serve stays unlabeled — the pre-transition
+            # behavior.
+            src = stats_store.load_source(self.sport, game_id)
+            if src:
+                self._stats_source_cache[game_id] = src
         return row
 
-    def _stats_store_put(self, game, payload, stale_age):
+    def _stats_store_put(self, game, payload, stale_age,
+                         source=None):
         """Write-through for one landing: the payload goes to
         the durable store stamped with the epoch its data
         actually landed — backdated by the serve's stale age
         when the client served the landing from its own
         last-good cache, so a stored row never makes old data
-        look new — and the lookup cache takes the same row."""
+        look new — and the lookup cache takes the same row.
+        `source` names the feed that landed it ("apisports" /
+        "statpad") and is recorded with the row when given,
+        so a later store serve can still say whose numbers
+        they are."""
         landed_at = time.time() - (stale_age or 0)
         is_final = game["status"] == "final"
         if stats_store.record(self.sport, game["id"], payload,
-                              is_final, landed_at):
+                              is_final, landed_at, source=source):
             self._stats_store_cache[game["id"]] = (
                 (payload, landed_at, is_final), time.time())
+            if source:
+                self._stats_source_cache[game["id"]] = source
 
     def _serve_stats_from_store(self, g, row, now):
         """Put a stored payload on the game dict the way a
@@ -2656,11 +2704,70 @@ class RealProviderMixin:
         numbers, never as a fresh landing) and the stale age
         at its TRUE value, so the page's existing label reads
         "(from N min ago)" with the real N. The landing clocks
-        are deliberately NOT stamped: no landing happened."""
+        are deliberately NOT stamped: no landing happened.
+        A row whose landing feed is known carries that label
+        too (stats_source), so saved Statpad numbers still
+        say they are Statpad's."""
         payload, landed_at, _is_final = row
         g["stats"] = payload
         g["stats_from_store"] = landed_at
         g["stats_stale_age"] = max(0.0, now - landed_at)
+        src = self._stats_source_cache.get(g["id"])
+        if src:
+            g["stats_source"] = src
+
+    # -- Statpad co-source (Dec 22, 2026) ----------------------
+    # The gap-filler. Both real providers' _fetch_stats call
+    # this when their API-Sports answer comes back with no
+    # usable team stats (and, under STATS_PRIMARY=statpad,
+    # before it). The payload it returns is indistinguishable
+    # from an API-Sports landing downstream — same labels,
+    # same formats — so _enrich applies it through the normal
+    # landing path: page render, landing clocks, and the
+    # durable store's write-through, which records the source
+    # this helper leaves in _stats_source_pending. A miss is
+    # negative-cached per game (see _STATPAD_NEG_TTL) and
+    # changes nothing: the enrich's store fallback and honest
+    # empty proceed exactly as they did before Statpad
+    # existed. With no STATPAD_API_KEY set, statpad.enabled()
+    # is False and this is a silent no-op.
+
+    def _statpad_gap_fill(self, game, meta):
+        """Statpad's glance-grid payload for one game, or
+        None. Live and final games only: an upcoming game has
+        no box score on any feed, and its grid is the season
+        rates the API-Sports path builds — not this seat's
+        job."""
+        if game["status"] == "upcoming":
+            return None
+        if not statpad.enabled():
+            return None
+        gid = game["id"]
+        now = time.time()
+        neg = self._statpad_neg.get(gid)
+        if neg is not None and now - neg < self._STATPAD_NEG_TTL:
+            return None
+        minutes = None
+        if self.sport == "football":
+            if game["status"] == "live":
+                try:
+                    minutes = apisports.af_minutes_elapsed(meta)
+                except Exception:
+                    minutes = None
+            elif game["status"] == "final":
+                minutes = 60.0
+        payload = statpad.fetch_team_stats(self.sport, game,
+                                           minutes)
+        if payload:
+            self._statpad_neg.pop(gid, None)
+            self._stats_source_pending[gid] = "statpad"
+            # A fresh landing, not a stale serve: the serve
+            # bookkeeping reads exactly as an API-Sports
+            # fresh landing's does.
+            self._stats_serve[gid] = None
+            return payload
+        self._statpad_neg[gid] = now
+        return None
 
     def _enrich(self, g):
         meta = self._meta.get(g["id"])
@@ -2760,13 +2867,27 @@ class RealProviderMixin:
                     g["stats_stale_age"] = stale_age
                 else:
                     g.pop("stats_stale_age", None)
+                # Statpad transition (Dec 22, 2026): a landing
+                # the gap-filler produced carries its source
+                # onto the game dict, where the page labels it;
+                # an API-Sports landing clears any source a
+                # previous serve left behind. Either way the
+                # write-through below records the true source
+                # with the stored row.
+                source = self._stats_source_pending.pop(gid, None)
+                if source:
+                    g["stats_source"] = source
+                else:
+                    g.pop("stats_source", None)
                 # Persistence layer (Dec 22, 2026): fresh data
                 # replaces any stored serve on this dict, and
                 # the landing is written through to the durable
                 # store so the NEXT drought — or the next
                 # process — has it to serve.
                 g.pop("stats_from_store", None)
-                self._stats_store_put(g, stats, stale_age)
+                self._stats_store_put(
+                    g, stats, stale_age,
+                    source=source or "apisports")
                 marks["stats"] = now
             else:
                 # Landed nothing: retry on the short failure
@@ -3420,6 +3541,15 @@ class FootballProvider(RealProviderMixin, SportProvider):
             # grid and the Edge board could never fill before
             # tip-off.)
             return self._fetch_af_season_stats(game, meta)
+        # Statpad transition (Dec 22, 2026): under
+        # STATS_PRIMARY=statpad the co-source answers first
+        # and API-Sports becomes the fallback below. In the
+        # default arrangement this block is skipped and
+        # Statpad only fills the gaps at the returns.
+        if statpad.primary_mode():
+            filled = self._statpad_gap_fill(game, meta)
+            if filled:
+                return filled
         # Dec 22, 2026 (rate-limit fix): a final's team stats can
         # never change again, so they cache for
         # TTL_GAME_STATS_FINAL instead of being re-bought all
@@ -3459,7 +3589,10 @@ class FootballProvider(RealProviderMixin, SportProvider):
         if not raw:
             self._note_stats_shape(game["id"], raw, meta, None,
                                    client=client)
-            return None
+            # Statpad transition (Dec 22, 2026): the primary
+            # answered empty — the gap-filler gets the game
+            # before the honest empty does.
+            return self._statpad_gap_fill(game, meta)
         if game["status"] == "live":
             minutes = apisports.af_minutes_elapsed(meta)
         elif game["status"] == "final":
@@ -3474,7 +3607,10 @@ class FootballProvider(RealProviderMixin, SportProvider):
             game["id"], raw, meta, mapped,
             home_name=self._feed_team_name(game, meta, "home"),
             away_name=self._feed_team_name(game, meta, "away"))
-        return mapped
+        # Statpad transition (Dec 22, 2026): an answer the
+        # mapper could not use is an empty grid by another
+        # name — the gap-filler gets those games too.
+        return mapped or self._statpad_gap_fill(game, meta)
 
     def _fetch_af_season_stats(self, game, meta):
         """Season-rate glance stats for an upcoming football game:
@@ -4461,6 +4597,15 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             # glance grid promises season rates, so aggregate each
             # team's own recent finals instead (see football).
             return self._fetch_bb_season_stats(game, meta)
+        # Statpad transition (Dec 22, 2026): under
+        # STATS_PRIMARY=statpad the co-source answers first
+        # and API-Sports becomes the fallback below. In the
+        # default arrangement this block is skipped and
+        # Statpad only fills the gaps at the returns.
+        if statpad.primary_mode():
+            filled = self._statpad_gap_fill(game, meta)
+            if filled:
+                return filled
         # Dec 22, 2026 (rate-limit fix): finals cache for
         # TTL_GAME_STATS_FINAL, as on the football side — a
         # final's numbers never change again.
@@ -4470,14 +4615,20 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         if not raw:
             self._note_stats_shape(game["id"], raw, meta, None,
                                    client=self._bb())
-            return None
+            # Statpad transition (Dec 22, 2026): the primary
+            # answered empty — the gap-filler gets the game
+            # before the honest empty does.
+            return self._statpad_gap_fill(game, meta)
         mapped = apisports.map_bb_team_stats(
             raw, meta["home_id"], meta["away_id"],
             home_name=game["home"], away_name=game["away"])
         self._note_stats_shape(
             game["id"], raw, meta, mapped,
             home_name=game["home"], away_name=game["away"])
-        return mapped
+        # Statpad transition (Dec 22, 2026): an answer the
+        # mapper could not use is an empty grid by another
+        # name — the gap-filler gets those games too.
+        return mapped or self._statpad_gap_fill(game, meta)
 
     def _bb_game_team_stats_raw(self, game_id, ttl, lane="page"):
         """Raw /games/statistics/teams response for one game. The
