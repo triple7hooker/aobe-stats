@@ -187,6 +187,22 @@ PACE_WINDOW_S = 60.0
 BREAKER_THRESHOLD = 3
 BREAKER_OPEN_S = 300.0
 
+# Dec 22, 2026 (spiral fix): the team-statistics path gets its
+# own, much shorter breaker window. All day the stats spiral ran
+# on the general 300s window: three failures — drawn in the burst
+# that lands the moment the window closes — bought five blind
+# minutes in which NO statistics call was attempted at all, then
+# the accumulated demand re-tripped it on the first minute back.
+# path_last_ok kept advancing (the vendor answers the path
+# intermittently) while landings stayed at zero for entire
+# evenings. A 60s window plus the half-open single probe below
+# turns that into: one quiet minute, one trial call, and the
+# moment the vendor answers, the path is back — degraded in the
+# bad minutes, not empty for whole quarters. Env-tunable like
+# the general window (AOBE_STATS_BREAKER_OPEN_S).
+STATS_PATH = "/games/statistics/teams"
+STATS_BREAKER_OPEN_S = 60.0
+
 
 def _pace_env(name, default):
     try:
@@ -644,9 +660,22 @@ class ApiSportsClient:
         feels it; a sustained crawl queues at the window's edge
         instead of tripping the vendor's limiter — the failure
         pattern behind Dec 16, 2026's empty boards. Cache hits
-        never call this; only real fetches take a slot."""
+        never call this; only real fetches take a slot.
+
+        Dec 22, 2026 (spiral fix): starts are also SPACED, not
+        just counted. The window count alone let a whole window's
+        worth of starts fire in the same second — a boot storm or
+        a warm pass released up to the per-minute cap instantly,
+        and the vendor's limiter, which watches the same minute
+        from the other side, answered the burst with 429s even
+        though the minute's total was legal. Starts now reserve
+        slots at least window/limit apart (0.6s at the 100/min
+        default): the sustained rate is unchanged, the burst
+        shape that drew the refusals is gone, and the first call
+        after an idle stretch is still instant."""
         if self._pace_limit <= 0:
             return
+        interval = self._pace_window / self._pace_limit
         while True:
             with self._pace_lock:
                 now = time.monotonic()
@@ -654,46 +683,113 @@ class ApiSportsClient:
                 while self._pace_starts \
                         and self._pace_starts[0] <= cutoff:
                     self._pace_starts.popleft()
-                if len(self._pace_starts) < self._pace_limit:
+                earliest = now
+                if self._pace_starts:
+                    earliest = max(
+                        earliest,
+                        self._pace_starts[-1] + interval)
+                    if len(self._pace_starts) >= self._pace_limit:
+                        earliest = max(
+                            earliest,
+                            self._pace_starts[0]
+                            + self._pace_window)
+                if earliest <= now:
                     self._pace_starts.append(now)
                     return
-                wait = self._pace_starts[0] + self._pace_window - now
+                wait = earliest - now
             if wait > 0:
                 time.sleep(min(wait, 1.0))
 
     # -- failure circuit breaker (Dec 20, 2026) --------------------
-    def _breaker_left(self, path):
-        """Seconds left on this path's open breaker, or 0.0."""
+    # Dec 22, 2026 (spiral fix): breakers are keyed by
+    # (path, lane). A lane is a caller class on the same path:
+    # the game-page team-stats fetches ride lane "page", the
+    # basketball season aggregation — which fans out up to 20
+    # statistics calls per upcoming game — rides lane
+    # "aggregate", and everything else rides the default lane.
+    # Before lanes, one breaker per path meant the aggregation's
+    # failure bursts tripped the breaker the page path reads,
+    # and the page path sat blind behind a window it did nothing
+    # to earn. Lanes keep a burst in the class that caused it.
+    @staticmethod
+    def _breaker_new_state():
+        return {"streak": 0, "open_until": 0.0, "logged_at": 0.0,
+                "fail_kind": None, "fail_at": 0.0, "probing": False}
+
+    def _breaker_left(self, path, lane=""):
+        """Seconds left on this path+lane's open breaker, or 0.0."""
         with self._breaker_lock:
-            st = self._breaker.get(path)
+            st = self._breaker.get((path, lane))
             if st and st["open_until"] > time.time():
                 return st["open_until"] - time.time()
         return 0.0
 
-    def _breaker_refused(self, path, left):
+    def _breaker_gate(self, path, lane=""):
+        """Decide whether a fetch on this path+lane may proceed:
+        ("go", 0.0) normally; ("probe", 0.0) when the breaker has
+        tripped before, its window has expired, and this call is
+        elected the single half-open trial; ("blocked", seconds)
+        while the window runs or another probe is in flight.
+
+        Dec 22, 2026 (spiral fix): the old shape had no half-open
+        state — the moment a 300s window expired, EVERY queued
+        caller fired at once, the burst drew fresh refusals, and
+        three strikes re-tripped the breaker before a single
+        landing could reset it. Now exactly one trial call tests
+        the water; its success clears the breaker outright (see
+        _note_success), its failure re-opens for one window, and
+        everyone else keeps serving the fallback meanwhile."""
+        now = time.time()
+        with self._breaker_lock:
+            st = self._breaker.get((path, lane))
+            if not st:
+                return "go", 0.0
+            if st["open_until"] > now:
+                return "blocked", st["open_until"] - now
+            threshold = int(_pace_env("AOBE_BREAKER_THRESHOLD",
+                                      BREAKER_THRESHOLD))
+            if st["streak"] < threshold:
+                return "go", 0.0
+            if st.get("probing"):
+                return "blocked", 1.0
+            st["probing"] = True
+            return "probe", 0.0
+
+    def _breaker_probe_done(self, path, lane=""):
+        """Release the half-open probe slot without a verdict —
+        for exits that neither succeeded nor failed at the vendor
+        (our own daily-budget refusal): the next caller becomes
+        the probe instead of the lane wedging shut forever."""
+        with self._breaker_lock:
+            st = self._breaker.get((path, lane))
+            if st:
+                st["probing"] = False
+
+    def _breaker_refused(self, path, left, lane=""):
         """Serve a breaker refusal: log it (throttled to one line
-        per minute per path — the trip itself logs loud in
+        per minute per path+lane — the trip itself logs loud in
         _note_failure) and let the caller fall back."""
         now = time.time()
         with self._breaker_lock:
             st = self._breaker.setdefault(
-                path, {"streak": 0, "open_until": 0.0,
-                       "logged_at": 0.0, "fail_kind": None,
-                       "fail_at": 0.0})
+                (path, lane), self._breaker_new_state())
             quiet = now - st["logged_at"] < 60.0
             if not quiet:
                 st["logged_at"] = now
         if not quiet:
             print(f"[aobe-stats] api-sports {self.name}: CIRCUIT "
-                  f"BREAKER open for {path} ({left:.0f}s left) — "
+                  f"BREAKER open for {path}"
+                  f"{f' [{lane}]' if lane else ''} "
+                  f"({left:.0f}s left) — "
                   f"serving stale/fallback, no request spent",
                   flush=True)
 
-    def _note_failure(self, path, key=None, neg_ttl=0, kind="errors"):
+    def _note_failure(self, path, key=None, neg_ttl=0, kind="errors",
+                      lane=""):
         """Record one failed fetch: remember the failure against
         the key when the caller opted into negative caching, and
-        advance the path's breaker streak — tripping it LOUD at
-        the threshold. Our own budget refusal never lands here:
+        advance the path+lane's breaker streak — tripping it LOUD
+        at the threshold. Our own budget refusal never lands here:
         it is not the vendor failing. kind names WHY the fetch
         failed ("ratelimit", "http", "transport", "errors") and
         is kept with its timestamp for _ratelimited_recently."""
@@ -702,38 +798,42 @@ class ApiSportsClient:
                 self._neg_cache[key] = time.time() + neg_ttl
         threshold = int(_pace_env("AOBE_BREAKER_THRESHOLD",
                                   BREAKER_THRESHOLD))
-        open_s = _pace_env("AOBE_BREAKER_OPEN_S", BREAKER_OPEN_S)
+        if path == STATS_PATH:
+            open_s = _pace_env("AOBE_STATS_BREAKER_OPEN_S",
+                               STATS_BREAKER_OPEN_S)
+        else:
+            open_s = _pace_env("AOBE_BREAKER_OPEN_S", BREAKER_OPEN_S)
         with self._breaker_lock:
             st = self._breaker.setdefault(
-                path, {"streak": 0, "open_until": 0.0,
-                       "logged_at": 0.0, "fail_kind": None,
-                       "fail_at": 0.0})
+                (path, lane), self._breaker_new_state())
             st["streak"] += 1
             st["fail_kind"] = kind
             st["fail_at"] = time.time()
+            st["probing"] = False
             trip = st["streak"] >= threshold \
                 and st["open_until"] <= time.time()
             if trip:
                 st["open_until"] = time.time() + open_s
         if trip:
             print(f"[aobe-stats] api-sports {self.name}: CIRCUIT "
-                  f"BREAKER TRIPPED for {path} after "
+                  f"BREAKER TRIPPED for {path}"
+                  f"{f' [{lane}]' if lane else ''} after "
                   f"{threshold} consecutive failures — path "
                   f"paused {open_s:.0f}s; player-stats callers "
                   f"fall back instead of re-paying for refusals",
                   flush=True)
 
-    def _note_success(self, path, key=None):
-        """A success on the path resets its breaker streak and
-        clears any negative-cache entry for the key."""
+    def _note_success(self, path, key=None, lane=""):
+        """A success on the path+lane resets its breaker streak
+        and clears any negative-cache entry for the key."""
         self._last_ok[path] = time.time()
         with self._breaker_lock:
-            self._breaker.pop(path, None)
+            self._breaker.pop((path, lane), None)
         if key is not None:
             with _LOCK:
                 self._neg_cache.pop(key, None)
 
-    def _ratelimited_recently(self, path, within_s=120.0):
+    def _ratelimited_recently(self, path, within_s=120.0, lane=""):
         """True when this path's most recent failure, inside the
         window, was the vendor's per-minute rate limit (an HTTP
         429 or a rateLimit errors envelope). The param-spelling
@@ -747,7 +847,7 @@ class ApiSportsClient:
         the statistics breaker kept re-tripping inside a
         single 429 window."""
         with self._breaker_lock:
-            st = self._breaker.get(path)
+            st = self._breaker.get((path, lane))
             if not st:
                 return False
             return st.get("fail_kind") == "ratelimit" \
@@ -767,15 +867,15 @@ class ApiSportsClient:
             return None
         return (time.time() if now is None else now) - at
 
-    def breaker_state(self, path, now=None):
-        """The path's circuit-breaker state as plain data:
+    def breaker_state(self, path, now=None, lane=""):
+        """The path+lane's circuit-breaker state as plain data:
         whether it is open (and for how much longer), the
         current failure streak, and the last failure's kind and
         age. A path with no recorded failures reads as closed
         with a zero streak."""
         now = time.time() if now is None else now
         with self._breaker_lock:
-            st = self._breaker.get(path)
+            st = self._breaker.get((path, lane))
             if not st:
                 return {"open": False, "seconds_left": 0.0,
                         "streak": 0, "fail_kind": None,
@@ -824,7 +924,8 @@ class ApiSportsClient:
               f"request spent; the caller passed an id this "
               f"API never issues", flush=True)
 
-    def get(self, path, params=None, ttl=TTL_SLATE, neg_ttl=0):
+    def get(self, path, params=None, ttl=TTL_SLATE, neg_ttl=0,
+            lane=""):
         if not self.api_key:
             return None
         self._budget_load()
@@ -861,10 +962,11 @@ class ApiSportsClient:
                 # caller's negative-cache window: re-asking would
                 # re-pay for the same refusal (Dec 20, 2026).
                 return hit[1] if hit else None
-            left = self._breaker_left(path)
-            if left > 0:
-                self._breaker_refused(path, left)
+            gate, left = self._breaker_gate(path, lane)
+            if gate == "blocked":
+                self._breaker_refused(path, left, lane)
                 return hit[1] if hit else None
+            probing = gate == "probe"
             with _LOCK:
                 today = self._budget_day()
                 count = self._counts.get(today, 0)
@@ -872,6 +974,10 @@ class ApiSportsClient:
                     print(f"[aobe-stats] api-sports {self.name}: daily budget "
                           f"reached ({count}/{self.daily_budget}); serving "
                           f"stale cache or fallback for {path}", flush=True)
+                    if probing:
+                        # Our own refusal is no verdict on the
+                        # vendor: hand the trial slot back.
+                        self._breaker_probe_done(path, lane)
                     return hit[1] if hit else None
                 self._counts[today] = count + 1
                 count += 1
@@ -919,7 +1025,7 @@ class ApiSportsClient:
                     # The vendor never saw this one; do not let
                     # it spend the day (see _refund_undelivered).
                     self._refund_undelivered()
-                self._note_failure(path, key, neg_ttl, kind)
+                self._note_failure(path, key, neg_ttl, kind, lane)
                 # Degraded mode (Dec 22, 2026 safeguards): a
                 # failed fetch serves the last-good entry when
                 # one exists — the same stale answer the breaker
@@ -942,11 +1048,11 @@ class ApiSportsClient:
                 print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                       f"malformed envelope — request #{count} today",
                       flush=True)
-                self._note_failure(path, key, neg_ttl, "errors")
+                self._note_failure(path, key, neg_ttl, "errors", lane)
                 return hit[1] if hit else None  # stale, see above
             print(f"[aobe-stats] api-sports {self.name}: GET {path} "
                   f"{params or ''} — request #{count} today", flush=True)
-            self._note_success(path, key)
+            self._note_success(path, key, lane)
             with _LOCK:
                 self._cache[key] = (now + ttl, response)
                 self._stored_at[key] = time.time()
