@@ -791,6 +791,25 @@ def store_go(key):
     return redirect(target, code=302)
 
 
+# ---------------------------------------------------------------------------
+# Unified cross-domain visit counter (Dec 22, 2026 — Randy: "I want a
+# counter on every single one of my domains"). counter.py holds the
+# /beacon endpoint and the domain_visits store, in the same durable
+# database as everything else here (Turso in production). Every other
+# AOBE site carries the same one-line beacon snippet, which pings
+# /beacon with its own hostname; the counts land in the "All AOBE
+# sites" section of /admin/stats below. Counts only — no IPs, no
+# visitor details, the same promise as the native counter above,
+# which is untouched and stays the source of truth for AOBE Stats
+# itself. The beacon's endpoint is not in _PAGE_BUCKETS, so the
+# native counter never double-counts a beacon hit.
+# ---------------------------------------------------------------------------
+
+import counter as _domain_counter
+
+_domain_counter.register(app, _db)
+
+
 @app.route("/admin/stats")
 def admin_stats():
     if not _admin_ok(request.args.get("key", "")):
@@ -819,11 +838,15 @@ def admin_stats():
                      "store": store_by_day.get(d, 0),
                      "total": sum(counts.get(p, 0) for p in _VISIT_PAGES)})
     today_counts = by_day.get(today.isoformat(), {})
+    try:
+        domain_rows = _domain_counter.summary(_db)
+    except Exception:
+        domain_rows = []
     return render_template_string(
         ADMIN_STATS, days=days, today=today.isoformat(),
         today_counts=today_counts, today_total=days[0]["total"],
         today_store=store_by_day.get(today.isoformat(), 0),
-        all_time=all_time)
+        all_time=all_time, domain_rows=domain_rows)
 
 
 # ---------------------------------------------------------------------------
@@ -7146,6 +7169,16 @@ ADMIN_STATS = """<!doctype html>
 </table>
 </div>
 <p class="factnote">Counts only — no IPs and no visitor details are stored.</p>
+<h3 class="block">All AOBE sites</h3>
+<div class="logwrap">
+<table class="log">
+  <tr><th>Site</th><th>Today</th><th>All-time</th></tr>
+  {% for r in domain_rows %}
+  <tr><td>{{ r.domain }}</td><td>{{ r.today }}</td><td>{{ r.all_time }}</td></tr>
+  {% endfor %}
+</table>
+</div>
+<p class="factnote">Beacon counts from the other AOBE sites — today is the Denver day. AOBE Stats itself is counted natively in the totals above.</p>
 """ + FOOTER + """
 </div></body></html>
 """
