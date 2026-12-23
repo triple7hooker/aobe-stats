@@ -809,6 +809,19 @@ import counter as _domain_counter
 
 _domain_counter.register(app, _db)
 
+# Persistent team-stats store (Dec 22, 2026 — the "never empty
+# again" layer): stats_store.py keeps every landed game-page
+# team-stats payload in this same durable database, and the
+# providers serve from it when the vendor answers empty, so a
+# grid that has ever landed never renders bare again — across
+# droughts and restarts alike. Registration is the same
+# pattern as the counter above: the module borrows this app's
+# _db() factory, and until it is registered (tests, tooling)
+# every store call is a no-op, which is the pre-store behavior.
+import stats_store as _stats_store
+
+_stats_store.register(_db)
+
 
 @app.route("/admin/stats")
 def admin_stats():
@@ -1595,7 +1608,8 @@ def _surface_states(s):
         # no stats block of any kind is landing.
         page_n = gs.get("with_page_stats", 0)
         _ages = [a for a in (gs["last_landing_age_s"],
-                             gs.get("page_last_landing_age_s"))
+                             gs.get("page_last_landing_age_s"),
+                             gs.get("store_age_s"))
                  if a is not None]
         last_good = min(_ages) if _ages else None
         if gs["games"] == 0:
@@ -1660,6 +1674,35 @@ def _surface_states(s):
                 " — the vendor is answering statistics calls "
                 "with no data (last empty answer "
                 f"{int(gs['path_last_empty_age_s'])}s ago)")
+        # Persistence layer (Dec 22, 2026): grids serving SAVED
+        # numbers from the durable store are real data on real
+        # pages, so the surface is degraded-with-data — never
+        # "ok" (nothing fresh landed) and never "empty" (a
+        # visitor sees numbers). The reason names the saved
+        # data and its true age, so this state can never be
+        # confused with "never landed": that is the with_stats
+        # == 0 path above, untouched.
+        store_n = gs.get("with_store_stats", 0)
+        if store_n > 0 and gs["with_stats"] > 0:
+            store_age = gs.get("store_age_s")
+            age_txt = (f"{int(store_age)}s old"
+                       if store_age is not None else "saved")
+            if state == "ok":
+                state = "degraded"
+                if store_n >= gs["with_stats"]:
+                    reason = (
+                        f"grids filled from saved numbers "
+                        f"(newest saved data {age_txt}); the "
+                        f"feed has not answered since")
+                else:
+                    reason = (
+                        f"grids filled; {store_n} grid(s) "
+                        f"serving saved numbers (newest saved "
+                        f"data {age_txt})")
+            elif state == "degraded":
+                reason += (
+                    f" — {store_n} grid(s) serving saved "
+                    f"numbers (newest saved data {age_txt})")
         out[name] = {"state": state, "reason": reason,
                      "last_good_age_s": last_good}
 
@@ -1790,6 +1833,20 @@ def _gather_health_signals(now=None):
         signals[key] = {
             "games": len(cls),
             "with_stats": sum(1 for g in cls if _has_stats(g)),
+            # Persistence layer (Dec 22, 2026): of the grids
+            # that would render, how many are serving SAVED
+            # numbers from the durable store (the provider
+            # marks them stats_from_store with the payload's
+            # true landing epoch), and the age of the newest
+            # saved data being served. A store-served grid is
+            # real data on the page — degraded-with-data in
+            # _surface_states, never "ok", never "empty".
+            "with_store_stats": sum(
+                1 for g in cls
+                if _has_stats(g) and g.get("stats_from_store")),
+            "store_age_s": _min_age(
+                [now - g["stats_from_store"] for g in cls
+                 if g.get("stats_from_store")]),
             "with_page_stats": sum(
                 1 for g in cls if _has_page_stats(g)),
             "last_landing_age_s": None,
@@ -3396,6 +3453,101 @@ def _amber_sign_text(alert):
     return text
 
 
+# ---------------------------------------------------------------------------
+# Down notice on the billboard (Dec 22, 2026 — owner's order).
+#
+# There is no second banner: this is a MESSAGE SWAP inside the
+# billboard above. While game stats or player props are down,
+# the owner's message tier of the display queue is temporarily
+# replaced by the two-minute-drill notice below; the moment the
+# surfaces heal, the owner's message returns on its own. The
+# emergency tiers (district, test, AMBER, weather) ALWAYS
+# outrank the notice — the sign's first job is alerts, and a
+# stats outage never pushes a warning off it. The notice is an
+# ordinary queue item with the owner's-message kind and no
+# lead, so it renders (and sounds) exactly like a house
+# message, on the pages and in /billboard.json alike.
+#
+# Trigger rule (decided Dec 22, 2026): the notice shows when
+# the current health read says game stats are behind — the
+# live surface degraded or empty, or the finals surface empty,
+# or finals degraded with NOTHING landed this process (the
+# Dec 22 shape) — or props degraded or empty. Ordinary finals
+# warm-rotation lag (degraded WITH landings flowing) does not
+# trigger it: that is the board filling, not an outage. A
+# surface serving saved numbers from the durable store IS
+# still behind — its grids are degraded-with-data by design —
+# so the notice shows then too; it clears when fresh numbers
+# land, which is exactly what its copy says is being worked
+# on. Anti-flap: the verdict is cached for 30s and the swap
+# appears only after the same verdict has held for 120s, so a
+# one-tick blip never flashes the sign; recovery is NOT
+# smoothed — the owner's message returns on the first healthy
+# read. Any failure computing the verdict degrades to the
+# owner's message: the notice must never take the sign down
+# with it, and must never cry wolf on a guess.
+# ---------------------------------------------------------------------------
+
+_DOWN_COPY = ("We're in a two-minute drill — {what} hit a "
+              "snag and some numbers are running behind. "
+              "We're working frantically to get everything "
+              "back to full speed. Sorry for the "
+              "inconvenience, and thanks for riding with us. "
+              "— AOBE Stats")
+_DOWN_TTL = 30.0          # verdict cache, cf. _BILLBOARD_TTL
+_DOWN_PERSIST_S = 120.0   # anti-flap persistence before swap
+_down_cache = {"what": None, "at": 0.0, "since": 0.0}
+
+
+def _down_raw_what():
+    """The un-smoothed verdict from the current health read:
+    "game stats", "player props", "game stats and player
+    props", or None when every trigger surface is healthy.
+    Reads _surface_health() — the same computation
+    /admin/health serves and the keeper logs — so the sign
+    can never disagree with the health page."""
+    surfaces = _surface_health()["surfaces"]
+    live = surfaces["game_stats"]["live"]
+    finals = surfaces["game_stats"]["finals"]
+    props = surfaces["props"]
+    gs_down = live["state"] in ("degraded", "empty") or \
+        finals["state"] == "empty" or \
+        (finals["state"] == "degraded"
+         and finals["last_good_age_s"] is None)
+    props_down = props["state"] in ("degraded", "empty")
+    if gs_down and props_down:
+        return "game stats and player props"
+    if gs_down:
+        return "game stats"
+    if props_down:
+        return "player props"
+    return None
+
+
+def _down_what(now=None):
+    """The verdict the sign acts on: _down_raw_what() cached
+    for _DOWN_TTL and persistence-smoothed — a label appears
+    only after it has held continuously for _DOWN_PERSIST_S,
+    and disappears on the first read that no longer supports
+    it (a changed label restarts the persistence clock for
+    the new label)."""
+    now = now or time.time()
+    if now - _down_cache["at"] >= _DOWN_TTL:
+        try:
+            raw = _down_raw_what()
+        except Exception:
+            raw = None
+        if raw != _down_cache["what"]:
+            _down_cache["what"] = raw
+            _down_cache["since"] = now
+        _down_cache["at"] = now
+    what = _down_cache["what"]
+    if what is not None and \
+            now - _down_cache["since"] >= _DOWN_PERSIST_S:
+        return what
+    return None
+
+
 def _billboard_alerts(now=None):
     """The sign's full display queue: a list of (text, kind,
     lead, url) items, in the order the sign shows them.
@@ -3445,6 +3597,18 @@ def _billboard_alerts(now=None):
              if a and not _alert_expired(a, now)]
     if items:
         return items
+    # Down notice (Dec 22, 2026): with no alert tier active,
+    # a stats/props outage swaps the owner's message for the
+    # two-minute-drill notice until the surfaces heal (see
+    # _down_what for the trigger rule). The owner's message
+    # itself is never edited or cleared — it waits in the
+    # settings store and returns the moment the notice lifts.
+    try:
+        _down = _down_what(now)
+    except Exception:
+        _down = None
+    if _down:
+        return [(_DOWN_COPY.format(what=_down), "", "", "")]
     return [(_billboard_get(), "", "", "")]
 
 
