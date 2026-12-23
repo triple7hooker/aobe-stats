@@ -68,6 +68,36 @@ win: the teams list is read first, player sums second.
 And because the silent-None doctrine made this failure
 invisible for hours, the module now records the reason
 for its most recent miss (last_miss()) for diagnostics.
+
+DEC 23, 2026 — ROUND 2 (the live-gate refinement). The
+player-sums fix deployed (commit 84991bd) and the grids
+STILL stayed bare on a live game (NJIT @ Wagner). Tracing
+the remaining links: every production attempt dies at or
+before the match — and for a LIVE game the likeliest
+executioner is the score-agreement gate itself. Two live
+feeds print the score on independent cadences (ours was
+observed frozen at 18-24 for twenty minutes, then jumping
+to 22-27); demanding EXACT agreement at the fetch instant
+means the gate measures feed latency, not identity, and
+the 300s negative cache spaces the retries so the feeds
+rarely sync. Identity for a same-day, same-league game is
+already established by BOTH team names matching; a wrong
+game would need the same two teams playing again within
+hours. So: for a game that is NOT final, a unique
+both-teams match whose scheduled start is within three
+hours of ours is accepted even when the printed scores
+disagree (recorded as last_match() "teams-only-live").
+FINALS KEEP THE VETO — their scores are frozen, agreement
+costs nothing, and their rows are written to the durable
+store forever. A stale entry for a previous meeting of
+the same teams (a next-day tournament rematch) is kept
+out by the three-hour window. Two smaller hardening
+items ride along: the env key is stripped of surrounding
+whitespace (a hand-pasted key with a trailing newline
+fails auth silently, and _get maps every failure to the
+same None), and last_match() records how the most recent
+successful match was made, so /admin/health can finally
+show the co-source's own account of itself.
 """
 
 import json
@@ -98,6 +128,7 @@ _lock = threading.Lock()
 _last_call = {"at": 0.0}
 _calls = {"n": 0}
 _last_miss = {"reason": None, "at": 0.0}
+_last_match = {"how": None, "at": 0.0}
 _games_cache = {}   # (league, key) -> (fetched_at, games, teams)
 _box_cache = {}     # (league, game_id) -> (fetched_at, box)
 
@@ -107,8 +138,14 @@ _box_cache = {}     # (league, game_id) -> (fetched_at, box)
 def api_key():
     """The Statpad key from the environment, or None. Read at
     call time so a key set (or rotated) in Render takes effect
-    without a code change — and so tests can toggle it."""
-    return os.environ.get("STATPAD_API_KEY") or None
+    without a code change — and so tests can toggle it.
+    Surrounding whitespace is stripped (Dec 23, 2026, round
+    2): a hand-pasted value carrying a trailing newline or
+    space is not the key Statpad issued, and the Bearer
+    header built from it fails auth — silently, like every
+    _get failure."""
+    return (os.environ.get("STATPAD_API_KEY") or "").strip() \
+        or None
 
 
 def enabled():
@@ -147,6 +184,23 @@ def last_miss():
     return dict(_last_miss)
 
 
+def _note_match(how):
+    """Record how the most recent successful match was made
+    (Dec 23, 2026, round 2 — diagnostics only): "exact"
+    (teams matched, printed scores agreed) or
+    "teams-only-live" (a live game accepted on both team
+    names + start-time proximity despite a score
+    disagreement between the two live feeds)."""
+    _last_match["how"] = how
+    _last_match["at"] = time.time()
+
+
+def last_match():
+    """A copy of the most recent successful-match record:
+    {"how": str|None, "at": epoch}."""
+    return dict(_last_match)
+
+
 def reset_for_tests():
     with _lock:
         _games_cache.clear()
@@ -155,6 +209,8 @@ def reset_for_tests():
         _last_call["at"] = 0.0
         _last_miss["reason"] = None
         _last_miss["at"] = 0.0
+        _last_match["how"] = None
+        _last_match["at"] = 0.0
 
 
 # -- transport -----------------------------------------------------
@@ -310,13 +366,41 @@ def _scores_agree(game, sp_game, swapped):
     return ours == theirs
 
 
+def _scheduled_close(sp_game, start_ts):
+    """Is Statpad's game scheduled within three hours of
+    ours? The corroboration for the live teams-only tier
+    (Dec 23, 2026, round 2): it keeps a previous meeting
+    of the same two teams — yesterday's game, or a stale
+    list entry — from standing in for today's, while any
+    honest listing of the same game sits minutes away.
+    Unparseable on either side answers False: no time
+    corroboration, no live acceptance."""
+    if not start_ts:
+        return False
+    raw = sp_game.get("scheduled_at")
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        ts = datetime.fromisoformat(
+            raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return False
+    return abs(ts - start_ts) <= 3 * 3600
+
+
 def _find_game(league, game):
     """Statpad's game for OUR game dict, or None. Tries the
     game's Denver schedule day first, then one from/to
     window around its start (a late game can sit on either
     side of a date line depending on the feed's day). Both
-    teams must match, exactly one candidate may survive,
-    and printed scores must agree."""
+    teams must match and exactly one candidate may survive.
+    Printed scores must agree — EXCEPT on a game that is
+    not final, where a unique both-teams match scheduled
+    within three hours of ours is accepted despite a score
+    disagreement (Dec 23, 2026, round 2: two live feeds
+    print on independent cadences, so on a live game the
+    exact-agreement gate measures latency, not identity;
+    finals keep the veto, their scores being frozen)."""
     start_ts = game.get("start_ts")
     queries = []
     if start_ts:
@@ -342,7 +426,8 @@ def _find_game(league, game):
             continue
         saw_list = True
         games, _teams = listed
-        found = []
+        exact = []
+        close = []
         for sp in games:
             if not isinstance(sp, dict) or not sp.get("id"):
                 continue
@@ -359,20 +444,33 @@ def _find_game(league, game):
                 and _side_match(game.get("home"),
                                 game.get("home_abbr"), *am))
             if direct and _scores_agree(game, sp, False):
-                found.append((sp, False))
+                exact.append((sp, False))
             elif swapped and _scores_agree(game, sp, True):
-                found.append((sp, True))
+                exact.append((sp, True))
             elif direct or swapped:
                 # The teams matched; only the printed scores
                 # kept this candidate out (Dec 23, 2026 —
                 # recorded so a live-feed timing skew is
                 # distinguishable from a missing game).
                 saw_disagree = True
-        if len(found) == 1:
-            return found[0]
-        if len(found) > 1:
+                if _scheduled_close(sp, start_ts):
+                    close.append((sp, not direct))
+        if len(exact) == 1:
+            _note_match("exact")
+            return exact[0]
+        if len(exact) > 1 or len(close) > 1:
             _note_miss("ambiguous-match")
             return None  # ambiguous: honest empty (doctrine)
+        if len(close) == 1 \
+                and game.get("status") != "final":
+            # Live (Dec 23, 2026, round 2): identity is the
+            # two team names plus a start time minutes from
+            # ours; the score disagreement is the two feeds'
+            # latency, and the box score fetched next is
+            # this game's own either way. Finals never take
+            # this tier — see the docstring.
+            _note_match("teams-only-live")
+            return close[0]
     if not saw_list:
         _note_miss("games-list-unreachable")
     elif saw_disagree:
