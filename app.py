@@ -1524,6 +1524,78 @@ def _props_supply_watchdog(now=None):
     return True
 
 
+# ---------------------------------------------------------------------------
+# Props per-game supply pass (Dec 24, 2026). The watchdog above
+# only fires when the WHOLE board is empty. On the morning of
+# Dec 24 the board held the NFL game while two due bowl games
+# had nothing: their league's slate ask died with the exhausted
+# API-Sports budget (the slate now folds their persisted
+# fixtures back in — see provider._merge_todays_fixtures), the
+# warmer — the only maybe_refresh caller — is gated off at
+# that same budget, and the watchdog saw a non-empty board and
+# stood down. But the props supply itself spends NOTHING from
+# the API-Sports budget: lines are PropLine's (its own daily
+# cap, enforced inside maybe_refresh) and pregame form falls
+# back to Statpad when the primary build comes back empty. So
+# a due game that is missing from the board gets its line
+# refresh and its build kicked here, per game, on a plain
+# cadence, whatever the board's overall state and whatever
+# the warmer's gate says.
+# ---------------------------------------------------------------------------
+
+_PROPS_SUPPLY_PASS_S = 600.0    # per-game kick cadence
+_props_supply_kicks = {}        # game id -> epoch of last kick
+
+
+def _props_supply_pass(now=None):
+    """One per-game props supply pass (keeper step). Returns
+    the (game_id, action) kicks it made; a pass that finds
+    every due game already on the board makes none."""
+    now = time.time() if now is None else now
+    due = _props_due_games(now)
+    if not due:
+        return []
+    try:
+        entries = provider.props_board(40)
+    except Exception:
+        entries = []
+    on_board = {e.get("game_id") for e in entries or []}
+    acted = []
+    for game in due[:_PROPS_WATCHDOG_GAMES]:
+        gid = game.get("id")
+        if gid is None or gid in on_board:
+            continue
+        if now - _props_supply_kicks.get(gid, 0) \
+                < _PROPS_SUPPLY_PASS_S:
+            continue
+        _props_supply_kicks[gid] = now
+        try:
+            lines, _lines_at = oddsapi.cached_props(gid)
+        except Exception:
+            lines = None
+        if not lines:
+            try:
+                if oddsapi.maybe_refresh(game, force=True):
+                    acted.append((gid, "lines-refreshed"))
+                else:
+                    acted.append((gid, "refresh-skipped"))
+            except Exception as exc:
+                print(f"[aobe-stats] PROPS SUPPLY PASS: refresh "
+                      f"raised for game {gid} "
+                      f"({exc.__class__.__name__}: {exc})",
+                      flush=True)
+            continue
+        try:
+            provider.players_for_game(gid)
+            acted.append((gid, "build-kicked"))
+        except Exception:
+            pass
+    if acted:
+        print(f"[aobe-stats] PROPS SUPPLY PASS: due games off "
+              f"the board kicked: {acted}", flush=True)
+    return acted
+
+
 def _seed_edge_cache():
     """Seed the Edge cache from the durable snapshot when a restart
     left it empty. The seed is stamped nearly-stale so the normal
@@ -8694,6 +8766,14 @@ def _keeper_tick():
         # fetches are due, force a refresh and log it loudly
         # (see _props_supply_watchdog).
         _props_supply_watchdog()
+    except Exception:
+        pass
+    try:
+        # Dec 24, 2026: the per-game props supply pass — a due
+        # game missing from a NON-empty board still gets its
+        # line refresh and build kicked, even while the warmer
+        # is budget-gated (see _props_supply_pass).
+        _props_supply_pass()
     except Exception:
         pass
     try:

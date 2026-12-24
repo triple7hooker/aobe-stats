@@ -2208,6 +2208,7 @@ class RealProviderMixin:
         else:
             old_slate = self._slate
             self._slate, self._meta = built
+            self._merge_todays_fixtures()
             # Dec 23, 2026 (round 5): a rebuild installs brand-new
             # game dicts, and until tonight nothing carried the
             # enrichment (stats, live_players) from the old
@@ -2240,6 +2241,62 @@ class RealProviderMixin:
             self._refresh_fixtures(now)
         self._slate_at = now
         self._maybe_warm_live()
+
+    def _merge_todays_fixtures(self):
+        """Fold today's still-upcoming persisted fixtures into a
+        freshly built slate (Dec 24, 2026). The fixture crawl
+        persists every upcoming game the vendor reports for
+        today and tomorrow; a league whose /games ask later
+        fails or is budget-refused — the morning of Dec 24,
+        when the API-Sports football budget stood exhausted,
+        the NCAAF ask could only be answered by a cache that
+        did not hold it, and two bowl games the vendor itself
+        had reported the day before vanished from the slate,
+        the props due count and every warm queue — must not
+        lose games the vendor already told us about. A merged
+        fixture is the vendor's own record, never a mock: it
+        joins only while its start is still ahead (a started
+        game is never relabeled upcoming), only for today's
+        Denver date, and only when the fresh build does not
+        already carry the game."""
+        if not self.api_key or _allow_mock():
+            return
+        try:
+            self._load_fixtures()
+        except Exception:
+            return
+        if not self._fixtures or self._slate is None:
+            return
+        now = time.time()
+        today = apisports.denver_today()
+        have = {g.get("id") for g in self._slate}
+        slate = list(self._slate)
+        meta = dict(self._meta or {})
+        merged = []
+        for gid, pair in self._fixtures.items():
+            if gid in have:
+                continue
+            try:
+                g, m = pair
+                ts = float(g.get("start_ts"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if m is None or ts <= now:
+                continue  # already kicked off: never relabel it
+            if datetime.fromtimestamp(
+                    ts, tz=apisports.DENVER).date() != today:
+                continue  # tomorrow's fixtures wait for their day
+            g = dict(g)
+            g["status"] = "upcoming"
+            slate.append(g)
+            meta[gid] = m
+            have.add(gid)
+            merged.append(gid)
+        if merged:
+            self._slate, self._meta = slate, meta
+            print(f"[aobe-stats] {self.sport} slate: folded "
+                  f"{len(merged)} persisted fixture game(s) "
+                  f"{merged} into today's slate", flush=True)
 
     # Keys that ride a carried stats payload: the store marker
     # and stale-age label and the source label must travel with
