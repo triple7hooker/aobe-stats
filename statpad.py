@@ -430,6 +430,7 @@ def _find_game(league, game):
                         f"date:{day}"))
     saw_list = False
     saw_disagree = False
+    disagree_sp = None
     for params, cache_key in queries:
         listed = _games_list(league, params, cache_key)
         if not listed:
@@ -463,6 +464,7 @@ def _find_game(league, game):
                 # recorded so a live-feed timing skew is
                 # distinguishable from a missing game).
                 saw_disagree = True
+                disagree_sp = sp
                 if _scheduled_close(sp, start_ts):
                     close.append((sp, not direct))
         if len(exact) == 1:
@@ -485,6 +487,22 @@ def _find_game(league, game):
         _note_miss("games-list-unreachable")
     elif saw_disagree:
         _note_miss("scores-disagree")
+        if game.get("status") == "final" and disagree_sp is not None:
+            # Dec 23, 2026 (round 5): a finals scores-disagree
+            # veto fired all evening (last_miss at 17:53 and
+            # 18:02) with no way to judge it — the miss record
+            # names the veto but not the scores. Log both
+            # sides' printed scores, ours and Statpad's, so
+            # the next read can tell a stale slate score (our
+            # bug) from a wrong Statpad score (the veto doing
+            # its job). The veto itself is unchanged.
+            print(f"[aobe-stats] statpad: finals scores-disagree "
+                  f"for {game.get('away')} @ {game.get('home')}: "
+                  f"ours away={game.get('away_score')} "
+                  f"home={game.get('home_score')}; statpad "
+                  f"away={disagree_sp.get('away_score')} "
+                  f"home={disagree_sp.get('home_score')}",
+                  flush=True)
     else:
         _note_miss("no-matching-game")
     return None
