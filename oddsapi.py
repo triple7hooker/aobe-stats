@@ -806,6 +806,35 @@ def cached_props(game_id):
                 continue
         if converted:
             lines[slug] = converted
+    # Dec 23, 2026 (props round 5): cross-vendor name-order aliases.
+    # The books (The Odds API / PropLine) publish player names in
+    # natural order ("Desmond Bane" -> slug "desmond-bane"), but
+    # API-Basketball's player entries carry the name surname-first
+    # ("Bane Desmond" -> slug "bane-desmond"), and provider.py joins
+    # cached lines to built players by exact slug — so every NBA
+    # line this module fetched was silently discarded at the join,
+    # and the board could only ever fill from football's vendor
+    # fragments. (Proven live Dec 23: a game page built the players
+    # with full last-10 history and zero prop cards, while a local
+    # maybe_refresh against PropLine returned 51 lines from 14
+    # players for a current game.) Index each player's lines ALSO
+    # under the token-reversed slug, so the provider's lookup hits
+    # whichever order the player vendor uses. Conservative, like
+    # match_event: an alias is skipped when it would collide with
+    # a genuine slug in the same game's lines, or when two players'
+    # aliases would collide with each other — a wrong-player line
+    # is worse than a missing one. Aliases never create players:
+    # board entries still come only from provider-built players.
+    aliases = {}
+    for slug, entries in lines.items():
+        parts = slug.split("-")
+        if len(parts) < 2:
+            continue
+        alias = "-".join(reversed(parts))
+        if alias == slug or alias in lines or alias in aliases:
+            continue
+        aliases[alias] = entries
+    lines.update(aliases)
     return lines, row.get("lines_at")
 
 
