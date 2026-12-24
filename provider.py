@@ -4049,6 +4049,14 @@ class FootballProvider(RealProviderMixin, SportProvider):
                             self._fetch_af_pregame_players_statpad(
                                 game, meta, prop_lines)
                     return built
+                # Dec 24, 2026 (round 2): a due game whose
+                # lines are not cached yet used to leave NO
+                # trace — the pass was indistinguishable from
+                # a pass that never ran (the bowl games, the
+                # morning NCAAF joined the props leagues).
+                # The build logs its empty hand like every
+                # other outcome (throttled per game).
+                _log_props_build(game, "no-lines", 0, 0, 0, 0)
             return []
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
@@ -5228,6 +5236,11 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                             self._fetch_bb_pregame_players_statpad(
                                 game, meta, prop_lines)
                     return built
+                # Dec 24, 2026 (round 2): the no-lines build
+                # line, basketball twin of the football one
+                # above — a due game's pass must leave a
+                # trace even when no lines are cached yet.
+                _log_props_build(game, "no-lines", 0, 0, 0, 0)
             return []
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \

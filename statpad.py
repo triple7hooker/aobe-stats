@@ -98,6 +98,19 @@ fails auth silently, and _get maps every failure to the
 same None), and last_match() records how the most recent
 successful match was made, so /admin/health can finally
 show the co-source's own account of itself.
+
+DEC 24, 2026 — ROUND 2 (the player-logs crawl). The props
+fallback's history crawl (fetch_player_logs, added this
+morning) built ZERO players in production while its
+fixture suite built five: the crawl asked the games list
+for a single from/to range 200 days wide, and the vendor's
+range cap is 31 days ("Lists, pagination and dates"), so
+every history ask was refused into the same silent None.
+The crawl now walks 30-day windows newest-first at the
+maximum page size, the roster read follows its pages and
+reads full_name, a per-player rescue covers a roster that
+names nobody, and every crawl prints what it saw (PROPS
+LOGS) — the full account is at _team_player_logs.
 """
 
 import json
@@ -223,6 +236,7 @@ def reset_for_tests():
         _last_miss["at"] = 0.0
         _last_match["how"] = None
         _last_match["at"] = 0.0
+        _logs_gate_at.clear()
 
 
 # -- transport -----------------------------------------------------
@@ -856,73 +870,165 @@ def fetch_team_stats(sport, game, minutes=None):
 # roster calls newest-first only until every seen player is
 # named — in practice one or two per team. The client paces
 # every call at the tier's rate, as always.
+#
+# DEC 24, 2026 — ROUND 2 (the 31-day wall). Round 1's crawl
+# asked the games list for ONE range 200 days wide. Statpad's
+# own docs ("Lists, pagination and dates") cap a from/to
+# range at 31 days apart; the oversized ask drew the refusal
+# _get maps to None, the crawl answered {} for both teams,
+# and production built ZERO players for game 21737 while the
+# fixture suite — whose stub ignored the range entirely —
+# built five. The hunt now walks newest-first in 30-day
+# windows (under the cap with margin), at the list's maximum
+# page size, until the team's recent finals are gathered or
+# the windows run out. And because the zero was silent for a
+# full day, every fetch_player_logs call now leaves ONE
+# throttled PROPS LOGS line naming what each side's crawl
+# saw (listed / finals / boxes / entries / named / slots)
+# and, on an empty answer, the gate that zeroed it. A zero
+# must never be silent again.
 
 _ROSTER_TTL_S = 3600.0      # a final's roster cannot change
-_LOG_WINDOW_DAYS = 200      # how far back a team's finals hunt goes
+_HIST_WINDOW_DAYS = 30       # one from/to window, under the
+                            # vendor's 31-day range cap
+_HIST_WINDOWS = 4           # newest-first walk depth (120
+                            # days: any in-season team's last
+                            # 10 finals, and Statpad's whole
+                            # archive — it begins Nov 2026)
+_HIST_LIST_LIMIT = 500      # the games list's maximum page:
+                            # a 30-day NCAAF window holds
+                            # hundreds of games, and every
+                            # page costs a request
+_ROSTER_PAGES = 3           # roster pages followed (a game's
+                            # roster can run past one
+                            # 100-entry page)
+_ROSTER_RESCUE_MAX = 24     # per-player name lookups when a
+                            # game's roster names NOBODY
 _FINAL_STATUSES = {"complete", "final", "finished", "closed", "ft"}
+
+_logs_gate_at = {}
+
+
+def _log_logs_gate(key, line):
+    """One PROPS LOGS line per (game, outcome), throttled
+    1800s like the provider's build log: the crawl's own
+    account of itself, printed next to the PROPS BUILD line
+    it feeds, so the two together name every gate a zero
+    could hide behind."""
+    now = time.time()
+    if now - _logs_gate_at.get(key, 0.0) < 1800.0:
+        return
+    _logs_gate_at[key] = now
+    print(line, flush=True)
 
 
 def _player_name(player):
     """A display name from a Statpad player object: a ready
-    "name", else first + last. None when the object carries
-    neither — the caller drops the player (see the identity
-    doctrine above)."""
+    "name", else "full_name", else first + last. None when
+    the object carries none of them — the caller drops the
+    player (see the identity doctrine above). ("full_name"
+    is the field the vendor's recorded player objects and
+    its own sample code actually use — round 2, Dec 24,
+    2026: a name source that reads only some of the fields
+    the vendor prints is a silent-drop machine.)"""
     if not isinstance(player, dict):
         return None
-    name = player.get("name")
-    if isinstance(name, str) and name.strip():
-        return name.strip()
+    for field in ("name", "full_name"):
+        name = player.get(field)
+        if isinstance(name, str) and name.strip():
+            return name.strip()
     parts = [player.get("first_name"), player.get("last_name")]
     parts = [str(p).strip() for p in parts
              if isinstance(p, str) and p.strip()]
     return " ".join(parts) or None
 
 
+def _player_lookup(league, pid):
+    """One player's name from GET /v1/{league}/players/{id}
+    — the RESCUE path, used only when a game's roster named
+    nobody at all (the roster join's total-failure case).
+    The answer may be the player object itself or wrapped;
+    both read. None on any failure. Callers bound how many
+    of these they make (see _ROSTER_RESCUE_MAX): this is a
+    ladder for a broken roster, not a naming strategy."""
+    payload = _get(f"/v1/{league}/players/{pid}")
+    if not isinstance(payload, dict):
+        return None
+    obj = payload.get("player")
+    if not isinstance(obj, dict):
+        obj = payload
+    return _player_name(obj)
+
+
+def _roster_merge(payload, out):
+    """Merge ONE roster page into `out` ({player_id:
+    {"name", "team_id"}}). Parses defensively, the way this
+    module parses everything: the documented list shape
+    (entries in `data`, the players they refer to in
+    `players` — each page's `players` covers only that
+    page's entries, per the vendor's pagination docs) and
+    the flat shape (the entries ARE the players) both read.
+    An entry's own id is trusted as a player id only when
+    the entry itself names a player."""
+    if not isinstance(payload, dict):
+        return
+    players = {}
+    for p in payload.get("players") or []:
+        if isinstance(p, dict) and p.get("id"):
+            nm = _player_name(p)
+            if nm:
+                players[p["id"]] = nm
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        rows = payload.get("roster")
+    if not isinstance(rows, list):
+        rows = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        nested = row.get("player")
+        pid = row.get("player_id")
+        if pid is None and isinstance(nested, dict):
+            pid = nested.get("id")
+        if pid is None and _player_name(row):
+            pid = row.get("id")  # the entry IS the player
+        if pid is None:
+            continue
+        nm = _player_name(nested) or players.get(pid) \
+            or _player_name(row)
+        if not nm:
+            continue
+        out[pid] = {"name": nm, "team_id": row.get("team_id")}
+    for pid, nm in players.items():
+        out.setdefault(pid, {"name": nm, "team_id": None})
+
+
 def _roster(league, game_id):
     """One game's roster as {player_id: {"name", "team_id"}},
     cached per game (long TTL — a played game's roster is
-    history). Parses defensively, the way this module parses
-    everything: the documented list shape (entries in `data`,
-    the players they refer to in `players`) and the flat shape
-    (the entries ARE the players) both read. An entry's own id
-    is trusted as a player id only when the entry itself names
-    a player. Any failure answers {} — no names, no logs."""
+    history). The roster is a LIST endpoint and pages like
+    one (Dec 24, 2026, round 2): a game's roster runs past
+    one 100-entry page whenever both teams dress deep —
+    college football routinely — and a player whose entry
+    sits on page two is a player the join drops. Up to
+    _ROSTER_PAGES pages are followed. Any failure answers
+    {} — no names, no logs."""
     now = time.monotonic()
     hit = _roster_cache.get((league, game_id))
     if hit is not None and now - hit[0] < _ROSTER_TTL_S:
         return hit[1]
-    payload = _get(f"/v1/{league}/games/{game_id}/roster")
     out = {}
-    if isinstance(payload, dict):
-        players = {}
-        for p in payload.get("players") or []:
-            if isinstance(p, dict) and p.get("id"):
-                nm = _player_name(p)
-                if nm:
-                    players[p["id"]] = nm
-        rows = payload.get("data")
-        if not isinstance(rows, list):
-            rows = payload.get("roster")
-        if not isinstance(rows, list):
-            rows = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            nested = row.get("player")
-            pid = row.get("player_id")
-            if pid is None and isinstance(nested, dict):
-                pid = nested.get("id")
-            if pid is None and _player_name(row):
-                pid = row.get("id")  # the entry IS the player
-            if pid is None:
-                continue
-            nm = _player_name(nested) or players.get(pid) \
-                or _player_name(row)
-            if not nm:
-                continue
-            out[pid] = {"name": nm, "team_id": row.get("team_id")}
-        for pid, nm in players.items():
-            out.setdefault(pid, {"name": nm, "team_id": None})
+    params = None
+    for _ in range(_ROSTER_PAGES):
+        payload = _get(f"/v1/{league}/games/{game_id}/roster",
+                       params)
+        if not isinstance(payload, dict):
+            break
+        _roster_merge(payload, out)
+        cursor = _cursor_of(payload)
+        if not cursor:
+            break
+        params = {"cursor": cursor}
     _roster_cache[(league, game_id)] = (now, out)
     return out
 
@@ -980,49 +1086,78 @@ def _log_date(ts):
 def _team_player_logs(league, sport, team_id, before_ts,
                       max_games):
     """One team's player logs from its recent finals on this
-    feed: {player_id: slot} in _af_team_form's slot shape —
-    {"pid", "name", "entries", "entry0", "line0"}, entries
-    newest first, each {"date", "opp", "stats"} with stats
-    already in the board's vocabulary. Only finals scheduled
-    strictly before `before_ts` count: the upcoming game's own
-    box (it has none yet) and any later game are not history.
-    Players no roster names are dropped (identity doctrine)."""
+    feed: ({player_id: slot}, info). The slots are in
+    _af_team_form's shape — {"pid", "name", "entries",
+    "entry0", "line0"}, entries newest first, each {"date",
+    "opp", "stats"} with stats already in the board's
+    vocabulary. Only finals scheduled strictly before
+    `before_ts` count: the upcoming game's own box (it has
+    none yet) and any later game are not history. Players
+    no roster names are dropped (identity doctrine).
+
+    `info` counts what the crawl saw — {"listed", "finals",
+    "boxes", "entries", "named"} — so the caller can name
+    the gate when the logs come back empty (round 2: the
+    gates are list-unreachable / no-finals / boxscore-empty
+    / roster-join-dropped-all, told apart by which counter
+    stopped moving).
+
+    The finals hunt walks newest-first in _HIST_WINDOW_DAYS
+    windows: the games list refuses a from/to range wider
+    than 31 days (the vendor's own cap — round 1 asked for
+    200 and got silence), so no single ask may span more,
+    and the walk stops as soon as max_games finals are in
+    hand or the windows run out."""
+    info = {"listed": 0, "finals": 0, "boxes": 0,
+            "entries": 0, "named": 0}
     if not before_ts:
-        return {}
-    frm = datetime.utcfromtimestamp(
-        before_ts - _LOG_WINDOW_DAYS * 86400) \
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-    to = datetime.utcfromtimestamp(before_ts - 60) \
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-    listed = _games_list(
-        league, {"from": frm, "to": to},
-        f"hist:{team_id}:{int(before_ts // 86400)}")
-    if not listed:
-        return {}
-    games, _teams = listed
+        return {}, info
     finals = []
-    for sp in games:
-        if not isinstance(sp, dict) or not sp.get("id"):
-            continue
-        if team_id not in (sp.get("home_team_id"),
-                           sp.get("away_team_id")):
-            continue
-        if str(sp.get("status") or "").lower() \
-                not in _FINAL_STATUSES:
-            continue
-        raw = sp.get("scheduled_at")
-        try:
-            ts = datetime.fromisoformat(
-                str(raw).replace("Z", "+00:00")).timestamp()
-        except (TypeError, ValueError):
-            continue
-        if ts >= before_ts:
-            continue
-        finals.append((ts, sp))
+    seen_ids = set()
+    for w in range(_HIST_WINDOWS):
+        to_ts = before_ts - w * _HIST_WINDOW_DAYS * 86400
+        frm = datetime.utcfromtimestamp(
+            to_ts - _HIST_WINDOW_DAYS * 86400) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+        to = datetime.utcfromtimestamp(to_ts) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+        listed = _games_list(
+            league,
+            {"from": frm, "to": to, "limit": _HIST_LIST_LIMIT},
+            f"hist:{int(to_ts // 86400)}")
+        if not listed:
+            continue  # a refused window is a gap, not a wall:
+                      # older windows may still answer
+        games, _teams = listed
+        for sp in games:
+            if not isinstance(sp, dict) or not sp.get("id"):
+                continue
+            info["listed"] += 1
+            if sp["id"] in seen_ids:
+                continue
+            if team_id not in (sp.get("home_team_id"),
+                               sp.get("away_team_id")):
+                continue
+            if str(sp.get("status") or "").lower() \
+                    not in _FINAL_STATUSES:
+                continue
+            raw = sp.get("scheduled_at")
+            try:
+                ts = datetime.fromisoformat(
+                    str(raw).replace("Z", "+00:00")).timestamp()
+            except (TypeError, ValueError):
+                continue
+            if ts >= before_ts:
+                continue
+            seen_ids.add(sp["id"])
+            finals.append((ts, sp))
+        if len(finals) >= max_games:
+            break
     finals.sort(key=lambda t: t[0], reverse=True)
     finals = finals[:max_games]
+    info["finals"] = len(finals)
     if not finals:
-        return {}
+        return {}, info
     # Boxes first — they decide who needs naming — then
     # rosters newest-first until every seen player is named
     # (usually the newest game's roster covers the team).
@@ -1031,6 +1166,7 @@ def _team_player_logs(league, sport, team_id, before_ts,
         box = _boxscore(league, sp["id"], True)
         if not box:
             continue
+        info["boxes"] += 1
         for entry in box.get("players") or []:
             if not isinstance(entry, dict) \
                     or entry.get("team_id") != team_id:
@@ -1040,15 +1176,27 @@ def _team_player_logs(league, sport, team_id, before_ts,
             if not pid or not stats:
                 continue
             raw_logs.setdefault(pid, []).append((ts, sp, stats))
+    info["entries"] = sum(len(rows) for rows in raw_logs.values())
     if not raw_logs:
-        return {}
+        return {}, info
     names = {}
     for _ts, sp in finals:
         if all(pid in names for pid in raw_logs):
             break
-        for pid, info in _roster(league, sp["id"]).items():
-            if info.get("team_id") in (None, team_id):
-                names.setdefault(pid, info["name"])
+        for pid, rinfo in _roster(league, sp["id"]).items():
+            if rinfo.get("team_id") in (None, team_id):
+                names.setdefault(pid, rinfo["name"])
+    if not names:
+        # The rosters named NOBODY — the join's total-failure
+        # case. Rescue: ask for the players one by one (the
+        # documented per-player read), newest box first,
+        # hard-capped. A roster endpoint having a bad day
+        # must not zero a board the box scores can fill.
+        for pid in list(raw_logs)[:_ROSTER_RESCUE_MAX]:
+            nm = _player_lookup(league, pid)
+            if nm:
+                names[pid] = nm
+    info["named"] = sum(1 for pid in raw_logs if pid in names)
     logs = {}
     for pid, rows in raw_logs.items():
         name = names.get(pid)
@@ -1091,7 +1239,23 @@ def _team_player_logs(league, sport, team_id, before_ts,
             logs[pid] = {"pid": pid, "name": name,
                          "entries": entries, "entry0": entry0,
                          "line0": line0}
-    return logs
+    return logs, info
+
+
+def _side_gate(info):
+    """The gate that zeroed one side's crawl, read off its
+    counters: the first stage that saw nothing. None when
+    the crawl produced slots (or produced entries and names
+    but no usable line — a thinner answer than a gate)."""
+    if info["listed"] == 0:
+        return "list-unreachable"
+    if info["finals"] == 0:
+        return "no-finals"
+    if info["entries"] == 0:
+        return "boxscore-empty"
+    if info["named"] == 0:
+        return "roster-join-dropped-all"
+    return "no-usable-lines"
 
 
 def fetch_player_logs(sport, game, max_games=10):
@@ -1107,33 +1271,73 @@ def fetch_player_logs(sport, game, max_games=10):
     The props build treats this exactly like the API-Sports
     form crawl: candidates and history from the same logs,
     and a player with too little history is left off — the
-    honesty rules do not bend for the fallback source."""
+    honesty rules do not bend for the fallback source.
+
+    Every call leaves one throttled PROPS LOGS line (round
+    2): per side, what the crawl saw — listed / finals /
+    boxes / entries / named / slots — and, when the answer
+    is None, the gate that zeroed it (game-not-found with
+    _find_game's own reason, list-unreachable, no-finals,
+    boxscore-empty, roster-join-dropped-all)."""
+    gid = game.get("id")
+    who = (f"game {gid} ({game.get('league')} "
+           f"{game.get('away')} @ {game.get('home')})")
+
+    def gate_line(gate):
+        _log_logs_gate((gid, gate),
+                       f"[aobe-stats] PROPS LOGS {who} via "
+                       f"statpad: -> None gate={gate}")
+
     if not enabled():
         _note_miss("no-key")
+        gate_line("no-key")
         return None
     league = str(game.get("league") or "").lower()
     if league not in ("nfl", "ncaaf", "nba", "ncaab"):
         _note_miss("league-unsupported")
+        gate_line("league-unsupported")
         return None
     found = _find_game(league, game)
     if not found:
-        return None  # _find_game recorded the reason
+        # _find_game recorded the reason in last_miss()
+        gate_line(f"game-not-found:{last_miss()['reason']}")
+        return None
     sp_game, swapped = found
     home_id = sp_game.get("home_team_id")
     away_id = sp_game.get("away_team_id")
     if not home_id or not away_id:
         _note_miss("box-has-no-team-stats")
+        gate_line("game-has-no-team-ids")
         return None
     our_home_id, our_away_id = (away_id, home_id) if swapped \
         else (home_id, away_id)
     start_ts = game.get("start_ts") or 0
-    out = {
-        "away": _team_player_logs(league, sport, our_away_id,
-                                  start_ts, max_games),
-        "home": _team_player_logs(league, sport, our_home_id,
-                                  start_ts, max_games),
-    }
+    away_logs, away_info = _team_player_logs(
+        league, sport, our_away_id, start_ts, max_games)
+    home_logs, home_info = _team_player_logs(
+        league, sport, our_home_id, start_ts, max_games)
+    out = {"away": away_logs, "home": home_logs}
+
+    def side_text(info, logs):
+        return (f"listed={info['listed']} "
+                f"finals={info['finals']} "
+                f"boxes={info['boxes']} "
+                f"entries={info['entries']} "
+                f"named={info['named']} slots={len(logs)}")
+
     if not out["away"] and not out["home"]:
         _note_miss("logs-no-history")
+        _log_logs_gate(
+            (gid, "empty"),
+            f"[aobe-stats] PROPS LOGS {who} via statpad: "
+            f"away[{side_text(away_info, away_logs)}] "
+            f"home[{side_text(home_info, home_logs)}] "
+            f"-> None gates: away={_side_gate(away_info)} "
+            f"home={_side_gate(home_info)}")
         return None
+    _log_logs_gate(
+        (gid, "ok"),
+        f"[aobe-stats] PROPS LOGS {who} via statpad: "
+        f"away[{side_text(away_info, away_logs)}] "
+        f"home[{side_text(home_info, home_logs)}] -> ok")
     return out
