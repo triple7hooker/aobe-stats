@@ -1990,6 +1990,11 @@ class RealProviderMixin:
         # of its failures reads as "no row", which is exactly
         # the pre-store behavior.
         self._stats_store_cache = {}
+        # Dec 23, 2026 (round 5): game id -> epoch this process
+        # first saw the game as final. The durable-store
+        # shortcut in _enrich uses it to age a landed-while-live
+        # row into final-grade cover (see there).
+        self._final_seen_at = {}
         # Statpad transition (Dec 22, 2026): the co-source's
         # bookkeeping. _statpad_neg: game id -> epoch of the
         # last Statpad miss (see _STATPAD_NEG_TTL).
@@ -2156,7 +2161,27 @@ class RealProviderMixin:
             else:
                 self._slate, self._meta = [], {}
         else:
+            old_slate = self._slate
             self._slate, self._meta = built
+            # Dec 23, 2026 (round 5): a rebuild installs brand-new
+            # game dicts, and until tonight nothing carried the
+            # enrichment (stats, live_players) from the old
+            # generation into the new one — while the per-game
+            # enrich marks that gate re-fetching live on the
+            # provider and DID survive. A landing therefore
+            # showed for at most one rebuild interval (15–30s
+            # while games are live) against a 120s live / 900s
+            # final re-fetch cadence: the landing clocks ticked,
+            # the durable store filled, and every page and health
+            # read sampled the bare majority in between
+            # (with_stats 0 all evening beside fresh landings).
+            # Carry the enrichment across, and store-serve any
+            # live/final dict still bare, before anyone reads
+            # this generation.
+            try:
+                self._carry_enrichment(old_slate)
+            except Exception:
+                pass
             for g in self._slate:
                 self._apply_snapshots(g)
             # Tonight board: today's upcoming games join the
@@ -2170,6 +2195,57 @@ class RealProviderMixin:
             self._refresh_fixtures(now)
         self._slate_at = now
         self._maybe_warm_live()
+
+    # Keys that ride a carried stats payload: the store marker
+    # and stale-age label and the source label must travel with
+    # the payload they describe, or the carried grid would read
+    # as fresh vendor data.
+    _CARRY_STAT_KEYS = ("stats_from_store", "stats_stale_age",
+                        "stats_source")
+
+    def _carry_enrichment(self, old_slate):
+        """Carry one slate generation's enrichment into the
+        generation _build_slate just installed (Dec 23, 2026,
+        round 5 — see the call site). For a game whose status
+        class is unchanged, a stats payload or player lines the
+        old dict carried move to the new dict when the new dict
+        lacks them; the enrich marks already say when a fresher
+        fetch is due, and that fetch replaces what was carried.
+        A dict still bare after the carry — a status change
+        (live -> final), or a game this process has never
+        enriched — is served from the durable store when a row
+        exists, labeled at its true age by the existing store
+        serve: last-good cover is the store's whole job, and a
+        rebuild must not be able to un-serve it."""
+        if not old_slate or not self._slate:
+            old_by_id = {}
+        else:
+            old_by_id = {g.get("id"): g for g in old_slate
+                         if isinstance(g, dict)}
+        for g in self._slate:
+            prev = old_by_id.get(g.get("id"))
+            if prev is not None and prev is not g \
+                    and prev.get("status") == g.get("status"):
+                if not (g.get("stats") or {}).get("away") \
+                        and (prev.get("stats") or {}).get("away"):
+                    g["stats"] = prev["stats"]
+                    for k in self._CARRY_STAT_KEYS:
+                        if k in prev:
+                            g[k] = prev[k]
+                        else:
+                            g.pop(k, None)
+                if not g.get("live_players") \
+                        and prev.get("live_players"):
+                    g["live_players"] = prev["live_players"]
+            if g.get("status") in ("live", "final") \
+                    and not (g.get("stats") or {}).get("away"):
+                try:
+                    row = self._stats_store_get(g["id"])
+                except Exception:
+                    row = None
+                if row is not None:
+                    self._serve_stats_from_store(
+                        g, row, time.time())
 
     # -- durable upcoming fixtures (Tonight board) -------------------
     FIXTURE_REFRESH_S = 1800   # the today+tomorrow fixture crawl
@@ -2367,28 +2443,33 @@ class RealProviderMixin:
         upcoming = [g for g in (self._slate or [])
                     if g["status"] == "upcoming"
                     and now - self._warm_seen.get(g["id"], 0) >= 1800]
-        finals = [g for g in (self._slate or [])
-                  if g["status"] == "final"
-                  and now - self._warm_seen.get(g["id"], 0) >= 21600]
-        # Persistence layer (Dec 22, 2026): a final whose
-        # permanent numbers are already in the durable store
+        # Persistence layer (Dec 22, 2026) + Dec 23, 2026
+        # (round 5): a final whose permanent numbers are
+        # already in the durable store as a final-flagged row
         # leaves the warm queue entirely — it is warm, from the
         # store, and no pass may spend a vendor call re-buying
-        # numbers that cannot change. The check runs BEFORE any
-        # build is queued, and the game takes a full warm stamp
-        # so it does not re-enter the due list (and re-pay the
-        # store read) every tick. _enrich applies the same rule
-        # on the page path, so a stored final is covered even
-        # if it reaches a build some other way.
-        if finals:
-            kept = []
-            for g in finals:
-                row = self._stats_store_get(g["id"])
-                if row is not None and row[2]:
-                    self._warm_seen[g["id"]] = now
-                else:
-                    kept.append(g)
-            finals = kept
+        # numbers that cannot change; it takes a full warm
+        # stamp so it does not re-enter the due list (and
+        # re-pay the store read) every tick. Every OTHER final
+        # — no row at all, or a row landed while the game was
+        # live that has not aged into final-grade cover (see
+        # _enrich) — is due on the 900s enrich cadence, not the
+        # old 21600s gate: under the 6h gate a final got a
+        # handful of attempts per process lifetime, and on
+        # Dec 23 the finals class landed zero times in 82
+        # minutes. The spend stays bounded by the same caps as
+        # before (at most 6 finals per pass, below) and by the
+        # enrich failure cadence inside game().
+        finals = []
+        for g in (self._slate or []):
+            if g["status"] != "final":
+                continue
+            row = self._stats_store_get(g["id"])
+            if row is not None and row[2]:
+                self._warm_seen[g["id"]] = now
+                continue
+            if now - self._warm_seen.get(g["id"], 0) >= 900:
+                finals.append(g)
         # Full-slate rotation (Dec 16, 2026): the cycle used to
         # cap itself at 12 upcoming games and 24 total, so on a
         # 66-game slate most games were NEVER warmed — and /props,
@@ -2518,10 +2599,10 @@ class RealProviderMixin:
                     # the game until the next day-part. A final
                     # that did not land retries on the short
                     # retry cadence instead (the backdate is
-                    # against the 21600s finals cadence filter
-                    # in _maybe_warm_live).
+                    # against the 900s finals cadence filter in
+                    # _maybe_warm_live, round 5).
                     self._warm_seen[gid] = \
-                        time.time() - 21600 + self.WARM_RETRY_S
+                        time.time() - 900 + self.WARM_RETRY_S
         finally:
             with self._warm_lock:
                 self._finals_warm_busy = False
@@ -2899,6 +2980,18 @@ class RealProviderMixin:
                   f"(source "
                   f"{self._stats_source_pending.get(g['id']) or 'apisports'})",
                   flush=True)
+        # Dec 23, 2026 (round 5): the fetch was submitted
+        # against the slate generation current at submit time;
+        # a rebuild since then (15–30s cadence while live) has
+        # orphaned that dict, and applying to it would stamp
+        # the clocks while no page ever saw the numbers — the
+        # late catch's share of the round-5 signature. Apply
+        # to the CURRENT generation's dict for this game when
+        # one exists.
+        cur = next((x for x in (self._slate or [])
+                    if x.get("id") == g.get("id")), None)
+        if cur is not None and cur is not g:
+            g = cur
         self._apply_stats_landing(g, payload, now)
 
     def _enrich(self, g):
@@ -2970,8 +3063,24 @@ class RealProviderMixin:
         # this row serves only as the failure fallback.
         store_served_final = False
         if g["status"] == "final":
+            first_final = self._final_seen_at.setdefault(gid, now)
             row = self._stats_store_get(gid)
-            if row is not None and row[2]:
+            # Dec 23, 2026 (round 5): a row landed while the
+            # game was still live carries is_final=False, so it
+            # never qualified for this shortcut and the final
+            # had to re-buy its numbers through the full fetch
+            # gauntlet — in the Dec 23 process, no final landed
+            # once in 82 minutes. Once this process has seen
+            # the game final for a full hour, the row's numbers
+            # can no longer change in any way that matters (the
+            # game has been over at least that long), so the
+            # row counts as final-grade cover: serve it, and
+            # never re-buy it. Before that hour the fetch below
+            # still runs, so a just-finished game gets its true
+            # final numbers bought fresh — the shortcut only
+            # ages in, it never freezes a live row early.
+            if row is not None and (row[2]
+                                    or now - first_final >= 3600):
                 self._serve_stats_from_store(g, row, now)
                 marks["stats"] = now
                 store_served_final = True
