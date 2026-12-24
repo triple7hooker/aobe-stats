@@ -33,6 +33,7 @@ from flask import (Flask, abort, jsonify, make_response, redirect,
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import apisports
+import espn_ufc
 import oddsapi
 import ufc_profiles
 from provider import get_provider, season_scoring
@@ -1975,33 +1976,6 @@ def _surface_health(now=None):
             "edge": _block("edge", signals["edge"]),
         },
     }
-    # Statpad co-source diagnostics (Dec 23, 2026, round 2):
-    # the gap-filler's own account of itself — whether it is
-    # keyed, how many calls it has made this process, why its
-    # most recent attempt missed, and how its most recent
-    # match was made. Round 1's last_miss() hook shipped
-    # unread by any surface, which is why the Dec 23 live
-    # failure could not name its own cause from outside;
-    # this block closes that. Read-only, defensive: any
-    # surprise leaves health exactly as it was.
-    try:
-        import sys as _sys
-        _pmod = _sys.modules.get("provider")
-        _sp = (getattr(_pmod, "statpad", None)
-               if _pmod is not None else None)
-    except Exception:
-        _sp = None
-    if _sp is not None:
-        try:
-            health["statpad"] = {
-                "enabled": _sp.enabled(),
-                "primary": _sp.primary_mode(),
-                "calls": _sp.call_count(),
-                "last_miss": _sp.last_miss(),
-                "last_match": _sp.last_match(),
-            }
-        except Exception:
-            pass
     _safeguard_log(health, now)
     return health
 
@@ -5418,6 +5392,7 @@ HEADER = """
   <a class="{{ 'on' if request.path.startswith('/props') or request.path.startswith('/player') else '' }}" href="{{ url_for('props_board') }}">Props</a>
   <a class="{{ 'on' if request.path == '/edge' else '' }}" href="{{ url_for('hawks_edge') }}">Hawk's Edge</a>
   <a class="{{ 'on' if request.path == '/baseball' else '' }}" href="{{ url_for('baseball_page') }}">Baseball</a>
+  <a class="{{ 'on' if request.path.startswith('/ufc') else '' }}" href="{{ url_for('ufc_page') }}">UFC</a>
   <a class="chatbtn {{ 'on' if request.path == '/chat' else '' }}" href="{{ url_for('chat_page') }}">Chat Room</a>
   <a class="{{ 'on' if request.path in ('/slip', '/ticket') else '' }}" href="{{ url_for('slip_page') if viewer_pro else url_for('pro_page') }}">My Ticket</a>
   <a class="{{ 'on' if request.path == '/pro' else '' }}" href="{{ url_for('pro_page') }}">{% if paywall_on %}Pro{% else %}Advertise{% endif %}</a>
@@ -7133,6 +7108,121 @@ BASEBALL_PAGE = """<!doctype html>
 </div></body></html>
 """
 
+# UFC pages (Dec 22, 2026 — Randy's order: build the UFC page
+# so the sports-bar banner, which lists UFC as live, tells
+# the truth). Data is ESPN's free MMA API via espn_ufc:
+# upcoming + recent events, full cards, and a tale of the
+# tape for every bout. The module answers honest-empty on
+# any failure — these templates render exactly what it
+# returns and nothing else. No sample fights, ever.
+UFC_EVENTS_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
+<title>UFC — AOBE Stats</title>
+<meta name="description" content="UFC events, full fight cards and the tale of the tape on AOBE Stats. Educated bets, not educated guesses.">
+<link rel="canonical" href="https://aobestats.com/ufc">
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<div id="bb-board"><!--bb-board-->
+<h3 class="block">UFC</h3>
+{% if not view.upcoming and not view.recent %}
+<div class="move">
+  <div class="note">No UFC events to show right now. When the
+  next card is set, it will be here — we'd rather show you
+  nothing than something made up. Educated bets, not
+  educated guesses.</div>
+</div>
+{% endif %}
+{% if view.upcoming %}
+<h2 class="league">Upcoming</h2>
+{% for event in view.upcoming %}
+<article class="fightcard {{ 'live' if event.state == 'live' else '' }}">
+ <a class="fightlink" href="{{ event.url }}">
+  <div class="fight-names">{{ event.name }}</div>
+  <div class="fight-meta">
+    {% if event.state == 'live' %}<span class="live-dot">● LIVE</span>{% endif %}
+    <span>{{ event.date_label }}{% if event.venue %} · {{ event.venue }}{% endif %}</span>
+  </div>
+  <div class="fight-prof">{{ event.bouts_count }} bouts on the card</div>
+  <div class="tapmore">Full card &amp; tale of the tape →</div>
+ </a>
+</article>
+{% endfor %}
+{% endif %}
+{% if view.recent %}
+<h2 class="league">Recent results</h2>
+{% for event in view.recent %}
+<article class="fightcard">
+ <a class="fightlink" href="{{ event.url }}">
+  <div class="fight-names">{{ event.name }}</div>
+  <div class="fight-meta">
+    <span class="fight-final">FINAL</span>
+    <span>{{ event.date_label }}{% if event.venue %} · {{ event.venue }}{% endif %}</span>
+  </div>
+  <div class="tapmore">Results &amp; tale of the tape →</div>
+ </a>
+</article>
+{% endfor %}
+{% endif %}
+<!--/bb-board--></div>
+""" + FOOTER + """
+</div></body></html>
+"""
+
+UFC_EVENT_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.json">
+{% if event.state == 'live' %}<script>window.BB_LIVE=15;</script>{% endif %}
+<title>{{ event.name }} — AOBE Stats</title>
+<meta name="description" content="{{ event.name }} — full fight card, results and tale of the tape on AOBE Stats.">
+<link rel="canonical" href="https://aobestats.com/ufc/event/{{ event.id }}">
+<style>""" + BASE_CSS + """</style></head>
+<body>
+""" + HEADER + """
+<div class="wrap">
+<div id="bb-board"><!--bb-board-->
+<div class="gamenav">
+  <a class="back" href="{{ url_for('ufc_page') }}">← All UFC events</a>
+</div>
+<section class="ufc-hero">
+  <div class="ufc-kicker">UFC</div>
+  <div class="ufc-name">{{ event.name }}</div>
+  <div class="ufc-venue">{{ event.date_label }}{% if event.venue %} · {{ event.venue }}{% endif %}</div>
+</section>
+{% for bout in event.bouts %}
+<div class="fightsec">
+  {% if bout.division %}<div class="fight-div">{{ bout.division }}</div>{% endif %}
+  <div class="fight-names">{{ bout.fighters[0].name }} <span class="vs">VS</span> {{ bout.fighters[1].name }}</div>
+  <div class="fight-meta">
+    {% if bout.state == 'live' %}
+      <span class="live-dot">● LIVE</span>
+    {% elif bout.state == 'final' %}
+      <span class="fight-final">FINAL</span>
+    {% endif %}
+  </div>
+  {% if bout.result %}<div class="fight-result">{{ bout.result }}{% if bout.end %} · {{ bout.end }}{% endif %}</div>{% endif %}
+  {% for f in bout.fighters %}
+  {% if f.record %}<div class="fight-prof"><b>{{ f.name }}:</b> {{ f.record }}{% if f.country %} · {{ f.country }}{% endif %}</div>{% endif %}
+  {% endfor %}
+  {% if bout.tape %}
+  <table class="tape">
+    <tr><th class="tname">{{ bout.fighters[0].name }}</th><th></th><th class="tname">{{ bout.fighters[1].name }}</th></tr>
+    {% for row in bout.tape %}
+    <tr class="rowline"><td class="tval">{{ row.a }}</td><td class="tlab">{{ row.label }}</td><td class="tval">{{ row.b }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>
+{% endfor %}
+<!--/bb-board--></div>
+""" + FOOTER + """
+</div></body></html>
+"""
+
 PRIVACY = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8079,6 +8169,31 @@ def baseball_page():
     return render_template_string(BASEBALL_PAGE)
 
 
+@app.route("/ufc")
+def ufc_page():
+    # UFC events (Dec 22, 2026 — Randy's order: build the page
+    # so the sports-bar banner tells the truth). Data is
+    # ESPN's free MMA API through espn_ufc, cached server-side
+    # (15-minute window), and the module answers honest-empty
+    # on any failure — this page then says there are no events
+    # to show. No sample fights, ever.
+    return render_template_string(
+        UFC_EVENTS_PAGE, view=espn_ufc.events_view())
+
+
+@app.route("/ufc/event/<event_id>")
+def ufc_event_page(event_id):
+    # One event's full card: every bout with both fighters,
+    # their records, the tale of the tape, and — once the
+    # fights are final — the winner and the finish, all from
+    # the same ESPN payloads. An id outside the current
+    # window is a plain 404.
+    detail = espn_ufc.event_view(event_id)
+    if detail is None:
+        abort(404)
+    return render_template_string(UFC_EVENT_PAGE, event=detail)
+
+
 # ---------------------------------------------------------------------------
 # The Chat Room (Dec 20, 2026 — Randy's order).
 #
@@ -8282,7 +8397,7 @@ def sitemap():
     urls = [f"{SITE_URL}/", f"{SITE_URL}/props", f"{SITE_URL}/edge",
             f"{SITE_URL}/chat", f"{SITE_URL}/pro",
             f"{SITE_URL}/sponsors", f"{SITE_URL}/privacy",
-            f"{SITE_URL}/baseball"]
+            f"{SITE_URL}/baseball", f"{SITE_URL}/ufc"]
     for lg in DATA_LEAGUES:
         sport = LEAGUE_SPORT.get(lg)
         if sport:
