@@ -796,6 +796,51 @@ def _board_sort(entries):
                        -e["of"], -e["hits"], e["name"]))
 
 
+# Dec 24, 2026 (props instrumentation): the pregame build used
+# to be able to yield zero players for a game and say NOTHING —
+# on Dec 24 an NFL game with 34 cached PropLine lines built
+# zero players for 14 hours across two processes, the warmer
+# and the supply watchdog, and no log line anywhere said which
+# gate zeroed it (the lines, the form crawl, the slug join, or
+# the history bar). Every pregame build now leaves one line
+# per game per path, throttled like the supply logs: how many
+# lines were cached, how many form players the history source
+# saw, how many of them carried a line, and how many players
+# actually built. A zero names its gate.
+_props_build_log_at = {}
+
+
+def _log_props_build(game, via, lines, form_players, slug_hits,
+                     built):
+    gid = (game or {}).get("id")
+    now = time.time()
+    key = (gid, via)
+    if now - _props_build_log_at.get(key, 0) < 1800:
+        return
+    _props_build_log_at[key] = now
+    print(f"[aobe-stats] PROPS BUILD game {gid} "
+          f"({(game or {}).get('league')} "
+          f"{(game or {}).get('away')} @ "
+          f"{(game or {}).get('home')}) via {via}: "
+          f"lines={lines} form_players={form_players} "
+          f"slug_hits={slug_hits} built={built}", flush=True)
+
+
+def _prop_lines_for(prop_lines, name):
+    """One player's cached lines under whichever name order the
+    player vendor uses: the natural slug, or its token-reversed
+    alias (oddsapi.cached_props already indexes both orders in
+    the dict it returns, collision-guarded — this is the same
+    acceptance on the lookup side, so a candidate admitted by
+    the alias is built from the alias's lines too)."""
+    slug = apisports.slugify(name)
+    lines = prop_lines.get(slug)
+    if lines:
+        return lines
+    return prop_lines.get("-".join(reversed(slug.split("-"))),
+                          [])
+
+
 def _team_groups(players):
     """Group player dicts by team for the props area's team
     picker (Dec 13, 2026, item 1 refinement): one group per
@@ -3987,8 +4032,23 @@ class FootballProvider(RealProviderMixin, SportProvider):
             if game.get("status") == "upcoming":
                 prop_lines = oddsapi.merge_props({}, game)
                 if prop_lines:
-                    return self._fetch_af_pregame_players(
+                    built = self._fetch_af_pregame_players(
                         game, meta, prop_lines)
+                    if not built:
+                        # Dec 24, 2026: the API-Sports build
+                        # came back empty — its client can be
+                        # capped or silent while the lines are
+                        # real (Dec 24: the american-football
+                        # client sat at its 7000/7000 daily
+                        # warm ceiling all day and the board
+                        # stood empty over 34 cached lines).
+                        # Statpad, the game-stats co-source,
+                        # holds the same history: build from
+                        # it instead of serving an empty board.
+                        built = \
+                            self._fetch_af_pregame_players_statpad(
+                                game, meta, prop_lines)
+                    return built
             return []
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
@@ -4023,34 +4083,37 @@ class FootballProvider(RealProviderMixin, SportProvider):
         # Independent history chains, in parallel (order preserved).
         return [p for p in _parallel_map(build, jobs) if p]
 
-    def _fetch_af_pregame_players(self, game, meta, prop_lines):
-        """Player dicts for an upcoming game with cached prop
-        lines but no box score of its own yet.
+    def _af_pregame_build(self, game, prop_lines, logs_for,
+                          build_one, via):
+        """The shared pregame-props build: candidates from one
+        history source's per-side player logs, players built by
+        build_one. logs_for(side) -> {pid: slot} in
+        _af_team_form's slot shape; build_one(slot, side,
+        featured) -> a player dict or None. The selection law
+        is the one this build has always carried: a cached line
+        whose slug matches no real entry on either team is
+        dropped, never assigned by guess; a slug matching BOTH
+        teams is ambiguous and dropped from both; at most 3
+        players per side, ranked by their recent-form line,
+        among only the players who actually carry a cached
+        line; and a player whose history cannot support a prop
+        (>= 3 games for the stat) is left off entirely. The
+        slug test accepts the token-reversed alias too (Dec 24,
+        2026 — the diagnosis's branch-B fix): cached_props
+        indexes lines under both name orders, so a form log
+        carrying the other order must not zero the join. Every
+        build logs its gate counts (see _log_props_build)."""
+        counts = {"form": 0, "hits": 0}
 
-        Identity comes only from each team's recent finished
-        games: _af_team_form's player logs (the same TTL-cached
-        box-score crawl the pregame shell already runs, foreign-
-        block rules included). A cached line whose slug matches
-        no real entry on either team is dropped, never assigned
-        by guess; a slug matching BOTH teams is ambiguous and
-        dropped from both. At most 3 players per side — the live
-        path's cap — ranked by their recent-form line, among
-        only the players who actually carry a cached line. Each
-        survivor is built through _build_af_player, so the hit
-        rate is the same real last-10 history a live card uses,
-        and a player whose history cannot support a prop
-        (>= 3 games for the stat) is left off entirely."""
         def candidates(side):
-            tid = meta[f"{side}_id"]
-            if tid is None:
-                return side, tid, []
-            _results, logs = self._af_team_form(
-                tid, meta,
-                team_name=self._feed_team_name(game, meta, side))
+            logs = logs_for(side) or {}
+            counts["form"] += len(logs)
             best = {}
             for slot in logs.values():
                 slug = apisports.slugify(slot["name"])
-                if slug not in prop_lines:
+                if slug not in prop_lines \
+                        and "-".join(reversed(slug.split("-"))) \
+                        not in prop_lines:
                     continue
                 vals = [_af_rank(e["stats"])
                         + 6 * (e["stats"].get("TD") or 0)
@@ -4058,32 +4121,139 @@ class FootballProvider(RealProviderMixin, SportProvider):
                 rank = sum(vals) / len(vals) if vals else 0.0
                 if slug not in best or rank > best[slug][0]:
                     best[slug] = (rank, slot)
+            counts["hits"] += len(best)
             ranked = sorted(best.items(),
                             key=lambda kv: kv[1][0],
                             reverse=True)[:3]
-            return side, tid, ranked
+            return side, ranked
 
         per_side = _parallel_map(candidates, ("away", "home"))
-        ambiguous = ({slug for slug, _ in per_side[0][2]}
-                     & {slug for slug, _ in per_side[1][2]})
+        ambiguous = ({slug for slug, _ in per_side[0][1]}
+                     & {slug for slug, _ in per_side[1][1]})
         jobs = []
-        for side, tid, ranked in per_side:
+        for side, ranked in per_side:
             kept = [(slug, slot) for slug, (_rank, slot) in ranked
                     if slug not in ambiguous]
             for rank, (_slug, slot) in enumerate(kept):
-                jobs.append((slot["entry0"], slot["line0"], side,
-                             tid, rank == 0))
+                jobs.append((slot, side, rank == 0))
 
         def build(job):
-            entry, line, side, tid, featured = job
-            return self._build_af_player(entry, line, game, meta,
-                                         side, tid, prop_lines,
-                                         featured=featured)
+            slot, side, featured = job
+            return build_one(slot, side, featured)
 
         built = [p for p in _parallel_map(build, jobs)
                  if p and p["props"]]
         _ensure_featured(built)
+        _log_props_build(
+            game, via,
+            sum(len(v) for v in prop_lines.values()),
+            counts["form"], counts["hits"], len(built))
         return built
+
+    def _fetch_af_pregame_players(self, game, meta, prop_lines):
+        """Player dicts for an upcoming game with cached prop
+        lines but no box score of its own yet — the API-Sports
+        path: identity and history from _af_team_form's player
+        logs (the same TTL-cached box-score crawl the pregame
+        shell already runs, foreign-block rules included), each
+        survivor built through _build_af_player, so the hit
+        rate is the same real last-10 history a live card
+        uses."""
+        def logs_for(side):
+            tid = meta[f"{side}_id"]
+            if tid is None:
+                return {}
+            _results, logs = self._af_team_form(
+                tid, meta,
+                team_name=self._feed_team_name(game, meta, side))
+            return logs
+
+        def build_one(slot, side, featured):
+            return self._build_af_player(
+                slot["entry0"], slot["line0"], game, meta, side,
+                meta[f"{side}_id"], prop_lines, featured=featured)
+
+        return self._af_pregame_build(game, prop_lines, logs_for,
+                                      build_one, "apisports")
+
+    def _fetch_af_pregame_players_statpad(self, game, meta,
+                                          prop_lines):
+        """The Statpad pickup of the pregame build (Dec 24,
+        2026): the same selection law and the same player-dict
+        shape, with identity and history from Statpad's logs
+        (statpad.fetch_player_logs) instead of API-Sports.
+        Engaged only when the API-Sports build produced nobody
+        — a capped or otherwise silent primary must not leave
+        the board empty while a healthy co-source holds the
+        same players' real game logs. API-Sports stays the
+        primary whenever it answers."""
+        if not statpad.enabled():
+            return []
+        try:
+            logs_by_side = statpad.fetch_player_logs(
+                "football", game)
+        except Exception as exc:
+            # Statpad's doctrine is never to raise; if it ever
+            # does, the fallback misses honestly and says so in
+            # the build log instead of vanishing.
+            print(f"[aobe-stats] statpad player-logs raised "
+                  f"{exc.__class__.__name__} for game "
+                  f"{game.get('id')} ({exc})", flush=True)
+            logs_by_side = None
+        if not logs_by_side:
+            _log_props_build(
+                game, "statpad",
+                sum(len(v) for v in prop_lines.values()), 0, 0, 0)
+            return []
+
+        def logs_for(side):
+            return logs_by_side.get(side) or {}
+
+        def build_one(slot, side, featured):
+            return self._build_af_player_statpad(
+                slot, game, side, prop_lines, featured=featured)
+
+        return self._af_pregame_build(game, prop_lines, logs_for,
+                                      build_one, "statpad")
+
+    def _build_af_player_statpad(self, slot, game, side,
+                                 prop_lines, featured):
+        """One player dict from a Statpad log slot: the build
+        twin of _build_af_player, with the history taken from
+        the slot's own entries (the team's recent finals on
+        Statpad) instead of an API-Sports history chain. The
+        honesty bars are identical: fewer than 3 logged games
+        builds nobody, and a prop needs >= 3 games of that stat
+        behind it. The season averages come from the same
+        logged games — exactly the fallback _af_player_history
+        itself takes when its season endpoint gives no
+        per-game rows (it fills the season series from the
+        crawl), never dressed up as anything else."""
+        name = slot["name"]
+        entries = slot["entries"]
+        if len(entries) < 3:
+            return None  # not enough history for an honest hit rate
+        series = {}
+        for e in entries:
+            for label, v in e["stats"].items():
+                series.setdefault(label, []).append(v)
+        season = {label: apisports.fmt_avg(vals)
+                  for label, vals in series.items() if vals}
+        props = []
+        for market, stat, line_ in _prop_lines_for(prop_lines,
+                                                   name):
+            vals = series.get(stat) or []
+            if len(vals) >= 3:
+                props.append(apisports.build_prop_view(
+                    market, stat, line_, vals[:10],
+                    featured=featured and not props))
+        return _player_dict(
+            apisports.slugify(name), name, game[side],
+            game[f"{side}_abbr"], "football", game["league"],
+            apisports.af_player_position(slot["line0"],
+                                         slot["entry0"]),
+            game, season, entries[:10], props,
+            apisports.AF_STAT_LABELS)
 
     def _build_af_player(self, entry, line, game, meta, side, team_id,
                          prop_lines, featured):
@@ -4102,8 +4272,8 @@ class FootballProvider(RealProviderMixin, SportProvider):
         season = {label: apisports.fmt_avg(vals)
                   for label, vals in season_series.items() if vals}
         props = []
-        for market, stat, line_ in prop_lines.get(
-                apisports.slugify(name), []):
+        for market, stat, line_ in _prop_lines_for(prop_lines,
+                                                   name):
             vals = series.get(stat) or []
             if len(vals) >= 3:
                 props.append(apisports.build_prop_view(
@@ -5046,8 +5216,18 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             if game.get("status") == "upcoming":
                 prop_lines = oddsapi.merge_props({}, game)
                 if prop_lines:
-                    return self._fetch_bb_pregame_players(
+                    built = self._fetch_bb_pregame_players(
                         game, meta, prop_lines)
+                    if not built:
+                        # Dec 24, 2026: the basketball twin of
+                        # the football fallback in _fetch_players
+                        # — a capped or silent API-Basketball
+                        # client must not empty the board while
+                        # Statpad holds the same history.
+                        built = \
+                            self._fetch_bb_pregame_players_statpad(
+                                game, meta, prop_lines)
+                    return built
             return []
         odds_raw = client.get("/odds", {"game": game["id"]}, ttl=TTL_ODDS)
         prop_lines = apisports.parse_player_prop_lines(odds_raw) \
@@ -5082,25 +5262,28 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         # and with it the featured flags, is preserved.
         return [p for p in _parallel_map(build, jobs) if p]
 
-    def _fetch_bb_pregame_players(self, game, meta, prop_lines):
-        """The basketball twin of _fetch_af_pregame_players:
-        identity from _bb_team_form's recent-finals player logs
-        (the pregame shell's own TTL-cached crawl), only players
-        carrying a cached line, at most 3 per side ranked by
-        recent Pts+Reb+Ast, ambiguous both-teams slugs dropped,
-        built through _build_bb_player so hit rates are the
-        real last-10 history, and a player whose history cannot
-        support a prop (>= 3 games for the stat) left off."""
+    def _bb_pregame_build(self, game, prop_lines, logs_for,
+                          build_one, via):
+        """The basketball twin of _af_pregame_build: candidates
+        from one history source's per-side player logs, players
+        built by build_one(slot, side, featured). Only players
+        carrying a cached line (either name order — see
+        _af_pregame_build), at most 3 per side ranked by recent
+        Pts+Reb+Ast, ambiguous both-teams slugs dropped, and a
+        player whose history cannot support a prop (>= 3 games
+        for the stat) left off. Every build logs its gate
+        counts (see _log_props_build)."""
+        counts = {"form": 0, "hits": 0}
+
         def candidates(side):
-            tid = meta[f"{side}_id"]
-            if tid is None:
-                return side, tid, []
-            _results, logs = self._bb_team_form(
-                tid, meta, team_name=game[side])
+            logs = logs_for(side) or {}
+            counts["form"] += len(logs)
             best = {}
             for slot in logs.values():
                 slug = apisports.slugify(slot["name"])
-                if slug not in prop_lines:
+                if slug not in prop_lines \
+                        and "-".join(reversed(slug.split("-"))) \
+                        not in prop_lines:
                     continue
                 vals = [(e["stats"].get("Pts", 0)
                          + e["stats"].get("Reb", 0)
@@ -5109,36 +5292,130 @@ class BasketballProvider(RealProviderMixin, SportProvider):
                 rank = sum(vals) / len(vals) if vals else 0.0
                 if slug not in best or rank > best[slug][0]:
                     best[slug] = (rank, slot)
+            counts["hits"] += len(best)
             ranked = sorted(best.items(),
                             key=lambda kv: kv[1][0],
                             reverse=True)[:3]
-            return side, tid, ranked
+            return side, ranked
 
         per_side = _parallel_map(candidates, ("away", "home"))
-        ambiguous = ({slug for slug, _ in per_side[0][2]}
-                     & {slug for slug, _ in per_side[1][2]})
+        ambiguous = ({slug for slug, _ in per_side[0][1]}
+                     & {slug for slug, _ in per_side[1][1]})
         jobs = []
-        for side, tid, ranked in per_side:
+        for side, ranked in per_side:
             kept = [(slug, slot) for slug, (_rank, slot) in ranked
                     if slug not in ambiguous]
             for rank, (_slug, slot) in enumerate(kept):
-                # _build_bb_player reads only the player identity
-                # off the entry; that identity is the real one
-                # from the team's recent box scores.
-                entry = {"player": {"id": slot["pid"],
-                                    "name": slot["name"]}}
-                jobs.append((entry, side, tid, rank == 0))
+                jobs.append((slot, side, rank == 0))
 
         def build(job):
-            entry, side, tid, featured = job
-            return self._build_bb_player(entry, game, meta, side,
-                                         tid, prop_lines,
-                                         featured=featured)
+            slot, side, featured = job
+            return build_one(slot, side, featured)
 
         built = [p for p in _parallel_map(build, jobs)
                  if p and p["props"]]
         _ensure_featured(built)
+        _log_props_build(
+            game, via,
+            sum(len(v) for v in prop_lines.values()),
+            counts["form"], counts["hits"], len(built))
         return built
+
+    def _fetch_bb_pregame_players(self, game, meta, prop_lines):
+        """The basketball twin of _fetch_af_pregame_players:
+        identity from _bb_team_form's recent-finals player logs
+        (the pregame shell's own TTL-cached crawl), built
+        through _build_bb_player so hit rates are the real
+        last-10 history."""
+        def logs_for(side):
+            tid = meta[f"{side}_id"]
+            if tid is None:
+                return {}
+            _results, logs = self._bb_team_form(
+                tid, meta, team_name=game[side])
+            return logs
+
+        def build_one(slot, side, featured):
+            # _build_bb_player reads only the player identity
+            # off the entry; that identity is the real one
+            # from the team's recent box scores.
+            entry = {"player": {"id": slot["pid"],
+                                "name": slot["name"]}}
+            return self._build_bb_player(
+                entry, game, meta, side, meta[f"{side}_id"],
+                prop_lines, featured=featured)
+
+        return self._bb_pregame_build(game, prop_lines, logs_for,
+                                      build_one, "apisports")
+
+    def _fetch_bb_pregame_players_statpad(self, game, meta,
+                                          prop_lines):
+        """The Statpad pickup of the basketball pregame build
+        (Dec 24, 2026): the twin of
+        _fetch_af_pregame_players_statpad — engaged only when
+        the API-Sports build produced nobody, so a capped
+        basketball client cannot empty the board while Statpad
+        holds the same players' real game logs."""
+        if not statpad.enabled():
+            return []
+        try:
+            logs_by_side = statpad.fetch_player_logs(
+                "basketball", game)
+        except Exception as exc:
+            print(f"[aobe-stats] statpad player-logs raised "
+                  f"{exc.__class__.__name__} for game "
+                  f"{game.get('id')} ({exc})", flush=True)
+            logs_by_side = None
+        if not logs_by_side:
+            _log_props_build(
+                game, "statpad",
+                sum(len(v) for v in prop_lines.values()), 0, 0, 0)
+            return []
+
+        def logs_for(side):
+            return logs_by_side.get(side) or {}
+
+        def build_one(slot, side, featured):
+            return self._build_bb_player_statpad(
+                slot, game, side, prop_lines, featured=featured)
+
+        return self._bb_pregame_build(game, prop_lines, logs_for,
+                                      build_one, "statpad")
+
+    def _build_bb_player_statpad(self, slot, game, side,
+                                 prop_lines, featured):
+        """One player dict from a Statpad log slot: the build
+        twin of _build_bb_player, with the history taken from
+        the slot's own entries (the team's recent finals on
+        Statpad). The honesty bars are identical: no history
+        builds nobody, and a prop needs >= 3 games of that
+        stat behind it. Season averages come from the same
+        logged games — _build_bb_player's own fallback when
+        its season series is empty — never dressed up as
+        anything else."""
+        name = slot["name"]
+        entries = slot["entries"]
+        if not entries:
+            return None  # no history at all -> nothing honest to show
+        series = {}
+        for e in entries:
+            for label, v in e["stats"].items():
+                series.setdefault(label, []).append(v)
+        season = {label: apisports.fmt_avg(vals)
+                  for label, vals in series.items() if vals}
+        props = []
+        for market, stat, line_ in _prop_lines_for(prop_lines,
+                                                   name):
+            vals = series.get(stat) or []
+            if len(vals) >= 3:
+                props.append(apisports.build_prop_view(
+                    market, stat, line_, vals[:10],
+                    featured=featured and not props))
+        return _player_dict(
+            apisports.slugify(name), name, game[side],
+            game[f"{side}_abbr"], "basketball", game["league"],
+            "", game, season, entries[:10], props,
+            ("Pts", "Reb", "Ast", "3PT"))
 
     def _build_bb_player(self, entry, game, meta, side, team_id,
                          prop_lines, featured):
@@ -5163,8 +5440,8 @@ class BasketballProvider(RealProviderMixin, SportProvider):
         # A player with a shorter history still gets a page — season
         # averages and the log — just no hit-rate card yet.
         props = []
-        for market, stat, line_ in prop_lines.get(
-                apisports.slugify(name), []):
+        for market, stat, line_ in _prop_lines_for(prop_lines,
+                                                   name):
             vals = series.get(stat) or []
             if len(vals) >= 3:
                 props.append(apisports.build_prop_view(

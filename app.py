@@ -1425,10 +1425,11 @@ def _props_watchdog_hydrate(now):
 
 
 def _props_due_games(now=None):
-    """NBA/NFL games whose prop lines should exist right now —
-    inside oddsapi's own fetch window (starts within a day, not
-    past the post-start dead-line). Mirrors maybe_refresh's
-    gates; the refresh itself re-checks them all anyway."""
+    """Games in oddsapi.LEAGUES (NBA / NFL / NCAAF) whose prop
+    lines should exist right now — inside oddsapi's own fetch
+    window (starts within a day, not past the post-start
+    dead-line). Mirrors maybe_refresh's gates; the refresh
+    itself re-checks them all anyway."""
     now = time.time() if now is None else now
     due = []
     try:
@@ -1481,9 +1482,11 @@ def _props_supply_watchdog(now=None):
     print(f"[aobe-stats] PROPS SUPPLY SILENT: props board "
           f"empty for {int(empty_for)}s with {len(due)} prop "
           f"game(s) due; forcing refresh", flush=True)
+    refreshed = []
     for game in due[:_PROPS_WATCHDOG_GAMES]:
         try:
-            oddsapi.maybe_refresh(game, force=True)
+            if oddsapi.maybe_refresh(game, force=True):
+                refreshed.append(game.get("id"))
         except Exception as exc:
             print(f"[aobe-stats] PROPS SUPPLY SILENT: forced "
                   f"refresh raised for game {game.get('id')} "
@@ -1505,6 +1508,19 @@ def _props_supply_watchdog(now=None):
             provider.players_for_game(game.get("id"))
         except Exception:
             pass
+    # Dec 24, 2026 (instrumentation): a forced pass used to
+    # leave no trace of what it hit — on Dec 24 eight forced
+    # passes ran overnight and none recorded whether the
+    # refresh landed or the build produced anyone. The pass
+    # now closes with its outcome: which games actually
+    # refreshed, and how many entries the board holds after.
+    try:
+        after = len(provider.props_board(40))
+    except Exception:
+        after = -1
+    print(f"[aobe-stats] PROPS SUPPLY WATCHDOG: forced pass "
+          f"done — refreshed={refreshed} "
+          f"board_entries_after={after}", flush=True)
     return True
 
 
@@ -1719,8 +1735,21 @@ def _surface_states(s):
             state, reason = "ok", "board filled"
         last_good = pr["board_age_s"]
     elif pr["snapshot_entries"] > 0:
-        state, reason = "degraded", \
-            "live board empty; serving the durable snapshot"
+        if pr["snapshot_age_s"] is not None \
+                and pr["snapshot_age_s"] \
+                > _BOARD_SNAP_MAX_AGE.get("props", 7200.0):
+            # Dec 24, 2026: the snapshot exists but is past the
+            # age the /props route will serve it at — the route
+            # shows an empty board, so health must not claim
+            # the snapshot is serving. (Dec 24's incident: the
+            # snapshot crossed its 7,200s window at ~02:00 and
+            # the page went bare while health kept saying
+            # "serving the durable snapshot" for six hours.)
+            state, reason = "empty", \
+                "live board empty; snapshot past its serve window"
+        else:
+            state, reason = "degraded", \
+                "live board empty; serving the durable snapshot"
         last_good = pr["snapshot_age_s"]
     else:
         state, reason = "empty", \

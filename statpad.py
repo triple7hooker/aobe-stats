@@ -131,6 +131,7 @@ _last_miss = {"reason": None, "at": 0.0}
 _last_match = {"how": None, "at": 0.0}
 _games_cache = {}   # (league, key) -> (fetched_at, games, teams)
 _box_cache = {}     # (league, game_id) -> (fetched_at, box)
+_roster_cache = {}  # (league, game_id) -> (fetched_at, {pid: info})
 
 
 # -- configuration -------------------------------------------------
@@ -215,6 +216,7 @@ def reset_for_tests():
     with _lock:
         _games_cache.clear()
         _box_cache.clear()
+        _roster_cache.clear()
         _calls["n"] = 0
         _last_call["at"] = 0.0
         _last_miss["reason"] = None
@@ -817,3 +819,321 @@ def fetch_team_stats(sport, game, minutes=None):
     except Exception as exc:
         _note_miss("exception:" + exc.__class__.__name__)
         return None
+
+
+# -- player history (Dec 24, 2026 — the props fallback) ------------
+#
+# Why this section exists: the props board's pregame build takes
+# each lined player's recent-game history from API-Sports (team
+# form logs + per-player history). On Dec 24, 2026 the
+# API-Sports american-football client hit its daily warm-request
+# ceiling (7000/7000) hours before the day's only NFL game, every
+# build yielded zero players, and the board stood empty all day
+# while PropLine's lines sat cached and Statpad — already the
+# game-stats co-source — held the same players' real game logs.
+# This section is Statpad's half of the pickup: per-player logs
+# for both teams of an upcoming game, assembled from the teams'
+# recent finals on this feed (games list -> box scores -> game
+# rosters for the names), in the SAME slot shape provider.py's
+# _af_team_form / _bb_team_form return, so the props build can
+# consume either source without knowing which one answered.
+#
+# IDENTITY DOCTRINE: a Statpad box score names nobody — its
+# player lines carry only a player_id. Names come from the
+# game's roster (GET /v1/{league}/games/{id}/roster), the join
+# Statpad's own docs prescribe ("Build a scoreboard joins the
+# lines to player names"). A line whose player no roster names
+# is dropped, never guessed: a wrong name on a prop card is
+# worse than a missing one, the same law as everywhere else
+# here. Stats convert to the board's vocabulary at this seam
+# (football via apisports.af_player_statline — Statpad's group
+# spellings are the ones that function already accepts;
+# basketball via _bb_log_statline below), so the provider's
+# build sees exactly the labels it sees from API-Sports.
+#
+# BUDGET: one window list call per team (cached per team-day),
+# one box score per recent final (cached, finals TTL), and
+# roster calls newest-first only until every seen player is
+# named — in practice one or two per team. The client paces
+# every call at the tier's rate, as always.
+
+_ROSTER_TTL_S = 3600.0      # a final's roster cannot change
+_LOG_WINDOW_DAYS = 200      # how far back a team's finals hunt goes
+_FINAL_STATUSES = {"complete", "final", "finished", "closed", "ft"}
+
+
+def _player_name(player):
+    """A display name from a Statpad player object: a ready
+    "name", else first + last. None when the object carries
+    neither — the caller drops the player (see the identity
+    doctrine above)."""
+    if not isinstance(player, dict):
+        return None
+    name = player.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    parts = [player.get("first_name"), player.get("last_name")]
+    parts = [str(p).strip() for p in parts
+             if isinstance(p, str) and p.strip()]
+    return " ".join(parts) or None
+
+
+def _roster(league, game_id):
+    """One game's roster as {player_id: {"name", "team_id"}},
+    cached per game (long TTL — a played game's roster is
+    history). Parses defensively, the way this module parses
+    everything: the documented list shape (entries in `data`,
+    the players they refer to in `players`) and the flat shape
+    (the entries ARE the players) both read. An entry's own id
+    is trusted as a player id only when the entry itself names
+    a player. Any failure answers {} — no names, no logs."""
+    now = time.monotonic()
+    hit = _roster_cache.get((league, game_id))
+    if hit is not None and now - hit[0] < _ROSTER_TTL_S:
+        return hit[1]
+    payload = _get(f"/v1/{league}/games/{game_id}/roster")
+    out = {}
+    if isinstance(payload, dict):
+        players = {}
+        for p in payload.get("players") or []:
+            if isinstance(p, dict) and p.get("id"):
+                nm = _player_name(p)
+                if nm:
+                    players[p["id"]] = nm
+        rows = payload.get("data")
+        if not isinstance(rows, list):
+            rows = payload.get("roster")
+        if not isinstance(rows, list):
+            rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            nested = row.get("player")
+            pid = row.get("player_id")
+            if pid is None and isinstance(nested, dict):
+                pid = nested.get("id")
+            if pid is None and _player_name(row):
+                pid = row.get("id")  # the entry IS the player
+            if pid is None:
+                continue
+            nm = _player_name(nested) or players.get(pid) \
+                or _player_name(row)
+            if not nm:
+                continue
+            out[pid] = {"name": nm, "team_id": row.get("team_id")}
+        for pid, nm in players.items():
+            out.setdefault(pid, {"name": nm, "team_id": None})
+    _roster_cache[(league, game_id)] = (now, out)
+    return out
+
+
+def _bb_log_statline(stats):
+    """One Statpad basketball line -> the board's basketball
+    vocabulary {Pts, Reb, Ast, 3PT} — the same labels
+    apisports.bb_player_statline produces from the API-Sports
+    shape. Rebounds prefer the feed's total; the offensive +
+    defensive split sums to it when no total is printed."""
+    bb = (stats or {}).get("basketball") or {}
+    out = {}
+    pts = _num(bb.get("points"))
+    if pts is not None:
+        out["Pts"] = pts
+    reb = _num(bb.get("rebounds"))
+    if reb is None:
+        parts = [_num(bb.get("offensive_rebounds")),
+                 _num(bb.get("defensive_rebounds"))]
+        if all(p is not None for p in parts):
+            reb = parts[0] + parts[1]
+    if reb is not None:
+        out["Reb"] = reb
+    ast = _num(bb.get("assists"))
+    if ast is not None:
+        out["Ast"] = ast
+    tp = _num(bb.get("three_points_made"))
+    if tp is not None:
+        out["3PT"] = tp
+    return out
+
+
+def _af_with_td(statline):
+    """provider._with_td's twin (kept here so this module does
+    not import its caller): a combined "TD" added when the
+    line carries at least one TD component."""
+    tds = [statline[k] for k in ("Pass TD", "Rush TD", "Rec TD")
+           if k in statline]
+    if not tds:
+        return statline
+    out = dict(statline)
+    out["TD"] = sum(tds)
+    return out
+
+
+def _log_date(ts):
+    """'Dec 6'-style Denver date for a log entry, or ""."""
+    try:
+        return datetime.fromtimestamp(ts, _DENVER) \
+            .strftime("%b %-d")
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+
+def _team_player_logs(league, sport, team_id, before_ts,
+                      max_games):
+    """One team's player logs from its recent finals on this
+    feed: {player_id: slot} in _af_team_form's slot shape —
+    {"pid", "name", "entries", "entry0", "line0"}, entries
+    newest first, each {"date", "opp", "stats"} with stats
+    already in the board's vocabulary. Only finals scheduled
+    strictly before `before_ts` count: the upcoming game's own
+    box (it has none yet) and any later game are not history.
+    Players no roster names are dropped (identity doctrine)."""
+    if not before_ts:
+        return {}
+    frm = datetime.utcfromtimestamp(
+        before_ts - _LOG_WINDOW_DAYS * 86400) \
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+    to = datetime.utcfromtimestamp(before_ts - 60) \
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+    listed = _games_list(
+        league, {"from": frm, "to": to},
+        f"hist:{team_id}:{int(before_ts // 86400)}")
+    if not listed:
+        return {}
+    games, _teams = listed
+    finals = []
+    for sp in games:
+        if not isinstance(sp, dict) or not sp.get("id"):
+            continue
+        if team_id not in (sp.get("home_team_id"),
+                           sp.get("away_team_id")):
+            continue
+        if str(sp.get("status") or "").lower() \
+                not in _FINAL_STATUSES:
+            continue
+        raw = sp.get("scheduled_at")
+        try:
+            ts = datetime.fromisoformat(
+                str(raw).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            continue
+        if ts >= before_ts:
+            continue
+        finals.append((ts, sp))
+    finals.sort(key=lambda t: t[0], reverse=True)
+    finals = finals[:max_games]
+    if not finals:
+        return {}
+    # Boxes first — they decide who needs naming — then
+    # rosters newest-first until every seen player is named
+    # (usually the newest game's roster covers the team).
+    raw_logs = {}   # pid -> [(ts, sp_game, stats)] newest first
+    for ts, sp in finals:
+        box = _boxscore(league, sp["id"], True)
+        if not box:
+            continue
+        for entry in box.get("players") or []:
+            if not isinstance(entry, dict) \
+                    or entry.get("team_id") != team_id:
+                continue
+            pid = entry.get("player_id")
+            stats = entry.get("stats") or {}
+            if not pid or not stats:
+                continue
+            raw_logs.setdefault(pid, []).append((ts, sp, stats))
+    if not raw_logs:
+        return {}
+    names = {}
+    for _ts, sp in finals:
+        if all(pid in names for pid in raw_logs):
+            break
+        for pid, info in _roster(league, sp["id"]).items():
+            if info.get("team_id") in (None, team_id):
+                names.setdefault(pid, info["name"])
+    logs = {}
+    for pid, rows in raw_logs.items():
+        name = names.get(pid)
+        if not name:
+            continue  # unnamed: can never join a book line
+        entries = []
+        entry0 = line0 = None
+        for ts, sp, stats in rows:
+            if sport == "football":
+                flat = {"player": {"id": pid, "name": name}}
+                for grp in ("passing", "rushing", "receiving",
+                            "fumbles"):
+                    if isinstance(stats.get(grp), dict):
+                        flat[grp] = stats[grp]
+                st = apisports.af_player_statline(flat)
+                if not st:
+                    continue
+                st = _af_with_td(st)
+                if entry0 is None:
+                    entry0, line0 = flat, st
+            else:
+                st = _bb_log_statline(stats)
+                if not st:
+                    continue
+                if entry0 is None:
+                    entry0 = {"player": {"id": pid, "name": name}}
+                    line0 = st
+            side = "home" if sp.get("home_team_id") == team_id \
+                else "away"
+            opp = _game_side_idents(
+                sp, "away" if side == "home" else "home")
+            opp_name = " ".join(
+                p for p in opp[:2] if p) or ""
+            entries.append({
+                "date": _log_date(ts),
+                "opp": (f"vs {opp_name}" if side == "home"
+                        else f"@ {opp_name}"),
+                "stats": st})
+        if entries:
+            logs[pid] = {"pid": pid, "name": name,
+                         "entries": entries, "entry0": entry0,
+                         "line0": line0}
+    return logs
+
+
+def fetch_player_logs(sport, game, max_games=10):
+    """Both teams' player logs for OUR game, from Statpad —
+    {"away": logs, "home": logs} keyed by OUR sides (a swapped
+    match is un-swapped here, exactly as fetch_team_stats
+    un-swaps its payload), each logs in the slot shape
+    described at _team_player_logs. None when the feed cannot
+    describe the game at all: no key, unsupported league, no
+    matching game, or neither team has a nameable history.
+    One side may legitimately come back {} (a team Statpad
+    has no finals for); the other side's logs still stand.
+    The props build treats this exactly like the API-Sports
+    form crawl: candidates and history from the same logs,
+    and a player with too little history is left off — the
+    honesty rules do not bend for the fallback source."""
+    if not enabled():
+        _note_miss("no-key")
+        return None
+    league = str(game.get("league") or "").lower()
+    if league not in ("nfl", "ncaaf", "nba", "ncaab"):
+        _note_miss("league-unsupported")
+        return None
+    found = _find_game(league, game)
+    if not found:
+        return None  # _find_game recorded the reason
+    sp_game, swapped = found
+    home_id = sp_game.get("home_team_id")
+    away_id = sp_game.get("away_team_id")
+    if not home_id or not away_id:
+        _note_miss("box-has-no-team-stats")
+        return None
+    our_home_id, our_away_id = (away_id, home_id) if swapped \
+        else (home_id, away_id)
+    start_ts = game.get("start_ts") or 0
+    out = {
+        "away": _team_player_logs(league, sport, our_away_id,
+                                  start_ts, max_games),
+        "home": _team_player_logs(league, sport, our_home_id,
+                                  start_ts, max_games),
+    }
+    if not out["away"] and not out["home"]:
+        _note_miss("logs-no-history")
+        return None
+    return out

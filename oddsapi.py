@@ -27,6 +27,11 @@ What it does, and only that:
   stat label or history series for touchdown counts, so those
   markets are never requested (they would cost credits for
   lines no card could ever use).
+- NCAAF (americanfootball_ncaaf): the same four markets as the
+  NFL — added Dec 24, 2026, when a live probe proved PropLine
+  carries full bowl-game player props (see LEAGUES below).
+  The books name college teams school-only, which is what the
+  Dec 24 additions to _teams_match are for.
 - Line choice: per game + market, ONE bookmaker — draftkings,
   then fanduel, then betmgm, then the first book in the payload
   that offers the market. Within that book, the main line only:
@@ -152,10 +157,23 @@ NFL_MARKETS = {
 }
 
 # Our league name -> (Odds API sport key, market map). NBA and
-# NFL only: NCAAB/NCAAF player props barely exist at US books.
+# NFL, and — Dec 24, 2026 — NCAAF: the old note under this map
+# ("NCAAB/NCAAF player props barely exist at US books") is
+# wrong for the PropLine bridge, whatever its truth for The
+# Odds API. Verified live Dec 24, 2026 against PropLine
+# itself: americanfootball_ncaaf carries 35 events, and both
+# of the day's bowl games (Wyoming @ Tulane, San Diego State
+# @ UNLV) carry full player-prop markets from 22-23 books,
+# DraftKings and FanDuel included — the deployed
+# parse_event_props reads 19 and 17 lines for 10 players per
+# game out of those payloads. The market keys are the NFL
+# four. On The Odds API leg (no PropLine key) an NCAAF event
+# simply parses to no lines and the cache stays empty —
+# harmless. NCAAB stays out: not probed, not claimed.
 LEAGUES = {
     "NBA": ("basketball_nba", NBA_MARKETS),
     "NFL": ("americanfootball_nfl", NFL_MARKETS),
+    "NCAAF": ("americanfootball_ncaaf", NFL_MARKETS),
 }
 
 BOOK_PREFERENCE = ("draftkings", "fanduel", "betmgm")
@@ -607,11 +625,54 @@ def _team_parts(name):
 def _teams_match(ours, theirs):
     our_city, our_mascot = _team_parts(ours)
     their_city, their_mascot = _team_parts(theirs)
-    if not our_mascot or our_mascot != their_mascot:
-        return False
-    if not our_city or not their_city:
-        return False
-    return bool(our_city & their_city)
+    if our_mascot and our_mascot == their_mascot \
+            and our_city and their_city \
+            and (our_city & their_city):
+        return True
+    # Dec 24, 2026 (NCAAF): the books' college listings name
+    # the SCHOOL only ("Wyoming", "San Diego State", "UNLV")
+    # where our slate may carry school + mascot ("Wyoming
+    # Cowboys", "Tulane Green Wave") — and a one-token name
+    # has no city/mascot split at all, so the rule above could
+    # never match any of them (proven against PropLine's real
+    # Dec 24 bowl payloads: every pairing returned None). Two
+    # conservative additions, both exact token equalities —
+    # no partial overlaps, no fuzzy containment:
+    #   * the two names are the same token sequence (the
+    #     school-only form on both sides), or
+    #   * one name is a strict PREFIX of the other (the
+    #     school-only form vs school + mascot, whose mascot
+    #     may itself be two tokens — "Green Wave").
+    # match_event's guards still arbitrate every pairing:
+    # BOTH teams must match, the start must agree within
+    # tolerance, and two candidate events fail the match
+    # outright — a wrong pairing stays out of reach.
+    if _name_tokens(ours) and _name_tokens(ours) \
+            == _name_tokens(theirs):
+        return True
+    return _school_prefix_match(ours, theirs) \
+        or _school_prefix_match(theirs, ours)
+
+
+def _name_tokens(name):
+    """A team name's expanded token sequence, in order (the
+    same expansion _team_parts applies)."""
+    toks = [t for t in apisports.slugify(name or "").split("-")
+            if t]
+    out = []
+    for tok in toks:
+        out.extend(_TOKEN_EXPANSIONS.get(tok, (tok,)))
+    return out
+
+
+def _school_prefix_match(short, long_):
+    """True when `short`'s tokens are exactly the leading
+    tokens of `long_`'s — the school-only name against the
+    school + mascot name. Strict: the short name must be
+    shorter, and every one of its tokens must agree in
+    order."""
+    st, lt = _name_tokens(short), _name_tokens(long_)
+    return 0 < len(st) < len(lt) and lt[:len(st)] == st
 
 
 def _commence_ts(value):
