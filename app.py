@@ -835,6 +835,18 @@ import pipe_store as _pipe_store
 
 _pipe_store.register(_db)
 
+# The Statpad reserve guard (Dec 25, 2026): statpad_guard.py
+# keeps the Statpad spend budget (350 calls on first boot —
+# the 499 the free period has left, minus a safety margin)
+# and its call ledger in this same durable database,
+# registered with the same _db() factory. statpad.py asks
+# it before every outbound request; /admin/health reads it
+# back as the statpad_guard block. Until registered (tests,
+# tooling) the guard runs on its in-process count alone.
+import statpad_guard as _statpad_guard
+
+_statpad_guard.register(_db)
+
 import pipe as _pipe
 
 _pipe.register_providers(provider.providers)
@@ -2150,6 +2162,17 @@ def _surface_health(now=None):
             }
         except Exception:
             pass
+    # The Statpad reserve guard (Dec 25, 2026): the
+    # fallback's budget book, read the same defensive way
+    # — budget remaining until the reserve is spent, calls
+    # used since the guard deployed, and the mode it
+    # enforces (fallback-only). At budget_remaining 0
+    # Statpad is inert until a manual reset.
+    try:
+        import statpad_guard as _sgmod
+        health["statpad_guard"] = _sgmod.summary()
+    except Exception:
+        pass
     try:
         import apisports as _asmod
         health["supply"] = {
