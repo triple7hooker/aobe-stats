@@ -3152,7 +3152,21 @@ class RealProviderMixin:
     def _enrich(self, g):
         meta = self._meta.get(g["id"])
         if meta is None:
-            return  # mock-fallback game: already complete
+            # Pipe game (cutover, Dec 25, 2026): no vendor meta
+            # exists, so no vendor-bound layer runs — but
+            # Fix 1's last-word guarantee still applies: a
+            # grid the pipe landed in the durable store (the
+            # warmer's season grid, the live ingest's in-game
+            # grid) serves the page from the store even when
+            # this slate dict arrived bare. (Mock-fallback
+            # games reach here too in tests; the store simply
+            # has no row for them and the dict stands as-is,
+            # exactly the old behavior.)
+            row = self._stats_store_get(g["id"])
+            if row is not None:
+                self._serve_stats_from_store(g, row,
+                                             time.time())
+            return
         now = time.time()
         marks = self._enrich_at.setdefault(g["id"], {})
         live = g["status"] == "live"
@@ -3387,7 +3401,9 @@ class RealProviderMixin:
                 if _allow_mock() else []
         self._ensure_slate()
         meta = self._meta.get(game_id)
-        if meta is None:
+        g = next((x for x in (self._slate or []) if x["id"] == game_id),
+                 None)
+        if meta is None and g is None:
             return super().players_for_game(game_id) \
                 if _allow_mock() else []
         now = time.time()
@@ -3399,9 +3415,16 @@ class RealProviderMixin:
             # A build is already running and will store its result
             # in the cache when it lands: serve what we have.
             return cached[1] if cached else []
-        g = next((x for x in (self._slate or []) if x["id"] == game_id),
-                 None)
-        fut = _submit_fetch(self._fetch_players, g, meta)
+        if g is None:
+            return cached[1] if cached else []
+        if meta is None:
+            # PIPE GAME (cutover, Dec 25, 2026): the build runs
+            # off the pipe's ESPN logs + the odds bridge's
+            # lines — same cache/inflight/stale-serve contract,
+            # different fetch (see _fetch_players_pipe).
+            fut = _submit_fetch(self._fetch_players_pipe, g)
+        else:
+            fut = _submit_fetch(self._fetch_players, g, meta)
         self._players_inflight.add(game_id)
 
         def _land(f, gid=game_id):
@@ -3428,6 +3451,28 @@ class RealProviderMixin:
             return []
         except Exception:
             return []
+
+    def _fetch_players_pipe(self, game):
+        """Player build for a pipe game (cutover, Dec 25,
+        2026): no vendor meta exists, so identity + history
+        come from the pipe's ESPN logs and the lines from
+        the odds bridge's cache (oddsapi.merge_props — the
+        odds side is untouched by the cutover). The same
+        selection law and honesty bars as every other build,
+        via the family ESPN twins. One path for upcoming,
+        live and final games: the build is a form build over
+        the last-10 history, while the current game's own
+        lines ride the game dict's live_players, landed by
+        the pipe's live ingest."""
+        prop_lines = oddsapi.merge_props({}, game)
+        if not prop_lines:
+            _log_props_build(game, "no-lines", 0, 0, 0, 0)
+            return []
+        if self.sport == "football":
+            return self._fetch_af_pregame_players_espn(
+                game, prop_lines)
+        return self._fetch_bb_pregame_players_espn(
+            game, prop_lines)
 
     def _register_players(self, game_id, players):
         # Dec 20, 2026 (props outage): never let a prop-less rebuild
@@ -3486,7 +3531,9 @@ class RealProviderMixin:
             return super().pregame(game_id) if _allow_mock() else None
         self._ensure_slate()
         meta = self._meta.get(game_id)
-        if meta is None:
+        g = next((x for x in (self._slate or []) if x["id"] == game_id),
+                 None)
+        if meta is None and g is None:
             # Mock-fallback game (test fixtures): the fixture path.
             return super().pregame(game_id) if _allow_mock() else None
         now = time.time()
@@ -3496,11 +3543,16 @@ class RealProviderMixin:
             return cached[1]
         if game_id in self._pregame_inflight:
             return cached[1] if cached else None
-        g = next((x for x in (self._slate or []) if x["id"] == game_id),
-                 None)
         if g is None:
             return None
-        fut = _submit_fetch(self._fetch_pregame, g, meta)
+        if meta is None:
+            # PIPE GAME (cutover, Dec 25, 2026): the shell is
+            # built from the pipe's ESPN bundles — same cache/
+            # inflight/stale-serve contract, different fetch
+            # (see _fetch_pregame_pipe).
+            fut = _submit_fetch(self._fetch_pregame_pipe, g)
+        else:
+            fut = _submit_fetch(self._fetch_pregame, g, meta)
         self._pregame_inflight.add(game_id)
 
         def _land(f, gid=game_id, status=g["status"]):
@@ -3535,6 +3587,69 @@ class RealProviderMixin:
             print(f"[aobe-stats] {self.sport} pregame fetch failed: "
                   f"{exc}", flush=True)
             return None
+
+    def _fetch_pregame_pipe(self, game):
+        """The pregame shell for a pipe game (cutover, Dec 25,
+        2026): team form + player leaders from the pipe's
+        ESPN bundles (pipe.team_bundles_for_game), assembled
+        by the same _pregame_shell with the same windows
+        math as the vendor build. Leaders rank by the same
+        recent-form formulas the vendor shells use. The one
+        honest absence: leader windows carry no Season
+        window — player_windows is handed season_log=None
+        and the site's law omits a Season window it cannot
+        source rather than approximating one from the
+        recent-games crawl (the vendor sourced it from a
+        per-player season endpoint the pipe has not
+        replaced; named gap, STAGE.md addendum)."""
+        import pipe as _pipe
+        try:
+            bundles = _pipe.team_bundles_for_game(game)
+        except Exception:
+            bundles = None
+        if not bundles:
+            return None
+        labels = (FB_LEADER_LABELS if self.sport == "football"
+                  else BB_LEADER_LABELS)
+
+        def build_team(side):
+            bundle = bundles.get(side) or {}
+            results = bundle.get("results") or []
+            logs = bundle.get("logs") or {}
+            if self.sport == "football":
+                def rank(slot):
+                    vals = [_af_rank(e["stats"])
+                            + 6 * (e["stats"].get("TD") or 0)
+                            for e in slot["entries"]]
+                    return sum(vals) / len(vals) if vals else 0.0
+            else:
+                def rank(slot):
+                    vals = [(e["stats"].get("Pts", 0)
+                             + e["stats"].get("Reb", 0)
+                             + e["stats"].get("Ast", 0))
+                            for e in slot["entries"]]
+                    return sum(vals) / len(vals) if vals else 0.0
+            ranked = sorted(logs.values(), key=rank,
+                            reverse=True)[:4]
+            leaders = []
+            for slot in ranked:
+                windows = player_windows(slot["entries"], None,
+                                         labels)
+                leaders.append({
+                    "name": slot["name"],
+                    "position": slot.get("position") or "",
+                    "slug": apisports.slugify(slot["name"]),
+                    "windows": windows,
+                    "window_rows": window_rows(windows),
+                })
+            return {"side": side, "team": game[side],
+                    "abbr": game[f"{side}_abbr"],
+                    "leaders": leaders,
+                    "team_windows": team_windows(results)}
+
+        teams = _parallel_map(build_team, ("away", "home"))
+        self._pregame_degraded[game["id"]] = False
+        return _pregame_shell(game, self.sport, teams)
 
     # -- Hawk's Edge light scoring windows --------------------------
     # The board's Season scoring source, decoupled from the full
@@ -4417,6 +4532,73 @@ class FootballProvider(RealProviderMixin, SportProvider):
             game[f"{side}_abbr"], "football", game["league"],
             apisports.af_player_position(slot["line0"],
                                          slot["entry0"]),
+            game, season, entries[:10], props,
+            apisports.AF_STAT_LABELS)
+
+    def _fetch_af_pregame_players_espn(self, game, prop_lines):
+        """The pipe pickup of the pregame build (cutover,
+        Dec 25, 2026): the same selection law and the same
+        player-dict shape, with identity and history from
+        the pipe's ESPN logs (pipe.team_bundles_for_game)
+        instead of a vendor. Since the cutover this is the
+        ONLY history source in the serving path — the
+        API-Sports and Statpad pickups remain in the tree,
+        inert behind the vendor cut (apisports.py)."""
+        import pipe as _pipe
+        try:
+            bundles = _pipe.team_bundles_for_game(game)
+        except Exception:
+            bundles = None
+        if not bundles:
+            _log_props_build(
+                game, "espn-pipe",
+                sum(len(v) for v in prop_lines.values()), 0, 0, 0)
+            return []
+
+        def logs_for(side):
+            return (bundles.get(side) or {}).get("logs") or {}
+
+        def build_one(slot, side, featured):
+            return self._build_af_player_espn(
+                slot, game, side, prop_lines, featured=featured)
+
+        return self._af_pregame_build(game, prop_lines, logs_for,
+                                      build_one, "espn-pipe")
+
+    def _build_af_player_espn(self, slot, game, side,
+                              prop_lines, featured):
+        """One player dict from a pipe log slot: the build
+        twin of _build_af_player_statpad — the same honesty
+        bars (fewer than 3 logged games builds nobody; a
+        prop needs >= 3 games of that stat behind it) and
+        season averages taken from the logged games
+        themselves. The one difference is position: it comes
+        from the slot (the ESPN summary carries a position
+        for basketball athletes; for football it prints none,
+        so the slot's is "" and the card shows none — never
+        a guessed one)."""
+        name = slot["name"]
+        entries = slot["entries"]
+        if len(entries) < 3:
+            return None  # not enough history for an honest hit rate
+        series = {}
+        for e in entries:
+            for label, v in e["stats"].items():
+                series.setdefault(label, []).append(v)
+        season = {label: apisports.fmt_avg(vals)
+                  for label, vals in series.items() if vals}
+        props = []
+        for market, stat, line_ in _prop_lines_for(prop_lines,
+                                                   name):
+            vals = series.get(stat) or []
+            if len(vals) >= 3:
+                props.append(apisports.build_prop_view(
+                    market, stat, line_, vals[:10],
+                    featured=featured and not props))
+        return _player_dict(
+            apisports.slugify(name), name, game[side],
+            game[f"{side}_abbr"], "football", game["league"],
+            slot.get("position") or "",
             game, season, entries[:10], props,
             apisports.AF_STAT_LABELS)
 
@@ -5585,6 +5767,66 @@ class BasketballProvider(RealProviderMixin, SportProvider):
             apisports.slugify(name), name, game[side],
             game[f"{side}_abbr"], "basketball", game["league"],
             "", game, season, entries[:10], props,
+            ("Pts", "Reb", "Ast", "3PT"))
+
+    def _fetch_bb_pregame_players_espn(self, game, prop_lines):
+        """The basketball twin of
+        _fetch_af_pregame_players_espn (cutover, Dec 25,
+        2026): the pipe's ESPN logs feed the shared selection
+        law; since the cutover this is the only history
+        source in the serving path."""
+        import pipe as _pipe
+        try:
+            bundles = _pipe.team_bundles_for_game(game)
+        except Exception:
+            bundles = None
+        if not bundles:
+            _log_props_build(
+                game, "espn-pipe",
+                sum(len(v) for v in prop_lines.values()), 0, 0, 0)
+            return []
+
+        def logs_for(side):
+            return (bundles.get(side) or {}).get("logs") or {}
+
+        def build_one(slot, side, featured):
+            return self._build_bb_player_espn(
+                slot, game, side, prop_lines, featured=featured)
+
+        return self._bb_pregame_build(game, prop_lines, logs_for,
+                                      build_one, "espn-pipe")
+
+    def _build_bb_player_espn(self, slot, game, side,
+                              prop_lines, featured):
+        """One player dict from a pipe log slot: the build
+        twin of _build_bb_player_statpad — same bars (no
+        history builds nobody; a prop needs >= 3 games of
+        that stat), season averages from the logged games.
+        Position comes from the slot: the ESPN summary
+        carries one for basketball athletes."""
+        name = slot["name"]
+        entries = slot["entries"]
+        if not entries:
+            return None  # no history at all -> nothing honest to show
+        series = {}
+        for e in entries:
+            for label, v in e["stats"].items():
+                series.setdefault(label, []).append(v)
+        season = {label: apisports.fmt_avg(vals)
+                  for label, vals in series.items() if vals}
+        props = []
+        for market, stat, line_ in _prop_lines_for(prop_lines,
+                                                   name):
+            vals = series.get(stat) or []
+            if len(vals) >= 3:
+                props.append(apisports.build_prop_view(
+                    market, stat, line_, vals[:10],
+                    featured=featured and not props))
+        return _player_dict(
+            apisports.slugify(name), name, game[side],
+            game[f"{side}_abbr"], "basketball", game["league"],
+            slot.get("position") or "",
+            game, season, entries[:10], props,
             ("Pts", "Reb", "Ast", "3PT"))
 
     def _build_bb_player(self, entry, game, meta, side, team_id,
