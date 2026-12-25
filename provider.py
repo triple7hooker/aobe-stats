@@ -2021,6 +2021,13 @@ class RealProviderMixin:
         # shape the (UNVERIFIED) mappers cannot read", the two
         # suspects the Dec 22 evening spiral left standing.
         self._stats_shape = {}
+        # Dec 25, 2026 (pipe fix, diagnosis 4e): per-game
+        # throttle stamps for the never-landed log line in
+        # _enrich — a game whose grid is bare AND which has
+        # no durable-store row says so at most once per
+        # throttle window, so a bare page can be proven a
+        # never-landed game from the log alone.
+        self._zero_stats_log_at = {}
         # Persistence layer (Dec 22, 2026): per-game cache of
         # durable-store lookups for team stats — game id ->
         # (row, checked_at), row being stats_store.load()'s
@@ -2339,7 +2346,7 @@ class RealProviderMixin:
                 if not g.get("live_players") \
                         and prev.get("live_players"):
                     g["live_players"] = prev["live_players"]
-            if g.get("status") in ("live", "final") \
+            if g.get("status") in ("upcoming", "live", "final") \
                     and not (g.get("stats") or {}).get("away"):
                 try:
                     row = self._stats_store_get(g["id"])
@@ -3256,6 +3263,43 @@ class RealProviderMixin:
                     self._serve_stats_from_store(g, row, now)
                 marks["stats"] = now - max(
                     0, stats_cadence - self.STATS_FAIL_RETRY_S)
+        # Dec 25, 2026 (pipe fix — game-page flap diagnosis
+        # 4a/4e): the durable store gets the LAST word before
+        # this dict renders or rides a warm pass. Every path
+        # above can leave the grid bare while a store row
+        # exists: the cadence was not due, so no fetch was
+        # submitted at all; the fetch outran the collect
+        # deadline and its late catch does nothing for an
+        # empty result; the dict came from the fixture
+        # fallback after a league-level slate miss; a rebuilt
+        # generation's carry missed. The boards never bare
+        # because their routes seed from the durable
+        # snapshot; the game page takes the same cover from
+        # its store. A filled grid is untouched, and the
+        # marks are untouched — a stored serve must not
+        # suppress the heal attempts. A game with no row
+        # keeps the honest empty it has today, and says so
+        # (4e): throttled per game, with the last fetch's
+        # recorded shape, so a bare page can be proven a
+        # never-landed game and not a serve-path regression.
+        if not (g.get("stats") or {}).get("away"):
+            row = self._stats_store_get(gid)
+            if row is not None:
+                self._serve_stats_from_store(g, row, now)
+            else:
+                log_at = self._zero_stats_log_at
+                if now - log_at.get(gid, 0) >= 1800:
+                    log_at[gid] = now
+                    shape = self._stats_shape.get(gid) or {}
+                    print(f"[aobe-stats] {self.sport}: game "
+                          f"{gid} ({g['status']}) renders "
+                          f"with an empty stats grid and no "
+                          f"stored row — never landed; last "
+                          f"fetch shape rows={shape.get('rows')} "
+                          f"mapped={shape.get('mapped')} "
+                          f"empty_answer_age_s="
+                          f"{shape.get('empty_answer_age_s')}",
+                          flush=True)
         # Live lines move fast: a live game's odds re-poll every
         # TTL_ODDS_LIVE (60s) instead of the 5-minute pre-game
         # cadence, so line snapshots land while the game is on.
@@ -3970,11 +4014,21 @@ class FootballProvider(RealProviderMixin, SportProvider):
         per_side = {}
         for side in ("away", "home"):
             tid = meta[f"{side}_id"]
+            # Dec 25, 2026 (pipe fix, diagnosis 4c): the
+            # empty-negative TTL the laned team-stats calls
+            # already carry. Without it, a vendor 200-with-
+            # empty was cached as a success and replaced the
+            # last-good season answer for the full TTL —
+            # one empty answer poisoned this team's season
+            # source for 900s. With it, the empty answer
+            # negative-caches briefly and the previous good
+            # entry keeps serving, labeled stale.
             raw = client.get(
                 "/teams/statistics",
                 {"league": meta.get("league_id"),
                  "season": meta["season"], "team": tid},
-                ttl=TTL_PLAYERS)
+                ttl=TTL_PLAYERS,
+                empty_neg_ttl=apisports.TTL_PLAYER_FAIL)
             labels = apisports.map_af_season_team_stats(
                 raw, team_id=tid,
                 team_name=self._feed_team_name(game, meta, side))

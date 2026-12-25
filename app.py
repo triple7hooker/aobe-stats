@@ -1685,9 +1685,21 @@ def _surface_states(s):
     out["scores"] = {"state": state, "reason": reason,
                      "last_good_age_s": sc["games_last_ok_age_s"]}
 
+    # Dec 25, 2026 (pipe fix, diagnosis 4d): a third class —
+    # upcoming. The Dec 25 game-page flaps were upcoming
+    # games (bare season-rates grids hours before tip) and
+    # no surface watched that class, so health read "ok"
+    # over bare pages. Upcoming mirrors the finals rules
+    # below. A caller driving this pure layer with a
+    # partial signal dict (the check suites exec it
+    # standalone) may omit the class; the real gather
+    # always supplies it.
     for name, key in (("game_stats_live", "live"),
-                      ("game_stats_finals", "finals")):
-        gs = s[key]
+                      ("game_stats_finals", "finals"),
+                      ("game_stats_upcoming", "upcoming")):
+        gs = s.get(key)
+        if gs is None:
+            continue
         # F3 (Dec 22, 2026): the surface's last-good age is the
         # newest real data behind ANY of the page's stats
         # blocks, and a page serving team form / player lines
@@ -1729,25 +1741,25 @@ def _surface_states(s):
                         gs["path_last_ok_age_s"] is None or \
                         gs["path_last_ok_age_s"] > 600:
                     state, reason = "empty", \
-                        "finals on the slate and no finals " \
+                        f"{key} on the slate and no {key} " \
                         "stats are landing"
                 elif gs["last_landing_age_s"] is None and \
                         s.get("process_age_s", 0) > 600:
                     state, reason = "empty", \
-                        "no finals stats have landed this process"
+                        f"no {key} stats have landed this process"
                 else:
                     state, reason = "degraded", \
-                        "finals on the slate, none carries " \
+                        f"{key} on the slate, none carries " \
                         "stats yet"
         else:
             state, reason = "degraded", \
                 f"{gs['games'] - gs['with_stats']} of " \
                 f"{gs['games']} {key} games missing stats"
-            if key == "finals" and \
+            if key in ("finals", "upcoming") and \
                     gs["last_landing_age_s"] is not None and \
                     gs["last_landing_age_s"] <= 1800:
                 state, reason = "ok", \
-                    "finals stats landing; coverage fills by " \
+                    f"{key} stats landing; coverage fills by " \
                     "warm rotation"
         # Landing fix (Dec 22, 2026): when nothing has landed
         # but the statistics path is drawing EMPTY answers, name
@@ -1929,7 +1941,8 @@ def _gather_health_signals(now=None):
         "games_breaker_open": False,
         "snapshot_games": 0,
     }
-    for key, status in (("live", "live"), ("finals", "final")):
+    for key, status in (("live", "live"), ("finals", "final"),
+                        ("upcoming", "upcoming")):
         cls = [g for g in games if g.get("status") == status]
         signals[key] = {
             "games": len(cls),
@@ -1958,22 +1971,24 @@ def _gather_health_signals(now=None):
     games_ok_ages, stats_ok_ages = [], []
     stats_empty_ages = []
     games_breaker = stats_breaker = False
-    landings = {"live": [], "finals": []}
-    page_landings = {"live": [], "finals": []}
+    landings = {"live": [], "finals": [], "upcoming": []}
+    page_landings = {"live": [], "finals": [], "upcoming": []}
     board_ages = []
     for sub in (getattr(provider, "providers", None) or {}).values():
         try:
             landed = sub.stats_landings(now)
         except Exception:
             landed = {}
-        for status, key in (("live", "live"), ("final", "finals")):
+        for status, key in (("live", "live"), ("final", "finals"),
+                            ("upcoming", "upcoming")):
             if landed.get(status) is not None:
                 landings[key].append(landed[status])
         try:
             landed_page = sub.page_stats_landings(now)
         except Exception:
             landed_page = {}
-        for status, key in (("live", "live"), ("final", "finals")):
+        for status, key in (("live", "live"), ("final", "finals"),
+                            ("upcoming", "upcoming")):
             if landed_page.get(status) is not None:
                 page_landings[key].append(landed_page[status])
         try:
@@ -2005,7 +2020,7 @@ def _gather_health_signals(now=None):
     snap = _board_snap_age("games")
     if snap:
         signals["scores"]["snapshot_games"] = snap[1]
-    for key in ("live", "finals"):
+    for key in ("live", "finals", "upcoming"):
         signals[key]["last_landing_age_s"] = _min_age(landings[key])
         signals[key]["page_last_landing_age_s"] = _min_age(
             page_landings[key])
@@ -2051,8 +2066,10 @@ def _surface_health(now=None):
     overall = "ok"
     for block in states.values():
         overall = _worse(overall, block["state"])
-    game_stats_state = _worse(states["game_stats_live"]["state"],
-                              states["game_stats_finals"]["state"])
+    game_stats_state = _worse(
+        _worse(states["game_stats_live"]["state"],
+               states["game_stats_finals"]["state"]),
+        states["game_stats_upcoming"]["state"])
 
     def _block(name, sig):
         b = dict(states[name])
@@ -2071,6 +2088,8 @@ def _surface_health(now=None):
                 "live": _block("game_stats_live", signals["live"]),
                 "finals": _block("game_stats_finals",
                                  signals["finals"]),
+                "upcoming": _block("game_stats_upcoming",
+                                   signals["upcoming"]),
             },
             "props": _block("props", signals["props"]),
             "edge": _block("edge", signals["edge"]),
@@ -2124,6 +2143,8 @@ def _safeguard_log(health, now=None):
         "game_stats_live": health["surfaces"]["game_stats"]["live"],
         "game_stats_finals":
             health["surfaces"]["game_stats"]["finals"],
+        "game_stats_upcoming":
+            health["surfaces"]["game_stats"]["upcoming"],
         "props": health["surfaces"]["props"],
         "edge": health["surfaces"]["edge"],
     }
