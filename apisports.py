@@ -265,6 +265,20 @@ def fmt_avg(values):
     return s[:-2] if s.endswith(".0") else s
 
 
+def vendor_calls_enabled():
+    """THE CUTOVER SWITCH (Dec 25, 2026). False unless the
+    environment explicitly re-opens the vendor transports
+    (AOBE_VENDOR_CALLS=1). While False, ApiSportsClient.get
+    refuses every call and statpad.py's entry points report
+    disabled — AOBE Stats serves from its own ESPN-fed pipe
+    only, and no code path in the running app can spend a
+    vendor call. The vendor code stays in place, inert, so
+    rollback is this one env flip (plus a redeploy/restart),
+    never a code restore. Read at call time so tests and a
+    Render env change both take effect without edits."""
+    return os.environ.get("AOBE_VENDOR_CALLS") == "1"
+
+
 def slugify(name):
     return re.sub(r"[^a-z0-9]+", "-", str(name).lower()).strip("-")
 
@@ -948,6 +962,17 @@ class ApiSportsClient:
 
     def get(self, path, params=None, ttl=TTL_SLATE, neg_ttl=0,
             lane="", empty_neg_ttl=0):
+        if not vendor_calls_enabled():
+            # THE CUTOVER (Dec 25, 2026): AOBE Stats runs on
+            # the ESPN-fed pipe only. Every vendor transport
+            # refuses here, at the single door all API-Sports
+            # calls pass through, so no caller — page path,
+            # warmer, props build — can reach the vendor while
+            # the cut is on. Callers already treat None as
+            # "vendor silent" (the pipe fallback serves).
+            # Rollback is one env flip: AOBE_VENDOR_CALLS=1
+            # re-opens this door and the dual-run resumes.
+            return None
         if not self.api_key:
             return None
         self._budget_load()
