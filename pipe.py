@@ -43,11 +43,33 @@ zero presence on any request path:
    refuses empty payloads, and this module never calls it
    with one.
 
-Player lines are deliberately NOT this layer's job: the
-pregame player builds already land through the existing
-provider paths (the Dec 25 health read showed upcoming
-pages serving team form and player lines while only the
-glance grid stood bare). This layer lands the grid.
+THE CUTOVER LAYER (Dec 25, 2026, Randy's order: the paid
+suppliers are out; the pipe runs everything). Two more
+jobs join the three above, and the vendor transports are
+config-guarded off in apisports.py / statpad.py:
+
+4. LIVE GAME-STATS INGEST. While a game is live (and once
+   when it flips final), the pipe pulls the game's ESPN
+   summary on the live cadence, builds the glance grid
+   from the summary's team totals in the same label
+   vocabulary, lands it in the team-stats store with
+   source "espn-pipe-live", builds the Live Player Stats
+   rows from the box score, and pokes both onto the slate
+   dict + provider caches. A live game's grid refreshes
+   from OUR ingest only — no vendor statistics call is
+   left in the serving path to wait on.
+
+5. TEAM FORM + PLAYER LOGS. The props build's history and
+   the pregame shell's team form/player leaders read the
+   pipe's own crawl: one team's ESPN schedule (results
+   for the windows) plus the summaries of its last ten
+   finals (per-player log entries in the site's label
+   vocabulary, the same slot shape the Statpad fallback
+   used). Cached per team for 30 minutes; every fetch is
+   ledgered (kinds "schedule" / "playerlogs"). The pipe
+   also keeps the Edge board's scoring-window cache
+   filled from these results, so the board never needs a
+   vendor form crawl either.
 
 Cadence + appetite (the ledger makes both auditable):
 scores every 60s for a league with a live game, else every
@@ -73,8 +95,10 @@ import espn_feed
 import pipe_store
 import stats_store
 
-# league -> the provider sport that owns it
-LEAGUE_SPORT = {lg: spec[0]
+# league -> the provider sport that owns it, derived from
+# the espn_feed registry's family field (the registry is
+# the single source; see espn_feed.LEAGUES).
+LEAGUE_SPORT = {lg: spec["family"]
                 for lg, spec in espn_feed.LEAGUES.items()}
 SPORT_LEAGUES = {}
 for _lg, _sp in LEAGUE_SPORT.items():
@@ -87,6 +111,9 @@ WARM_PASS_S = 600.0
 WARM_FRESH_S = 6 * 3600.0
 WARM_HORIZON_S = 48 * 3600.0
 WARM_MAX_PER_PASS = 12
+LOGS_TTL_S = 1800.0
+LOGS_MAX_GAMES = 10
+SCORING_FRESH_S = 1800.0
 
 _providers = {}
 _state_lock = threading.Lock()
@@ -100,6 +127,13 @@ _state = {
     "warm_landed_total": 0,
     "warm_landed_last_pass": 0,
     "warm_due_missing": 0,
+    # cutover layer
+    "last_live_pass": 0.0,
+    "live_landed_total": 0,
+    "live_landed_last_pass": 0,
+    "live_done": {},         # event id (str) -> epoch final landed
+    "logs_cache": {},        # (league, espn_id) -> (at, bundle)
+    "scoring_poked": {},     # game id -> epoch of last window poke
 }
 
 
@@ -555,7 +589,513 @@ def warmer_pass(now=None):
     if due:
         print(f"[aobe-stats] PIPE warmer: {landed} landed, "
               f"{len(due)} upcoming grids due", flush=True)
+    try:
+        scoring_pass(now)
+    except Exception:
+        pass
     return landed, len(due)
+
+
+# ------------------------------------------------------------------
+# Live game-stats ingest (cutover layer)
+# ------------------------------------------------------------------
+
+def _summary(league, event_id):
+    """One summary fetch -> (parsed summary, reason). The
+    fetch itself is NOT ledgered here: each caller ledgers
+    its own outcome under its own kind (live / playerlogs)
+    with the landing context only it knows."""
+    payload, err = espn_feed.fetch_json(
+        espn_feed.summary_url(league, event_id))
+    if payload is None:
+        return None, err
+    parsed = espn_feed.parse_summary(payload, league)
+    if parsed is None:
+        return None, "summary-unreadable"
+    return parsed, None
+
+
+def live_grid_for(league, summary):
+    """The glance-grid payload for one live/final game from
+    its summary's team totals — {"away": labels, "home":
+    labels} in the site's vocabulary, built by the same
+    label builders the vendor paths use — or None when
+    either side's totals cannot produce labels. Only
+    labels derivable for BOTH sides are kept (the page
+    indexes both sides by the same keys)."""
+    sport = LEAGUE_SPORT.get(league)
+    stats = summary.get("team_stats") or {}
+    if sport == "football":
+        per_side = {}
+        for side in ("away", "home"):
+            flat = espn_feed.af_summary_flat(stats.get(side))
+            if flat is None:
+                return None
+            labels = apisports.af_team_labels(
+                flat,
+                minutes_elapsed=summary.get("elapsed_minutes"))
+            if not labels:
+                return None
+            per_side[side] = labels
+        common = [k for k in per_side["away"]
+                  if k in per_side["home"]]
+        if not common:
+            return None
+        return {side: {k: per_side[side][k] for k in common}
+                for side in ("away", "home")}
+    if sport == "basketball":
+        inputs = {}
+        for side in ("away", "home"):
+            built = espn_feed.bb_summary_inputs(
+                stats.get(side),
+                (summary.get("scores") or {}).get(side))
+            if built is None:
+                return None
+            inputs[side] = built
+        return apisports.bb_labels_pair(
+            inputs["home"], inputs["away"], 1, 1)
+    return None
+
+
+def _af_live_row(player):
+    """One Live Player Stats row from a parsed ESPN football
+    box line — the same display shape provider._af_live_row
+    builds from a vendor line (yardage values, volume/TD
+    sub-lines, sort keys). Position stays "" — the summary
+    payload carries no position for football athletes
+    (verified Dec 25, 2026); the vendor filled it from its
+    own entry shape, and the pipe does not guess one."""
+    s = player["stats"]
+    pass_att = s.get("Pass Att") or 0
+    carries = s.get("Carries") or 0
+    targets = s.get("Targets") or 0
+    rec = s.get("Rec") or 0
+    if not (pass_att or carries or targets or rec
+            or s.get("Pass Yds") or s.get("Rush Yds")
+            or s.get("Rec Yds")):
+        return None
+
+    def td_bit(v):
+        return f"{v:g} TD" if v else ""
+
+    pass_bits = []
+    if pass_att or "Cmp" in s:
+        pass_bits.append(f"{(s.get('Cmp') or 0):g}/{pass_att:g}")
+    pass_bits.append(td_bit(s.get("Pass TD")))
+    rush_bits = [f"{carries:g} car" if carries else "",
+                 td_bit(s.get("Rush TD"))]
+    rec_bits = [f"{rec:g} rec" if rec else "",
+                f"{targets:g} tgt" if targets else "",
+                td_bit(s.get("Rec TD"))]
+    return {
+        "name": player["name"],
+        "position": player.get("position") or "",
+        "pass": f"{s['Pass Yds']:g}" if "Pass Yds" in s else None,
+        "pass_sub": " · ".join(b for b in pass_bits if b),
+        "rush": f"{s['Rush Yds']:g}" if "Rush Yds" in s else None,
+        "rush_sub": " · ".join(b for b in rush_bits if b),
+        "rec": f"{s['Rec Yds']:g}" if "Rec Yds" in s else None,
+        "rec_sub": " · ".join(b for b in rec_bits if b),
+        "_pass_att": pass_att,
+        "_pass_yds": s.get("Pass Yds") or 0,
+        "_rush_yds": s.get("Rush Yds") or 0,
+        "_rec_yds": s.get("Rec Yds") or 0,
+    }
+
+
+def _bb_live_row(player):
+    """One Live Player Stats row from a parsed ESPN
+    basketball box line — provider._bb_live_row's shape:
+    Pts/Reb/Ast values, minutes + FG + threes as the points
+    sub-line (FG printed only on a real shooting line, the
+    Dec 22 honesty rule), "Starter" as the position for
+    starters."""
+    s = player["stats"]
+    if not (s.get("Pts") or s.get("Reb") or s.get("Ast")):
+        return None
+    bits = []
+    if player.get("minutes"):
+        bits.append(f"{player['minutes']:.0f} min")
+    fg = player.get("fg")
+    if isinstance(fg, str) and "-" in fg:
+        made, _sep, att = fg.partition("-")
+        try:
+            made_f, att_f = float(made), float(att)
+        except ValueError:
+            made_f = att_f = None
+        if att_f:
+            bits.append(f"FG {made_f:g}/{att_f:g}")
+    if s.get("3PT"):
+        bits.append(f"3PT {s['3PT']:g}")
+    return {
+        "name": player["name"],
+        "position": "Starter" if player.get("starter") else "",
+        "pts": f"{s['Pts']:g}" if "Pts" in s else None,
+        "pts_sub": " · ".join(bits),
+        "reb": f"{s['Reb']:g}" if "Reb" in s else None,
+        "reb_sub": "",
+        "ast": f"{s['Ast']:g}" if "Ast" in s else None,
+        "ast_sub": "",
+        "_pts": s.get("Pts") or 0,
+    }
+
+
+def live_players_for(league, summary, row):
+    """{side: {"team", "abbr", "rows"}} for one game from
+    its summary's box score — the container provider's own
+    _fetch_live_players returns, with the same row shapes
+    and the same top-N cuts (football: passers first, then
+    by best yardage, 10 a side; basketball: by points,
+    8 a side). A side with no usable lines is absent."""
+    sport = LEAGUE_SPORT.get(league)
+    out = {}
+    players = summary.get("players") or {}
+    for side in ("away", "home"):
+        built = []
+        for p in players.get(side) or []:
+            r = (_af_live_row(p) if sport == "football"
+                 else _bb_live_row(p) if sport == "basketball"
+                 else None)
+            if r is not None:
+                built.append(r)
+        if not built:
+            continue
+        if sport == "football":
+            built.sort(key=lambda r: (
+                0 if r["_pass_att"] else 1,
+                -(r["_pass_yds"] if r["_pass_att"]
+                  else max(r["_rush_yds"], r["_rec_yds"]))))
+            built = built[:10]
+        else:
+            built.sort(key=lambda r: -r["_pts"])
+            built = built[:8]
+        out[side] = {
+            "team": row.get(f"{side}_name") or "",
+            "abbr": row.get(f"{side}_abbr") or "",
+            "rows": built,
+        }
+    return out
+
+
+def _poke_live(provider, game, grid, players, is_final, now):
+    """Write one live landing onto the slate dict + the
+    provider's caches, mirroring _apply_stats_landing's
+    assignments: fresh stamps for the game's status class,
+    the store cache holding the landed row, the source
+    named, the final marked landed when it is one."""
+    gid = game["id"]
+    game["stats"] = grid
+    game["stats_from_store"] = None
+    game["stats_stale_age"] = None
+    game["stats_source"] = "espn-pipe-live"
+    if players:
+        game["live_players"] = players
+    status = game.get("status") or "live"
+    try:
+        provider._stats_ok_at[status] = now
+        provider._page_stats_ok_at[status] = now
+        provider._stats_store_cache[gid] = ((grid, now,
+                                             is_final), now)
+        provider._stats_source_cache[gid] = "espn-pipe-live"
+        provider._stats_serve[gid] = None
+        if is_final:
+            provider._landed_final_stats.add(gid)
+    except Exception:
+        pass
+
+
+def land_live_game(league, row, now=None):
+    """Land one live (or just-final) game's grid + player
+    lines from its ESPN summary. Returns True when a grid
+    landed in the store. Every outcome is ledgered under
+    kind "live"; a summary that cannot produce a grid is a
+    named zero and stores nothing (the last good grid, if
+    any, keeps serving)."""
+    now = time.time() if now is None else float(now)
+    sport = LEAGUE_SPORT.get(league)
+    if sport is None:
+        return False
+    event_id = str(row.get("vendor_game_id") or "")
+    if not event_id.isdigit():
+        return False
+    gid = int(event_id)
+    summary, err = _summary(league, event_id)
+    if summary is None:
+        pipe_store.log_attempt("live", league, False, 0,
+                               reason=err,
+                               detail=f"event {event_id}", at=now)
+        _log_line("live", league, err, f"event {event_id}")
+        return False
+    grid = live_grid_for(league, summary)
+    if not grid or not grid.get("away") or not grid.get("home"):
+        pipe_store.log_attempt("live", league, True, 0,
+                               reason="grid-unusable",
+                               detail=f"event {event_id}", at=now)
+        _log_line("live", league, "grid-unusable",
+                  f"event {event_id}")
+        return False
+    is_final = row.get("status") == "final" \
+        or summary.get("state") == "final"
+    if not stats_store.record(sport, gid, grid, is_final, now,
+                              source="espn-pipe-live"):
+        return False
+    players = live_players_for(league, summary, row)
+    provider = _providers.get(sport)
+    if provider is not None:
+        try:
+            game = next((x for x in (provider._slate or [])
+                         if x.get("id") == gid), None)
+        except Exception:
+            game = None
+        if game is not None:
+            _poke_live(provider, game, grid, players,
+                       is_final, now)
+    pipe_store.log_attempt("live", league, True, 1, at=now)
+    with _state_lock:
+        _state["live_landed_total"] += 1
+        if is_final:
+            _state["live_done"][event_id] = now
+    return True
+
+
+def live_pass(now=None):
+    """One live-ingest sweep: every game the pipe store
+    shows live gets its grid refreshed from its summary,
+    and every game that has flipped final gets its one
+    final landing (retried on later passes until it lands,
+    then marked done). Yesterday's rows are checked too —
+    a late game can cross Denver midnight still live.
+    Returns the number of grids landed this pass."""
+    now = time.time() if now is None else float(now)
+    today = apisports.denver_today()
+    from datetime import timedelta
+    days = [today.isoformat(),
+            (today - timedelta(days=1)).isoformat()]
+    landed = 0
+    for league in espn_feed.LEAGUES:
+        seen = set()
+        for day in days:
+            for row in pipe_store.load_scores(league, day):
+                event_id = str(row.get("vendor_game_id") or "")
+                if event_id in seen:
+                    continue
+                seen.add(event_id)
+                status = row.get("status")
+                if status == "live":
+                    if land_live_game(league, row, now):
+                        landed += 1
+                elif status == "final":
+                    with _state_lock:
+                        done = event_id in _state["live_done"]
+                    if not done and land_live_game(
+                            league, row, now):
+                        landed += 1
+    with _state_lock:
+        _state["last_live_pass"] = now
+        _state["live_landed_last_pass"] = landed
+    if landed:
+        print(f"[aobe-stats] PIPE live: {landed} game grids "
+              f"landed", flush=True)
+    return landed
+
+
+# ------------------------------------------------------------------
+# Team form + player logs (cutover layer)
+# ------------------------------------------------------------------
+
+def team_bundle(league, slate_name, now=None):
+    """One team's pipe bundle — {"results": [(pf, pa), ...]
+    newest first, "logs": {pid: slot}, "finals": [...]} —
+    from its ESPN schedule + the summaries of its last
+    LOGS_MAX_GAMES finals. Slots are the shape the props
+    build has always consumed ({pid, name, position,
+    entries, entry0, line0}; entries newest first, each
+    {"date", "opp", "stats"} in the site's label
+    vocabulary, football entries carrying the summed "TD"
+    the rank formula reads). Cached per team for
+    LOGS_TTL_S — failures are NOT cached, so a later ask
+    retries; an honestly empty team (no finals yet) IS
+    cached, so the crawl is not re-run on every ask.
+    None when the team cannot be resolved or its schedule
+    cannot be fetched. Every fetch is ledgered."""
+    now = time.time() if now is None else float(now)
+    if league not in espn_feed.LEAGUES or not slate_name:
+        return None
+    tid = resolve_team(league, slate_name, now)
+    if tid is None:
+        pipe_store.log_attempt("playerlogs", league, False, 0,
+                               reason="team-unmatched",
+                               detail=str(slate_name), at=now)
+        _log_line("playerlogs", league, "team-unmatched",
+                  str(slate_name))
+        return None
+    with _state_lock:
+        cached = _state["logs_cache"].get((league, tid))
+    if cached is not None and now - cached[0] < LOGS_TTL_S:
+        return cached[1]
+    payload, err = espn_feed.fetch_json(
+        espn_feed.schedule_url(league, tid))
+    if payload is None:
+        pipe_store.log_attempt("schedule", league, False, 0,
+                               reason=err,
+                               detail=str(slate_name), at=now)
+        _log_line("schedule", league, err, str(slate_name))
+        return None
+    parsed = espn_feed.parse_schedule(payload, tid)
+    pipe_store.log_attempt("schedule", league, True,
+                           len(parsed["results"]), at=now)
+    bundle = {"results": parsed["results"], "logs": {},
+              "finals": parsed["finals"]}
+    if not parsed["finals"]:
+        pipe_store.log_attempt("playerlogs", league, True, 0,
+                               reason="no-finals",
+                               detail=str(slate_name), at=now)
+        with _state_lock:
+            _state["logs_cache"][(league, tid)] = (now, bundle)
+        return bundle
+    team_norm = apisports.norm_team_name(parsed["team_name"])
+    slots = {}
+    entries_total = 0
+    for fin in parsed["finals"][:LOGS_MAX_GAMES]:
+        summary, serr = _summary(league, fin["event_id"])
+        if summary is None:
+            pipe_store.log_attempt(
+                "playerlogs", league, False, 0, reason=serr,
+                detail=f"event {fin['event_id']}", at=now)
+            continue
+        side = None
+        for cand in ("away", "home"):
+            if apisports.norm_team_name(
+                    (summary.get("team_names") or {}).get(cand)
+                    or "") == team_norm:
+                side = cand
+                break
+        if side is None:
+            pipe_store.log_attempt(
+                "playerlogs", league, True, 0,
+                reason="summary-team-mismatch",
+                detail=f"event {fin['event_id']}", at=now)
+            continue
+        opp = (f"vs {fin['opp_abbr']}" if fin["home"]
+               else f"@ {fin['opp_abbr']}") \
+            if fin["opp_abbr"] else fin["opp_name"]
+        landed_here = 0
+        for p in (summary.get("players") or {}).get(side) or []:
+            stats = dict(p["stats"])
+            if LEAGUE_SPORT.get(league) == "football":
+                tds = sum(stats.get(k) or 0 for k in
+                          ("Pass TD", "Rush TD", "Rec TD"))
+                if tds:
+                    stats["TD"] = tds
+            slot = slots.setdefault(p["pid"], {
+                "pid": p["pid"], "name": p["name"],
+                "position": p.get("position") or "",
+                "entries": [], "entry0": None, "line0": None})
+            slot["entries"].append({
+                "date": fin["date_label"], "opp": opp,
+                "stats": stats})
+            landed_here += 1
+        entries_total += landed_here
+        pipe_store.log_attempt("playerlogs", league, True,
+                               landed_here,
+                               detail=f"event {fin['event_id']}",
+                               at=now)
+    for slot in slots.values():
+        if slot["entries"]:
+            slot["entry0"] = slot["entries"][0]
+            slot["line0"] = slot["entries"][0]["stats"]
+    bundle["logs"] = {pid: s for pid, s in slots.items()
+                      if s["entries"]}
+    with _state_lock:
+        _state["logs_cache"][(league, tid)] = (now, bundle)
+    if entries_total:
+        print(f"[aobe-stats] PIPE playerlogs {league} "
+              f"{slate_name}: {entries_total} entries across "
+              f"{len(bundle['logs'])} players", flush=True)
+    return bundle
+
+
+def team_bundles_for_game(game, now=None):
+    """{"away": bundle|None, "home": bundle|None} for one
+    slate game, or None when the pipe can describe NEITHER
+    side (the props build then answers the way it answers
+    any source that cannot describe the game). One side may
+    legitimately come back with empty logs — a team with no
+    finals yet — while the other side's logs stand."""
+    league = (game or {}).get("league")
+    if league not in espn_feed.LEAGUES:
+        return None
+    away = team_bundle(league, game.get("away"), now)
+    home = team_bundle(league, game.get("home"), now)
+    if away is None and home is None:
+        return None
+    return {"away": away, "home": home}
+
+
+# ------------------------------------------------------------------
+# Edge scoring windows (cutover layer)
+# ------------------------------------------------------------------
+
+def scoring_pass(now=None):
+    """Keep the providers' scoring-window caches filled for
+    slate games from the pipe's own results, so the Edge
+    board's windows never wait on a vendor form crawl.
+    The window is (away_pf, away_pa, home_pf, home_pa) —
+    each side's season mean points for/against over its
+    finished games, the same numbers the vendor shell's
+    season window carries. A game whose either side has no
+    finished games is skipped (the board already omits
+    games without windows). Poked entries carry the
+    cache's own (stamp, window) shape and are refreshed on
+    SCORING_FRESH_S, not on every pass."""
+    now = time.time() if now is None else float(now)
+    for sport, provider in list(_providers.items()):
+        if sport not in SPORT_LEAGUES:
+            continue
+        games, seen = [], set()
+        for source in ("todays_games", "upcoming_games"):
+            fn = getattr(provider, source, None)
+            if fn is None:
+                continue
+            try:
+                for g in fn() or []:
+                    if g.get("id") not in seen:
+                        seen.add(g.get("id"))
+                        games.append(g)
+            except Exception:
+                continue
+        for g in games:
+            if g.get("status") not in ("upcoming", "live"):
+                continue
+            gid = g.get("id")
+            with _state_lock:
+                poked = _state["scoring_poked"].get(gid, 0.0)
+            if now - poked < SCORING_FRESH_S:
+                continue
+            bundles = team_bundles_for_game(g, now)
+            if not bundles:
+                continue
+            per_side = {}
+            ok = True
+            for side in ("away", "home"):
+                bundle = bundles.get(side)
+                results = (bundle or {}).get("results") or []
+                if not results:
+                    ok = False
+                    break
+                per_side[side] = (
+                    sum(r[0] for r in results) / len(results),
+                    sum(r[1] for r in results) / len(results))
+            if not ok:
+                continue
+            window = (per_side["away"][0], per_side["away"][1],
+                      per_side["home"][0], per_side["home"][1])
+            try:
+                provider._scoring_cache[gid] = (now, window)
+            except Exception:
+                continue
+            with _state_lock:
+                _state["scoring_poked"][gid] = now
 
 
 # ------------------------------------------------------------------
@@ -583,7 +1123,17 @@ def health_block(now=None):
             "landed_last_pass": _state["warm_landed_last_pass"],
             "due_missing": _state["warm_due_missing"],
         }
-    return {"scores": scores, "warmer": warm,
+        live = {
+            "last_pass_age_s": (
+                max(0.0, now - _state["last_live_pass"])
+                if _state["last_live_pass"] else None),
+            "landed_total": _state["live_landed_total"],
+            "landed_last_pass": _state["live_landed_last_pass"],
+            "finals_landed": len(_state["live_done"]),
+        }
+        logs = {"teams_cached": len(_state["logs_cache"])}
+    return {"scores": scores, "warmer": warm, "live": live,
+            "logs": logs,
             "attempts_24h": sum(
                 s["attempts_24h"] for s in scores.values())}
 
@@ -605,6 +1155,14 @@ def _cycle(now):
                 ingest_scores(league, now=now)
             except Exception:
                 pass
+    with _state_lock:
+        any_live = any(_state["league_live"].values())
+        last_live = _state["last_live_pass"]
+    if any_live and now - last_live >= SCORES_LIVE_S:
+        try:
+            live_pass(now)
+        except Exception:
+            pass
     with _state_lock:
         last_pass = _state["last_warm_pass"]
     if now - last_pass >= WARM_PASS_S:
