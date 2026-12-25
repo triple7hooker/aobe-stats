@@ -111,6 +111,37 @@ maximum page size, the roster read follows its pages and
 reads full_name, a per-player rescue covers a roster that
 names nobody, and every crawl prints what it saw (PROPS
 LOGS) — the full account is at _team_player_logs.
+
+DEC 25, 2026 — THE RESERVE GUARD (statpad_guard.py).
+Statpad's 80% email landed this morning: 2,001 of the
+free period's 2,500 requests used, reset Jan 23, 2027 —
+499 left, and the cutover rollback (AOBE_VENDOR_CALLS=1)
+put the vendors back in the serving path the same day.
+Randy's order: guard the reserve, fallback only. So,
+while this layer stands:
+
+- primary_mode() answers False whatever STATS_PRIMARY
+  says — Statpad never sits in the primary seat, and the
+  providers ask it only where they already did: after
+  the API-Sports answer for a game came back empty or
+  unusable, or after the API-Sports props build produced
+  nobody for a due, lined game.
+- EVERY outbound request passes statpad_guard.authorize()
+  in _get, under the reason its entry point declares
+  ("fallback-empty" from fetch_team_stats, "props-due"
+  from fetch_player_logs): the persistent budget (350 on
+  first boot — the 499 reported, minus a safety margin)
+  decrements before the request goes out, and the spend
+  is ledgered with its endpoint and reason. At zero the
+  guard makes this module inert: enabled() answers
+  False, the entry points answer their disabled shapes,
+  and blocked attempts are ledgered as "blocked-budget"
+  — no silent spend, in either direction.
+- The props crawl additionally carries a per-crawl call
+  cap (PROPS_CRAWL_CALL_CAP): one fetch_player_logs may
+  spend at most that many requests, however the windows
+  and rosters paginate — the Dec 24 crawl's appetite is
+  bounded per build, not just per period.
 """
 
 import json
@@ -124,6 +155,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import apisports
+import statpad_guard
 
 BASE = "https://api.statpad.dev"
 TIMEOUT_S = 8.0
@@ -171,15 +203,36 @@ def enabled():
     # pipe path. AOBE_VENDOR_CALLS=1 restores the dual-run.
     if not apisports.vendor_calls_enabled():
         return False
-    return bool(api_key())
+    if not api_key():
+        return False
+    # THE RESERVE GUARD (Dec 25, 2026): an exhausted
+    # reserve presents exactly this disabled shape — the
+    # providers skip the seat, the entry points answer
+    # None, and nothing reaches the transport.
+    if statpad_guard.exhausted():
+        return False
+    return True
+
+
+# THE RESERVE GUARD (Dec 25, 2026): while this layer
+# stands, the guard's fallback-only law overrides the
+# STATS_PRIMARY arrangement below — see primary_mode().
+_GUARD_FALLBACK_ONLY = True
 
 
 def primary_mode():
     """True when STATS_PRIMARY names Statpad: the providers
     then ask Statpad first and API-Sports second. Anything
     else — unset included — is the gap-filler arrangement.
-    Always False while the cutover's vendor cut is on."""
+    Always False while the cutover's vendor cut is on.
+    Also always False while the RESERVE GUARD stands
+    (Dec 25, 2026): the guard's whole law is that Statpad
+    answers only after API-Sports comes back empty, so
+    the primary seat stays empty whatever STATS_PRIMARY
+    says, until the guard layer is retired."""
     if not apisports.vendor_calls_enabled():
+        return False
+    if _GUARD_FALLBACK_ONLY:
         return False
     return (os.environ.get("STATS_PRIMARY") or "") \
         .strip().lower() == "statpad"
@@ -248,6 +301,69 @@ def reset_for_tests():
         _last_match["how"] = None
         _last_match["at"] = 0.0
         _logs_gate_at.clear()
+        statpad_guard.reset_for_tests()
+
+
+# -- the reserve guard's call context (Dec 25, 2026) --------
+#
+# _get is the module's only transport door, but it does not
+# know WHY a call is being made — the entry points do.
+# They declare it on this thread-local for the duration of
+# the fetch: fetch_team_stats runs under "fallback-empty",
+# fetch_player_logs under "props-due" with the per-crawl
+# cap below. _get reads it to authorize (and ledger) every
+# request with the guard, and to stop a props crawl at its
+# cap. Calls made outside any entry point — none exist in
+# the module today — would default to "fallback-empty".
+
+_ctx = threading.local()
+
+# One props crawl's maximum outbound requests (Dec 25,
+# 2026). A cold two-team crawl's honest appetite is ~30
+# (find + window lists, which the caches share across
+# teams, + up to 10 finals' boxes per team + a roster or
+# two per team); the cap sits just above that, so a normal
+# crawl never feels it, while the pathological shapes —
+# deep window walks, page-chasing lists, the 24-lookup
+# roster rescue on both teams — cannot turn one build
+# into a hundred requests against the reserve.
+PROPS_CRAWL_CALL_CAP = 40
+
+
+class _call_context:
+    """Declare the guard context for one entry point's
+    fetch (see above). Restores the previous context on
+    exit, so a nested or repeated fetch starts clean."""
+
+    def __init__(self, reason, crawl_cap=None):
+        self._reason = reason
+        self._crawl_cap = crawl_cap
+        self._saved = None
+
+    def __enter__(self):
+        self._saved = (getattr(_ctx, "reason", None),
+                       getattr(_ctx, "crawl_cap", None),
+                       getattr(_ctx, "crawl_used", 0))
+        _ctx.reason = self._reason
+        _ctx.crawl_cap = self._crawl_cap
+        _ctx.crawl_used = 0
+        return self
+
+    def __exit__(self, *exc):
+        (_ctx.reason, _ctx.crawl_cap,
+         _ctx.crawl_used) = self._saved
+        return False
+
+
+def _note_budget_block(endpoint):
+    """Ledger a blocked attempt for an entry point that
+    found the reserve exhausted before reaching the
+    transport (its enabled() gate answered False on the
+    guard's account — not for a missing key or the vendor
+    cut, which keep their pre-guard silence)."""
+    if apisports.vendor_calls_enabled() and api_key() \
+            and statpad_guard.exhausted():
+        statpad_guard.note_blocked(endpoint)
 
 
 # -- transport -----------------------------------------------------
@@ -265,6 +381,25 @@ def _get(path, params=None):
     key = api_key()
     if not key:
         return None
+    # THE RESERVE GUARD (Dec 25, 2026): every request that
+    # reaches this door is authorized against the budget
+    # BEFORE it goes out, under the entry point's declared
+    # reason, and a props crawl stops at its per-crawl
+    # cap. A refusal answers None — the exact shape this
+    # transport already answers for every other failure —
+    # and the guard ledgers the spend or the block; there
+    # is no silent path past this point.
+    reason = getattr(_ctx, "reason", None) or "fallback-empty"
+    crawl_cap = getattr(_ctx, "crawl_cap", None)
+    if crawl_cap is not None \
+            and getattr(_ctx, "crawl_used", 0) >= crawl_cap:
+        _note_miss("props-cap")
+        return None
+    if not statpad_guard.authorize(path, reason):
+        _note_miss("budget-exhausted")
+        return None
+    if crawl_cap is not None:
+        _ctx.crawl_used = getattr(_ctx, "crawl_used", 0) + 1
     url = BASE + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -762,6 +897,7 @@ def _fetch_team_stats_inner(sport, game, minutes=None):
     """
     if not enabled():
         _note_miss("no-key")
+        _note_budget_block("fetch_team_stats")
         return None
     league = str(game.get("league") or "").lower()
     if league not in ("nfl", "ncaaf", "nba", "ncaab"):
@@ -844,12 +980,17 @@ def fetch_team_stats(sport, game, minutes=None):
     way through is recorded as a miss naming its class
     ("exception:<ClassName>") and answered None, exactly
     the module's failure doctrine — never raise into a
-    caller, and now never vanish either."""
-    try:
-        return _fetch_team_stats_inner(sport, game, minutes)
-    except Exception as exc:
-        _note_miss("exception:" + exc.__class__.__name__)
-        return None
+    caller, and now never vanish either. The RESERVE
+    GUARD (Dec 25, 2026) adds its context here: the whole
+    fetch runs under the "fallback-empty" reason, so every
+    request it makes is authorized and ledgered as what
+    it is — the fallback answering an API-Sports empty."""
+    with _call_context("fallback-empty"):
+        try:
+            return _fetch_team_stats_inner(sport, game, minutes)
+        except Exception as exc:
+            _note_miss("exception:" + exc.__class__.__name__)
+            return None
 
 
 # -- player history (Dec 24, 2026 — the props fallback) ------------
@@ -1275,7 +1416,7 @@ def _side_gate(info):
     return "no-usable-lines"
 
 
-def fetch_player_logs(sport, game, max_games=10):
+def _fetch_player_logs_inner(sport, game, max_games=10):
     """Both teams' player logs for OUR game, from Statpad —
     {"away": logs, "home": logs} keyed by OUR sides (a swapped
     match is un-swapped here, exactly as fetch_team_stats
@@ -1307,6 +1448,7 @@ def fetch_player_logs(sport, game, max_games=10):
 
     if not enabled():
         _note_miss("no-key")
+        _note_budget_block("fetch_player_logs")
         gate_line("no-key")
         return None
     league = str(game.get("league") or "").lower()
@@ -1358,3 +1500,20 @@ def fetch_player_logs(sport, game, max_games=10):
         f"away[{side_text(away_info, away_logs)}] "
         f"home[{side_text(home_info, home_logs)}] -> ok")
     return out
+
+
+def fetch_player_logs(sport, game, max_games=10):
+    """The public door (the contract is documented at
+    _fetch_player_logs_inner). The RESERVE GUARD
+    (Dec 25, 2026) wraps it here: the whole crawl runs
+    under the "props-due" reason — every request it makes
+    is authorized and ledgered as props spend — and under
+    the per-crawl cap PROPS_CRAWL_CALL_CAP, so one build
+    for one game can never eat the reserve by pagination.
+    The providers engage this door only for a game that is
+    due in the current props window (upcoming, with real
+    odds lines cached) whose API-Sports build produced
+    nobody — the guard's cap is the second lock on the
+    same door, not a new engagement rule."""
+    with _call_context("props-due", crawl_cap=PROPS_CRAWL_CALL_CAP):
+        return _fetch_player_logs_inner(sport, game, max_games)
