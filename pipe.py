@@ -65,20 +65,41 @@ config-guarded off in apisports.py / statpad.py:
    for the windows) plus the summaries of its last ten
    finals (per-player log entries in the site's label
    vocabulary, the same slot shape the Statpad fallback
-   used). Cached per team for 30 minutes; every fetch is
-   ledgered (kinds "schedule" / "playerlogs"). The pipe
-   also keeps the Edge board's scoring-window cache
-   filled from these results, so the board never needs a
-   vendor form crawl either.
+   used). The pipe also keeps the Edge board's
+   scoring-window cache filled from these results, so the
+   board never needs a vendor form crawl either.
+
+   CUTOVER V2 (Dec 25, 2026) — the crawl's seat moved.
+   In v1 the crawl above ran ON THE REQUEST PATH: a cold
+   page asked team_bundles_for_game(), which crawled both
+   teams (a schedule + up to ten summaries each) before
+   answering, and under Christmas traffic those crawls
+   saturated the single instance and game pages timed out
+   (12:09–12:24; rolled back on the env switch). In v2
+   the crawl runs ONLY on this thread, in bundle_pass:
+   every team with a game inside the horizon gets its
+   bundle built/refreshed in the background and landed in
+   the durable bundle store (pipe_store.pipe_bundles).
+   The serving door (team_bundle / team_bundles_for_game)
+   reads the store and NOTHING else — it never resolves a
+   team, never fetches, never waits. A team whose bundle
+   is not in the store yet answers None and the page
+   serves what it has (stored grid, the other side's
+   form), however thin, inside the 2-second standard.
 
 Cadence + appetite (the ledger makes both auditable):
 scores every 60s for a league with a live game, else every
 300s; team lists at most once per league per day; a warmer
 pass every 600s, at most 12 games, each game's grid
-re-landed at most every 6 hours. The design spec's 200/day
-ESPN cap was written for a dark cross-check adapter; as the
-primary ingest the honest bound is the cadence table
-above, and every pull is on the ledger for anyone to count.
+re-landed at most every 6 hours; a bundle pass every 300s,
+at most 12 teams, each team's bundle re-built at most
+every 30 minutes (v1's on-demand cache TTL, kept as the
+freshness contract — now paid by the background thread
+instead of by a visitor's page load). The design spec's
+200/day ESPN cap was written for a dark cross-check
+adapter; as the primary ingest the honest bound is the
+cadence table above, and every pull is on the ledger for
+anyone to count.
 
 Failure doctrine: nothing in this module raises into a
 caller. Ingest and warm failures are ledger rows and (on
@@ -114,6 +135,11 @@ WARM_MAX_PER_PASS = 12
 LOGS_TTL_S = 1800.0
 LOGS_MAX_GAMES = 10
 SCORING_FRESH_S = 1800.0
+# Cutover v2: the bundle pass (background-only crawl).
+BUNDLE_PASS_S = 300.0
+BUNDLE_FRESH_S = LOGS_TTL_S
+BUNDLE_MAX_PER_PASS = 12
+BUNDLE_HORIZON_S = WARM_HORIZON_S
 
 _providers = {}
 _state_lock = threading.Lock()
@@ -132,8 +158,12 @@ _state = {
     "live_landed_total": 0,
     "live_landed_last_pass": 0,
     "live_done": {},         # event id (str) -> epoch final landed
-    "logs_cache": {},        # (league, espn_id) -> (at, bundle)
     "scoring_poked": {},     # game id -> epoch of last window poke
+    # cutover v2: bundle pass account
+    "last_bundle_pass": 0.0,
+    "bundle_crawled_total": 0,
+    "bundle_crawled_last_pass": 0,
+    "bundle_due_missing": 0,
 }
 
 
@@ -600,19 +630,30 @@ def warmer_pass(now=None):
 # Live game-stats ingest (cutover layer)
 # ------------------------------------------------------------------
 
-def _summary(league, event_id):
+def _summary(league, event_id, cache=None):
     """One summary fetch -> (parsed summary, reason). The
     fetch itself is NOT ledgered here: each caller ledgers
     its own outcome under its own kind (live / playerlogs)
-    with the landing context only it knows."""
+    with the landing context only it knows. `cache`, when
+    given, is a pass-scoped dict (league, event_id) ->
+    (summary, reason): the two teams of one game, and the
+    opponents across a bundle pass, share recent finals, so
+    one pass should pay for each summary once."""
+    if cache is not None:
+        hit = cache.get((league, str(event_id)))
+        if hit is not None:
+            return hit
     payload, err = espn_feed.fetch_json(
         espn_feed.summary_url(league, event_id))
     if payload is None:
-        return None, err
-    parsed = espn_feed.parse_summary(payload, league)
-    if parsed is None:
-        return None, "summary-unreadable"
-    return parsed, None
+        out = (None, err)
+    else:
+        parsed = espn_feed.parse_summary(payload, league)
+        out = (parsed, None) if parsed is not None \
+            else (None, "summary-unreadable")
+    if cache is not None:
+        cache[(league, str(event_id))] = out
+    return out
 
 
 def live_grid_for(league, summary):
@@ -900,24 +941,37 @@ def live_pass(now=None):
 
 
 # ------------------------------------------------------------------
-# Team form + player logs (cutover layer)
+# Team form + player logs (cutover layer; v2: background-warmed)
 # ------------------------------------------------------------------
 
-def team_bundle(league, slate_name, now=None):
-    """One team's pipe bundle — {"results": [(pf, pa), ...]
-    newest first, "logs": {pid: slot}, "finals": [...]} —
-    from its ESPN schedule + the summaries of its last
-    LOGS_MAX_GAMES finals. Slots are the shape the props
-    build has always consumed ({pid, name, position,
-    entries, entry0, line0}; entries newest first, each
-    {"date", "opp", "stats"} in the site's label
-    vocabulary, football entries carrying the summed "TD"
-    the rank formula reads). Cached per team for
-    LOGS_TTL_S — failures are NOT cached, so a later ask
-    retries; an honestly empty team (no finals yet) IS
-    cached, so the crawl is not re-run on every ask.
+def crawl_team_bundle(league, slate_name, now=None,
+                      summary_cache=None):
+    """BACKGROUND ONLY — the bundle crawl. One team's
+    bundle — {"results": [(pf, pa), ...] newest first,
+    "logs": {pid: slot}, "finals": [...]} — from its ESPN
+    schedule + the summaries of its last LOGS_MAX_GAMES
+    finals, landed in the durable bundle store
+    (pipe_store.pipe_bundles) for the serving door to read.
+    Slots are the shape the props build has always consumed
+    ({pid, name, position, entries, entry0, line0}; entries
+    newest first, each {"date", "opp", "stats"} in the
+    site's label vocabulary, football entries carrying the
+    summed "TD" the rank formula reads).
+
+    This is v1's team_bundle with its seat moved: v1 ran
+    this crawl on the request path behind a 30-minute
+    in-process cache, and cold caches under Christmas
+    traffic are what saturated the instance. The ONLY
+    caller now is bundle_pass, on the pipe thread. Never
+    call this from a serving path — that is the v2 law,
+    and the load suite (check_cutover2_load_dec25.py)
+    proves the serving paths make zero upstream calls.
+
     None when the team cannot be resolved or its schedule
-    cannot be fetched. Every fetch is ledgered."""
+    cannot be fetched — failures are NOT stored, so a later
+    pass retries. An honestly empty team (no finals yet)
+    IS stored, so the serving door reads the fact instead
+    of re-asking. Every fetch is ledgered."""
     now = time.time() if now is None else float(now)
     if league not in espn_feed.LEAGUES or not slate_name:
         return None
@@ -929,10 +983,6 @@ def team_bundle(league, slate_name, now=None):
         _log_line("playerlogs", league, "team-unmatched",
                   str(slate_name))
         return None
-    with _state_lock:
-        cached = _state["logs_cache"].get((league, tid))
-    if cached is not None and now - cached[0] < LOGS_TTL_S:
-        return cached[1]
     payload, err = espn_feed.fetch_json(
         espn_feed.schedule_url(league, tid))
     if payload is None:
@@ -950,14 +1000,18 @@ def team_bundle(league, slate_name, now=None):
         pipe_store.log_attempt("playerlogs", league, True, 0,
                                reason="no-finals",
                                detail=str(slate_name), at=now)
+        pipe_store.save_bundle(
+            league, apisports.norm_team_name(slate_name), tid,
+            slate_name, bundle, now)
         with _state_lock:
-            _state["logs_cache"][(league, tid)] = (now, bundle)
+            _state["bundle_crawled_total"] += 1
         return bundle
     team_norm = apisports.norm_team_name(parsed["team_name"])
     slots = {}
     entries_total = 0
     for fin in parsed["finals"][:LOGS_MAX_GAMES]:
-        summary, serr = _summary(league, fin["event_id"])
+        summary, serr = _summary(league, fin["event_id"],
+                                 summary_cache)
         if summary is None:
             pipe_store.log_attempt(
                 "playerlogs", league, False, 0, reason=serr,
@@ -1006,13 +1060,37 @@ def team_bundle(league, slate_name, now=None):
             slot["line0"] = slot["entries"][0]["stats"]
     bundle["logs"] = {pid: s for pid, s in slots.items()
                       if s["entries"]}
+    pipe_store.save_bundle(
+        league, apisports.norm_team_name(slate_name), tid,
+        slate_name, bundle, now)
     with _state_lock:
-        _state["logs_cache"][(league, tid)] = (now, bundle)
+        _state["bundle_crawled_total"] += 1
     if entries_total:
         print(f"[aobe-stats] PIPE playerlogs {league} "
               f"{slate_name}: {entries_total} entries across "
               f"{len(bundle['logs'])} players", flush=True)
     return bundle
+
+
+def team_bundle(league, slate_name, now=None):
+    """The SERVING door for one team's bundle: the stored
+    bundle the background bundle pass built, or None when
+    the pipe has not built one for this team. READ-ONLY by
+    construction — it loads from the durable store and
+    does nothing else: no team resolution, no fetch, no
+    wait, whatever the store's state. (In v1 this function
+    WAS the crawl; the crawl now lives in
+    crawl_team_bundle and runs only on the pipe thread.)
+    `now` is accepted for call-shape compatibility and is
+    unused — staleness is the bundle pass's problem, never
+    the reader's."""
+    if league not in espn_feed.LEAGUES or not slate_name:
+        return None
+    got = pipe_store.load_bundle(
+        league, apisports.norm_team_name(slate_name))
+    if got is None:
+        return None
+    return got[0]
 
 
 def team_bundles_for_game(game, now=None):
@@ -1021,7 +1099,14 @@ def team_bundles_for_game(game, now=None):
     side (the props build then answers the way it answers
     any source that cannot describe the game). One side may
     legitimately come back with empty logs — a team with no
-    finals yet — while the other side's logs stand."""
+    finals yet — while the other side's logs stand.
+
+    V2: both sides are STORE READS (see team_bundle). This
+    door is on the serving path — the props build, the
+    pregame shell and the Edge scoring pass all read
+    through it — and it must never crawl: a side whose
+    bundle the background pass has not landed yet answers
+    None and the caller serves thin."""
     league = (game or {}).get("league")
     if league not in espn_feed.LEAGUES:
         return None
@@ -1030,6 +1115,91 @@ def team_bundles_for_game(game, now=None):
     if away is None and home is None:
         return None
     return {"away": away, "home": home}
+
+
+def _bundle_candidates(now):
+    """(start_ts, league, slate_name) for every team with a
+    live or upcoming game inside the bundle horizon, read
+    off the registered providers' slates — the same
+    enumeration the warmer uses, so bundle coverage tracks
+    grid coverage exactly. Soonest game first; a team on
+    several games appears once, at its soonest."""
+    seen = {}
+    for sport, provider in list(_providers.items()):
+        if sport not in SPORT_LEAGUES:
+            continue
+        games, gseen = [], set()
+        for source in ("todays_games", "upcoming_games"):
+            fn = getattr(provider, source, None)
+            if fn is None:
+                continue
+            try:
+                for g in fn() or []:
+                    if g.get("id") not in gseen:
+                        gseen.add(g.get("id"))
+                        games.append(g)
+            except Exception:
+                continue
+        for g in games:
+            if g.get("status") not in ("upcoming", "live"):
+                continue
+            start = g.get("start_ts")
+            if start is not None and not (
+                    now - 3600.0 <= start
+                    <= now + BUNDLE_HORIZON_S):
+                continue
+            league = g.get("league")
+            if league not in espn_feed.LEAGUES:
+                continue
+            for side in ("away", "home"):
+                name = g.get(side)
+                if not name:
+                    continue
+                key = (league,
+                       apisports.norm_team_name(name))
+                if key not in seen or (
+                        start is not None and (
+                            seen[key][0] is None
+                            or start < seen[key][0])):
+                    seen[key] = (start, league, name)
+    out = sorted(seen.values(),
+                 key=lambda item: (item[0] is None,
+                                   item[0] or 0.0))
+    return out
+
+
+def bundle_pass(now=None):
+    """One bundle-warming sweep (BACKGROUND ONLY — the
+    pipe thread calls this; it is the crawl's only seat).
+    Every candidate team whose stored bundle is missing or
+    older than BUNDLE_FRESH_S is due; the soonest-game
+    BUNDLE_MAX_PER_PASS are crawled, sharing one summary
+    cache so a final two candidate teams played costs one
+    fetch. Returns (crawled, due). The due count is over
+    ALL candidates — health's honest answer to "how many
+    teams' bundles does the pipe still owe"."""
+    now = time.time() if now is None else float(now)
+    candidates = _bundle_candidates(now)
+    due = []
+    for start, league, name in candidates:
+        built = pipe_store.bundle_built_at(
+            league, apisports.norm_team_name(name))
+        if built is None or now - built >= BUNDLE_FRESH_S:
+            due.append((league, name))
+    summary_cache = {}
+    crawled = 0
+    for league, name in due[:BUNDLE_MAX_PER_PASS]:
+        if crawl_team_bundle(league, name, now,
+                             summary_cache) is not None:
+            crawled += 1
+    with _state_lock:
+        _state["last_bundle_pass"] = now
+        _state["bundle_crawled_last_pass"] = crawled
+        _state["bundle_due_missing"] = len(due)
+    if due:
+        print(f"[aobe-stats] PIPE bundles: {crawled} crawled, "
+              f"{len(due)} teams due", flush=True)
+    return crawled, len(due)
 
 
 # ------------------------------------------------------------------
@@ -1047,7 +1217,12 @@ def scoring_pass(now=None):
     finished games is skipped (the board already omits
     games without windows). Poked entries carry the
     cache's own (stamp, window) shape and are refreshed on
-    SCORING_FRESH_S, not on every pass."""
+    SCORING_FRESH_S, not on every pass. (V2: the bundles it
+    reads are store reads — a game whose teams' bundles
+    the bundle pass has not landed yet is skipped this
+    pass and picked up once they land; the window is a
+    30-minute-cadence cache, so the lag is one pass, never
+    a request-path crawl.)"""
     now = time.time() if now is None else float(now)
     for sport, provider in list(_providers.items()):
         if sport not in SPORT_LEAGUES:
@@ -1104,10 +1279,15 @@ def scoring_pass(now=None):
 
 def health_block(now=None):
     """The pipe's section of /admin/health: per-league
-    ingest freshness read from the ledger + store, and the
-    warmer's last-pass account. Report-only in this layer —
-    it changes no surface's state and feeds no overall;
-    the pipe has to earn that, the way the surfaces did."""
+    ingest freshness read from the ledger + store, the
+    warmer's and live pass accounts, and (v2) the `bundles`
+    block — bundle coverage read from the durable store
+    plus the bundle pass's last-pass account. The bundles
+    block is the pre-flip readiness gauge: teams covered,
+    entries held, oldest bundle age, and how many teams
+    the last pass still owed. Report-only — it changes no
+    surface's state and feeds no overall; the pipe has to
+    earn that, the way the surfaces did."""
     now = time.time() if now is None else float(now)
     day = apisports.denver_today().isoformat()
     scores = {}
@@ -1131,9 +1311,24 @@ def health_block(now=None):
             "landed_last_pass": _state["live_landed_last_pass"],
             "finals_landed": len(_state["live_done"]),
         }
-        logs = {"teams_cached": len(_state["logs_cache"])}
+        bundles_state = {
+            "last_pass_age_s": (
+                max(0.0, now - _state["last_bundle_pass"])
+                if _state["last_bundle_pass"] else None),
+            "crawled_total": _state["bundle_crawled_total"],
+            "crawled_last_pass":
+                _state["bundle_crawled_last_pass"],
+            "due_missing": _state["bundle_due_missing"],
+        }
+    bundles = pipe_store.bundle_summary(now)
+    bundles.update(bundles_state)
+    # `logs` is kept for shape compatibility with v1's
+    # block; in v2 its count is the durable store's team
+    # count (the in-process cache it used to measure no
+    # longer exists — the store is the cache).
+    logs = {"teams_cached": bundles["teams"]}
     return {"scores": scores, "warmer": warm, "live": live,
-            "logs": logs,
+            "logs": logs, "bundles": bundles,
             "attempts_24h": sum(
                 s["attempts_24h"] for s in scores.values())}
 
@@ -1170,15 +1365,27 @@ def _cycle(now):
             warmer_pass(now)
         except Exception:
             pass
+    with _state_lock:
+        last_bundle = _state["last_bundle_pass"]
+    if now - last_bundle >= BUNDLE_PASS_S:
+        try:
+            bundle_pass(now)
+        except Exception:
+            pass
 
 
 def _loop():
     # First scores pull lands immediately; the first warm
     # pass waits one cycle so the slate has had its chance
     # to build (the warmer reads through the providers).
+    # The first bundle pass waits only ~30s — bundles are
+    # the props build's whole supply in v2, so coverage
+    # starts landing before the first grid is due.
     with _state_lock:
         _state["last_warm_pass"] = time.time() - WARM_PASS_S \
             + 60.0
+        _state["last_bundle_pass"] = time.time() \
+            - BUNDLE_PASS_S + 30.0
     while True:
         try:
             _cycle(time.time())
@@ -1208,5 +1415,6 @@ def start():
                               name="aobe-pipe")
     thread.start()
     print("[aobe-stats] PIPE started: ESPN ingest + upcoming "
-          "warmer (ledger in pipe_attempts)", flush=True)
+          "warmer + background bundle pass (ledger in "
+          "pipe_attempts, bundles in pipe_bundles)", flush=True)
     return True
