@@ -163,13 +163,24 @@ def api_key():
 
 
 def enabled():
+    # THE CUTOVER (Dec 25, 2026): with the vendor transports
+    # closed (apisports.vendor_calls_enabled() False — the
+    # default), Statpad reports disabled no matter what key
+    # or mode the environment carries, so every provider
+    # branch that asks enabled()/primary_mode() takes the
+    # pipe path. AOBE_VENDOR_CALLS=1 restores the dual-run.
+    if not apisports.vendor_calls_enabled():
+        return False
     return bool(api_key())
 
 
 def primary_mode():
     """True when STATS_PRIMARY names Statpad: the providers
     then ask Statpad first and API-Sports second. Anything
-    else — unset included — is the gap-filler arrangement."""
+    else — unset included — is the gap-filler arrangement.
+    Always False while the cutover's vendor cut is on."""
+    if not apisports.vendor_calls_enabled():
+        return False
     return (os.environ.get("STATS_PRIMARY") or "") \
         .strip().lower() == "statpad"
 
@@ -244,7 +255,13 @@ def reset_for_tests():
 def _get(path, params=None):
     """One paced, keyed GET against the Statpad API. Parsed
     JSON on success; None on ANY failure — no key, transport
-    error, non-200, bad JSON. Never raises."""
+    error, non-200, bad JSON. Never raises. While the
+    cutover's vendor cut is on (the default), this transport
+    refuses before the key is even read: belt and suspenders
+    behind enabled()/primary_mode(), so no present or future
+    caller can reach the Statpad API from the running app."""
+    if not apisports.vendor_calls_enabled():
+        return None
     key = api_key()
     if not key:
         return None
