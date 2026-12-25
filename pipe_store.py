@@ -23,6 +23,20 @@ empty answer is a row here, not an absence. The ledger is
 also the quota book: health reads attempts-per-window from
 it, so the pipe's appetite is a number, not a guess.
 
+`pipe_bundles` — (cutover v2, Dec 25, 2026) one row per
+(league, normalized slate team name): the team's pre-built
+bundle — schedule results for the form windows + per-player
+log slots from its last ten finals — exactly the shape the
+props build and the pregame shell consume. Bundles are
+written ONLY by the pipe thread's background bundle pass
+and read by the serving paths. This table is the fix for
+the v1 cutover failure: v1 crawled a team's schedule + up
+to ten summaries ON THE REQUEST PATH when a page asked,
+and cold caches + Christmas traffic saturated the single
+instance. In v2 the crawl never runs on a request path;
+a page whose team's bundle is not in this table serves
+thin (what it has) instead of waiting on a crawl.
+
 FAILURE DOCTRINE (stats_store's, verbatim in spirit): this
 store is additive cover, never a new way to break. Every
 function swallows its own errors; an unregistered or
@@ -32,6 +46,7 @@ here can raise into a page render, an ingest pass, or the
 health builder.
 """
 
+import json
 import threading
 import time
 
@@ -53,6 +68,30 @@ _ATTEMPTS_SQL = (
     "league TEXT NOT NULL, ok INTEGER NOT NULL, "
     "rows INTEGER NOT NULL DEFAULT 0, "
     "reason TEXT, detail TEXT)")
+
+_BUNDLES_SQL = (
+    "CREATE TABLE IF NOT EXISTS pipe_bundles ("
+    "league TEXT NOT NULL, team_norm TEXT NOT NULL, "
+    "espn_id TEXT, slate_name TEXT, "
+    "payload TEXT NOT NULL, built_at REAL NOT NULL, "
+    "results_n INTEGER NOT NULL DEFAULT 0, "
+    "entries_n INTEGER NOT NULL DEFAULT 0, "
+    "players_n INTEGER NOT NULL DEFAULT 0, "
+    "PRIMARY KEY (league, team_norm))")
+
+_BUNDLE_UPSERT_SQL = (
+    "INSERT INTO pipe_bundles "
+    "(league, team_norm, espn_id, slate_name, payload, "
+    "built_at, results_n, entries_n, players_n) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(league, team_norm) DO UPDATE SET "
+    "espn_id = excluded.espn_id, "
+    "slate_name = excluded.slate_name, "
+    "payload = excluded.payload, "
+    "built_at = excluded.built_at, "
+    "results_n = excluded.results_n, "
+    "entries_n = excluded.entries_n, "
+    "players_n = excluded.players_n")
 
 _UPSERT_SQL = (
     "INSERT INTO pipe_scores "
@@ -112,6 +151,7 @@ def _ensure_tables(conn):
             return
         conn.execute(_SCORES_SQL)
         conn.execute(_ATTEMPTS_SQL)
+        conn.execute(_BUNDLES_SQL)
         conn.commit()
         _ensured["done"] = True
 
@@ -269,6 +309,150 @@ def league_summary(league, day, now=None):
         if row is not None:
             out["last_zero_age_s"] = max(0.0, now - row[0])
             out["last_zero_reason"] = row[1]
+        return out
+    except Exception:
+        return out
+    finally:
+        _close(conn)
+
+
+# ------------------------------------------------------------------
+# Team bundles (cutover v2): written ONLY by the pipe thread's
+# background bundle pass, read by the serving paths. A bundle is
+# the team's pre-built form + player-log package:
+# {"results": [(pf, pa), ...] newest first,
+#  "logs": {pid: slot}, "finals": [...]} — the exact shape
+# pipe.team_bundle built on the request path in v1.
+# ------------------------------------------------------------------
+
+def save_bundle(league, team_norm, espn_id, slate_name,
+                bundle, at):
+    """Land one team's bundle. Returns True when the row
+    landed. The bundle is stored whole (JSON); counts are
+    denormalized onto the row so health can report coverage
+    without parsing payloads. An honestly empty bundle (a
+    team with no finals yet) IS stored — its emptiness is a
+    fact the serving path should read, not re-derive."""
+    if bundle is None or not team_norm:
+        return False
+    try:
+        payload = json.dumps(bundle)
+    except Exception:
+        return False
+    logs = bundle.get("logs") or {}
+    entries_n = sum(len(s.get("entries") or [])
+                    for s in logs.values())
+    conn = None
+    try:
+        conn = _conn()
+        if conn is None:
+            return False
+        _ensure_tables(conn)
+        conn.execute(_BUNDLE_UPSERT_SQL, (
+            str(league), str(team_norm),
+            str(espn_id) if espn_id is not None else None,
+            str(slate_name) if slate_name else None,
+            payload, float(at),
+            len(bundle.get("results") or []),
+            entries_n, len(logs)))
+        conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        _close(conn)
+
+
+def load_bundle(league, team_norm):
+    """One team's stored bundle as (bundle, built_at), or
+    None when the pipe has not built one. The bundle comes
+    back in the crawler's own shape: results are tuples
+    again (JSON stores them as pairs). A corrupt payload
+    answers None — the serving path treats it exactly like
+    a missing bundle and serves thin."""
+    if not team_norm:
+        return None
+    conn = None
+    try:
+        conn = _conn()
+        if conn is None:
+            return None
+        _ensure_tables(conn)
+        row = conn.execute(
+            "SELECT payload, built_at FROM pipe_bundles "
+            "WHERE league = ? AND team_norm = ?",
+            (str(league), str(team_norm))).fetchone()
+        if row is None:
+            return None
+        bundle = json.loads(row[0])
+        if not isinstance(bundle, dict):
+            return None
+        bundle["results"] = [tuple(r) for r in
+                             bundle.get("results") or []]
+        return bundle, float(row[1])
+    except Exception:
+        return None
+    finally:
+        _close(conn)
+
+
+def bundle_built_at(league, team_norm):
+    """When one team's stored bundle was built (epoch), or
+    None. The bundle pass's due check — a metadata read
+    that never parses a payload."""
+    if not team_norm:
+        return None
+    conn = None
+    try:
+        conn = _conn()
+        if conn is None:
+            return None
+        _ensure_tables(conn)
+        row = conn.execute(
+            "SELECT built_at FROM pipe_bundles "
+            "WHERE league = ? AND team_norm = ?",
+            (str(league), str(team_norm))).fetchone()
+        return float(row[0]) if row is not None else None
+    except Exception:
+        return None
+    finally:
+        _close(conn)
+
+
+def bundle_summary(now=None):
+    """Health's read of the bundle book: how many teams the
+    pipe holds bundles for (per league and total), how many
+    player-log entries they carry, and the age of the
+    oldest/newest bundle. Missing facts are None/0, never
+    invented."""
+    now = time.time() if now is None else float(now)
+    out = {"teams": 0, "entries": 0, "players": 0,
+           "oldest_age_s": None, "newest_age_s": None,
+           "by_league": {}}
+    conn = None
+    try:
+        conn = _conn()
+        if conn is None:
+            return out
+        _ensure_tables(conn)
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(entries_n), 0), "
+            "COALESCE(SUM(players_n), 0), MIN(built_at), "
+            "MAX(built_at) FROM pipe_bundles").fetchone()
+        if row is not None:
+            out["teams"] = int(row[0] or 0)
+            out["entries"] = int(row[1] or 0)
+            out["players"] = int(row[2] or 0)
+            if row[3] is not None:
+                out["oldest_age_s"] = max(0.0, now - row[3])
+            if row[4] is not None:
+                out["newest_age_s"] = max(0.0, now - row[4])
+        for league, n, e in conn.execute(
+                "SELECT league, COUNT(*), "
+                "COALESCE(SUM(entries_n), 0) FROM pipe_bundles "
+                "GROUP BY league"):
+            out["by_league"][league] = {
+                "teams": int(n or 0), "entries": int(e or 0)}
         return out
     except Exception:
         return out
