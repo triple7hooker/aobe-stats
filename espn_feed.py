@@ -44,17 +44,48 @@ BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 
 BASE = "https://site.api.espn.com/apis/site/v2/sports"
 
-# league -> (sport family, scoreboard path, groups param).
+# THE LEAGUE REGISTRY (Dec 25, 2026, cutover layer). This
+# table is the ONLY place a league's feed facts live: its
+# sport family (which parser family + label builder serves
+# it), its scoreboard path, its groups param, and its clock
+# shape (period length x regulation periods, for live Pace).
+# pipe.py derives its league/sport maps from this table and
+# nothing else, so a new league is ONE entry here plus a
+# parser family — no surgery anywhere else. A league whose
+# family has no parser yet must not be added: an entry the
+# pipe cannot parse is a silent zero with a name.
+#
 # groups: NCAAF 80 = FBS (the bowls live there); NCAAB 50 =
 # NCAA Division I. Without them the college scoreboards
 # answer a partial "featured" slate — a quiet incompleteness
 # this table exists to prevent.
+#
+# NAMED NEXT LAYER (Randy, Dec 25, 2026 — design for these,
+# do not build them in the cutover; see STAGE.md addendum):
+# soccer (EPL, La Liga, Bundesliga, Serie A, Ligue 1, MLS,
+# Liga MX, UEFA Champions League — needs a soccer parser
+# family), MLB, college baseball (only if the feed carries
+# it), WNBA (basketball family — a registry entry plus a
+# slate-side league the app does not carry yet), UFC (its
+# own family; the scoreboard answers only with the browser
+# UA this module always sends), NASCAR (ESPN's racing
+# endpoints are dead — source unproven; February/Daytona is
+# its proof window; design for it, promise nothing).
 LEAGUES = {
-    "NFL": ("football", "football/nfl", None),
-    "NCAAF": ("football", "football/college-football", "80"),
-    "NBA": ("basketball", "basketball/nba", None),
-    "NCAAB": ("basketball", "basketball/mens-college-basketball",
-              "50"),
+    "NFL": {"family": "football", "path": "football/nfl",
+            "groups": None, "period_minutes": 15.0,
+            "periods": 4},
+    "NCAAF": {"family": "football",
+              "path": "football/college-football",
+              "groups": "80", "period_minutes": 15.0,
+              "periods": 4},
+    "NBA": {"family": "basketball", "path": "basketball/nba",
+            "groups": None, "period_minutes": 12.0,
+            "periods": 4},
+    "NCAAB": {"family": "basketball",
+              "path": "basketball/mens-college-basketball",
+              "groups": "50", "period_minutes": 20.0,
+              "periods": 2},
 }
 
 _STATE_MAP = {"pre": "upcoming", "in": "live", "post": "final"}
@@ -108,22 +139,39 @@ def scoreboard_url(league, day_iso):
     """The day's scoreboard for one league. `day_iso` is the
     Denver slate day (YYYY-MM-DD); ESPN takes it as
     dates=YYYYMMDD."""
-    _sport, path, groups = LEAGUES[league]
-    url = f"{BASE}/{path}/scoreboard?dates=" \
+    entry = LEAGUES[league]
+    url = f"{BASE}/{entry['path']}/scoreboard?dates=" \
           f"{day_iso.replace('-', '')}&limit=300"
-    if groups:
-        url += f"&groups={groups}"
+    if entry["groups"]:
+        url += f"&groups={entry['groups']}"
     return url
 
 
 def teams_url(league):
-    _sport, path, _groups = LEAGUES[league]
-    return f"{BASE}/{path}/teams?limit=400"
+    return f"{BASE}/{LEAGUES[league]['path']}/teams?limit=400"
 
 
 def team_stats_url(league, espn_team_id):
-    _sport, path, _groups = LEAGUES[league]
-    return f"{BASE}/{path}/teams/{espn_team_id}/statistics"
+    return f"{BASE}/{LEAGUES[league]['path']}/teams/" \
+           f"{espn_team_id}/statistics"
+
+
+def summary_url(league, event_id):
+    """One game's summary: header (status + scores), team
+    totals and the full box score. This is the live ingest's
+    payload and the player-log crawl's payload (cutover
+    layer, Dec 25, 2026)."""
+    return f"{BASE}/{LEAGUES[league]['path']}/summary" \
+           f"?event={event_id}"
+
+
+def schedule_url(league, espn_team_id):
+    """One team's season schedule: every event with its
+    result. The pipe reads finals off it for team form
+    (results) and for the player-log crawl (which finals to
+    open summaries for)."""
+    return f"{BASE}/{LEAGUES[league]['path']}/teams/" \
+           f"{espn_team_id}/schedule"
 
 
 def _parse_ts(text):
@@ -323,3 +371,392 @@ def af_flat(stats):
     if giveaways is not None:
         flat["turnovers"] = float(giveaways)
     return flat, float(games)
+
+
+# ---------------------------------------------------------------------------
+# Game summaries + schedules (cutover layer, Dec 25, 2026).
+# The parsers below are proven against summary payloads
+# captured live on Dec 25, 2026 (Spurs@Knicks NBA, Packers@
+# Bears NFL — fixtures/espn_summary_*_live.json) and against
+# the four captured team schedules. Shapes worth knowing:
+#   * team totals live at boxscore.teams[] -> statistics[]
+#     as {name, displayValue} pairs ("20-47" for made-att);
+#   * player lines live at boxscore.players[] -> statistics[]
+#     groups whose `keys` align positionally with each
+#     athlete's `stats` array (basketball: one unnamed group;
+#     football: named groups passing/rushing/receiving/...);
+#   * the header carries status (period + displayClock) and
+#     the competitors' current scores.
+# Player lines are emitted in the SITE'S label vocabulary
+# (apisports.af_player_statline / bb_player_statline keys) so
+# the provider's prop machinery reads them unchanged.
+# ---------------------------------------------------------------------------
+
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul",
+           "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _fnum(value):
+    """A printed stat value -> float, or None. ESPN prints
+    counting stats as plain numbers in displayValue; anything
+    else (a clock, a percentage string with a % sign) is not
+    a counting number and stays None."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _pair(value):
+    """A "made-attempted" (or "made/attempted") printed pair
+    -> (made, attempted) floats, or (None, None)."""
+    if not isinstance(value, str):
+        return None, None
+    for sep in ("-", "/"):
+        if sep in value:
+            left, _s, right = value.partition(sep)
+            made, att = _fnum(left), _fnum(right)
+            if made is not None and att is not None:
+                return made, att
+    return None, None
+
+
+def _elapsed_minutes(status, league):
+    """Game-clock minutes elapsed from a summary/scoreboard
+    status object (period + displayClock = time REMAINING in
+    the period), using the registry's clock shape. Overtime
+    periods count a full period length each — an estimate,
+    used only for the football Pace label, the same spirit as
+    the vendor path's own minutes estimate. None when the
+    status carries no readable clock."""
+    if not isinstance(status, dict):
+        return None
+    entry = LEAGUES.get(league) or {}
+    plen = entry.get("period_minutes")
+    period = status.get("period")
+    clock = status.get("displayClock")
+    if not plen or not isinstance(period, int) or period < 1 \
+            or not isinstance(clock, str) or ":" not in clock:
+        return None
+    try:
+        mm, ss = clock.split(":", 1)
+        remaining = int(mm) + int(ss) / 60.0
+    except (TypeError, ValueError):
+        return None
+    if remaining > plen:
+        return None
+    return (period - 1) * plen + (plen - remaining)
+
+
+def _bb_player_line(keys, stats):
+    """One basketball box-score line -> (site-label stats,
+    minutes, fg-string). Labels are apisports' BB vocabulary:
+    Pts / Reb / Ast / 3PT."""
+    raw = dict(zip(keys or [], stats or []))
+    out = {}
+    for key, label in (("points", "Pts"), ("rebounds", "Reb"),
+                       ("assists", "Ast")):
+        value = _fnum(raw.get(key))
+        if value is not None:
+            out[label] = value
+    made, _att = _pair(raw.get(
+        "threePointFieldGoalsMade-threePointFieldGoalsAttempted"))
+    if made is not None:
+        out["3PT"] = made
+    minutes = _fnum(raw.get("minutes"))
+    fg = raw.get("fieldGoalsMade-fieldGoalsAttempted")
+    return out, minutes, (fg if isinstance(fg, str) else None)
+
+
+_AF_GROUP_LABELS = {
+    "passing": (("passingYards", "Pass Yds"),
+                ("passingTouchdowns", "Pass TD")),
+    "rushing": (("rushingAttempts", "Carries"),
+                ("rushingYards", "Rush Yds"),
+                ("rushingTouchdowns", "Rush TD")),
+    "receiving": (("receptions", "Rec"),
+                  ("receivingYards", "Rec Yds"),
+                  ("receivingTouchdowns", "Rec TD"),
+                  ("receivingTargets", "Targets")),
+}
+
+
+def _af_player_line(group_name, keys, stats, out):
+    """Merge one football box-score group (passing / rushing
+    / receiving) into the athlete's site-label stats dict
+    (apisports' AF vocabulary). Other groups (defense,
+    kicking, returns) carry no labels the site's player
+    lines use and are ignored."""
+    mapping = _AF_GROUP_LABELS.get(group_name or "")
+    if mapping is None:
+        return
+    raw = dict(zip(keys or [], stats or []))
+    if group_name == "passing":
+        cmp_, att = _pair(raw.get("completions/passingAttempts"))
+        if cmp_ is not None:
+            out["Cmp"] = cmp_
+        if att is not None:
+            out["Pass Att"] = att
+    for key, label in mapping:
+        value = _fnum(raw.get(key))
+        if value is not None:
+            out[label] = value
+
+
+def parse_box_players(payload, league):
+    """Summary payload -> {side: [player, ...]} where each
+    player is {pid, name, position, starter, stats, minutes,
+    fg}: stats in the site's label vocabulary (floats),
+    minutes/fg basketball-only (None for football — the
+    payload prints neither there). A player whose line
+    carries NO site-vocabulary stat is dropped: a name with
+    no numbers is not a line. Football athletes carry no
+    position in this payload (verified Dec 25, 2026) —
+    position stays "" rather than being guessed from the
+    group the athlete appears in."""
+    out = {"away": [], "home": []}
+    if not isinstance(payload, dict):
+        return out
+    family = (LEAGUES.get(league) or {}).get("family")
+    box = payload.get("boxscore") or {}
+    for block in box.get("players") or []:
+        if not isinstance(block, dict):
+            continue
+        team = block.get("team") or {}
+        side = None
+        for t in box.get("teams") or []:
+            if (t.get("team") or {}).get("id") == team.get("id"):
+                side = t.get("homeAway")
+                break
+        if side not in out:
+            continue
+        merged = {}
+        order = []
+        for group in block.get("statistics") or []:
+            if not isinstance(group, dict):
+                continue
+            for entry in group.get("athletes") or []:
+                if not isinstance(entry, dict):
+                    continue
+                athlete = entry.get("athlete") or {}
+                pid = athlete.get("id")
+                name = athlete.get("displayName")
+                if pid is None or not name:
+                    continue
+                pid = str(pid)
+                if pid not in merged:
+                    pos = athlete.get("position") or {}
+                    merged[pid] = {
+                        "pid": pid, "name": name,
+                        "position": pos.get("abbreviation")
+                        or "",
+                        "starter": entry.get("starter"),
+                        "stats": {}, "minutes": None,
+                        "fg": None,
+                    }
+                    order.append(pid)
+                player = merged[pid]
+                if family == "basketball":
+                    stats, minutes, fg = _bb_player_line(
+                        group.get("keys"), entry.get("stats"))
+                    player["stats"].update(stats)
+                    if minutes is not None:
+                        player["minutes"] = minutes
+                    if fg is not None:
+                        player["fg"] = fg
+                else:
+                    _af_player_line(group.get("name"),
+                                    group.get("keys"),
+                                    entry.get("stats"),
+                                    player["stats"])
+        for pid in order:
+            player = merged[pid]
+            if player["stats"]:
+                out[side].append(player)
+    return out
+
+
+def parse_summary(payload, league):
+    """Summary payload -> {state, detail, elapsed_minutes,
+    scores, team_names, team_stats, players} or None when
+    the payload has no readable header competition. state
+    is the pipe vocabulary (upcoming/live/final) or None;
+    team_stats are the raw {espn_name: displayValue} maps
+    per side (the family helpers below turn them into label
+    inputs); players is parse_box_players' output."""
+    if not isinstance(payload, dict):
+        return None
+    header = payload.get("header") or {}
+    comps = header.get("competitions") or []
+    if not comps or not isinstance(comps[0], dict):
+        return None
+    comp = comps[0]
+    status = comp.get("status") or {}
+    state = _STATE_MAP.get(
+        ((status.get("type") or {}).get("state") or ""))
+    detail = ((status.get("type") or {}).get("detail")
+              or (status.get("type") or {}).get("shortDetail")
+              or "")
+    scores, names = {}, {}
+    for c in comp.get("competitors") or []:
+        if not isinstance(c, dict):
+            continue
+        side = c.get("homeAway")
+        if side not in ("away", "home"):
+            continue
+        scores[side] = _score(c.get("score"))
+        names[side] = (c.get("team") or {}).get("displayName") \
+            or ""
+    team_stats = {}
+    box = payload.get("boxscore") or {}
+    for t in box.get("teams") or []:
+        if not isinstance(t, dict):
+            continue
+        side = t.get("homeAway")
+        if side not in ("away", "home"):
+            continue
+        stats = {}
+        for s in t.get("statistics") or []:
+            if isinstance(s, dict) and s.get("name"):
+                stats[s["name"]] = s.get("displayValue")
+        team_stats[side] = stats
+        if side not in names or not names[side]:
+            names[side] = (t.get("team") or {}).get(
+                "displayName") or ""
+    return {
+        "state": state, "detail": detail,
+        "elapsed_minutes": _elapsed_minutes(status, league),
+        "scores": scores, "team_names": names,
+        "team_stats": team_stats,
+        "players": parse_box_players(payload, league),
+    }
+
+
+def af_summary_flat(stats):
+    """One side's summary team totals ({espn_name:
+    displayValue}) -> the flat vocabulary af_team_labels
+    reads in game mode (games=None): total_yards,
+    total_offensive_plays, third_down_conversions /
+    third_down_attempts, turnovers. None when the side has
+    no yardage line at all. Red Zone stays absent, exactly
+    as in af_flat: the summary's redZoneAttempts pair does
+    not say which number is scores and which is attempts,
+    and the label will not be guessed at."""
+    if not stats:
+        return None
+    total = _fnum(stats.get("totalYards"))
+    if total is None:
+        return None
+    flat = {"total_yards": total}
+    plays = _fnum(stats.get("totalOffensivePlays"))
+    if plays is not None:
+        flat["total_offensive_plays"] = plays
+    convs, atts = _pair(stats.get("thirdDownEff"))
+    if convs is not None and atts:
+        flat["third_down_conversions"] = convs
+        flat["third_down_attempts"] = atts
+    turnovers = _fnum(stats.get("turnovers"))
+    if turnovers is not None:
+        flat["turnovers"] = turnovers
+    return flat
+
+
+def bb_summary_inputs(stats, points):
+    """One side's summary team totals + the side's score ->
+    the counting-input dict bb_labels_pair consumes, or
+    None when a required input is missing. Points come from
+    the header score (the payload's own total); when the
+    header has none, they are summed from the shooting
+    splits — arithmetic on printed numbers, not invention."""
+    if not stats:
+        return None
+    fgm, fga = _pair(stats.get(
+        "fieldGoalsMade-fieldGoalsAttempted"))
+    ftm, fta = _pair(stats.get(
+        "freeThrowsMade-freeThrowsAttempted"))
+    tpm, _tpa = _pair(stats.get(
+        "threePointFieldGoalsMade-threePointFieldGoalsAttempted"))
+    tov = _fnum(stats.get("totalTurnovers"))
+    if tov is None:
+        tov = _fnum(stats.get("turnovers"))
+    oreb = _fnum(stats.get("offensiveRebounds"))
+    dreb = _fnum(stats.get("defensiveRebounds"))
+    if None in (fgm, fga, fta, tov, oreb, dreb, tpm):
+        return None
+    if points is None:
+        if ftm is None:
+            return None
+        points = 2.0 * (fgm - tpm) + 3.0 * tpm + ftm
+    return {"fgm": fgm, "fga": fga, "fta": fta, "tov": tov,
+            "oreb": oreb, "dreb": dreb, "tpm": tpm,
+            "pts": float(points)}
+
+
+def parse_schedule(payload, team_id):
+    """Schedule payload for ONE team -> {team_name,
+    team_abbr, results, finals}: results are (points_for,
+    points_against) per finished game, NEWEST FIRST (the
+    shape provider.team_windows consumes); finals are the
+    same games with their identity — {event_id, date,
+    date_label, pf, pa, opp_name, opp_abbr, home} — the
+    player-log crawl opens summaries for these. A game
+    whose scores are not printed yet is not a result and
+    appears in neither list."""
+    out = {"team_name": "", "team_abbr": "", "results": [],
+           "finals": []}
+    if not isinstance(payload, dict):
+        return out
+    team = payload.get("team") or {}
+    out["team_name"] = team.get("displayName") or ""
+    out["team_abbr"] = team.get("abbreviation") or ""
+    wanted = str(team_id)
+    events = [e for e in (payload.get("events") or [])
+              if isinstance(e, dict)]
+    for ev in reversed(events):
+        comps = ev.get("competitions") or []
+        if not comps or not isinstance(comps[0], dict):
+            continue
+        comp = comps[0]
+        state = ((comp.get("status") or {}).get("type")
+                 or {}).get("state")
+        if state != "post":
+            continue
+        ours = theirs = None
+        for c in comp.get("competitors") or []:
+            if not isinstance(c, dict):
+                continue
+            score = c.get("score")
+            if isinstance(score, dict):
+                score = score.get("value")
+                if score is None:
+                    score = c["score"].get("displayValue")
+            value = _score(score)
+            if str((c.get("team") or {}).get("id")) == wanted:
+                ours = (c, value)
+            else:
+                theirs = (c, value)
+        if ours is None or theirs is None \
+                or ours[1] is None or theirs[1] is None:
+            continue
+        pf, pa = ours[1], theirs[1]
+        out["results"].append((pf, pa))
+        ts = _parse_ts(ev.get("date"))
+        label = ""
+        if ts is not None:
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+            label = f"{_MONTHS[dt.month - 1]} {dt.day}"
+        opp = theirs[0].get("team") or {}
+        out["finals"].append({
+            "event_id": str(ev.get("id") or ""),
+            "date": ev.get("date") or "",
+            "date_label": label, "pf": pf, "pa": pa,
+            "opp_name": opp.get("displayName") or "",
+            "opp_abbr": opp.get("abbreviation") or "",
+            "home": ours[0].get("homeAway") == "home",
+        })
+    out["finals"] = [f for f in out["finals"] if f["event_id"]]
+    return out
