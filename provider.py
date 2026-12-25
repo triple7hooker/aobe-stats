@@ -2203,12 +2203,43 @@ class RealProviderMixin:
                   flush=True)
             built = None
         if built is None:
+            # AOBE Live Sports pipe (Dec 25, 2026): total vendor
+            # failure no longer has to mean an empty board. Our
+            # own pipe ingests the day's slate + scores into the
+            # durable pipe store on its own cadence; when it
+            # holds real rows for today, they serve as the slate
+            # — real games, real scores, landed by us — with NO
+            # vendor meta behind them, so every vendor-bound
+            # layer treats them as complete as they are (the
+            # _enrich no-meta rule) and their grids stay
+            # honestly empty until the vendor returns. The pipe
+            # answers only rows it actually stored; an empty
+            # store falls through to the empty slate below,
+            # exactly as before. The fixture merge / persist
+            # steps of the success path are deliberately NOT
+            # run for a pipe slate: pipe identities never enter
+            # the vendor-keyed fixture store.
+            pipe_built = None
+            try:
+                import pipe as _pipe_mod
+                pipe_built = _pipe_mod.fallback_slate(self)
+            except Exception:
+                pipe_built = None
+            if pipe_built is not None:
+                old_slate = self._slate
+                self._slate, self._meta = pipe_built
+                try:
+                    self._carry_enrichment(old_slate)
+                except Exception:
+                    pass
+                for g in self._slate:
+                    self._apply_snapshots(g)
             # Total fetch failure: serve an EMPTY slate, never the
             # mock games. Fake games on a stats-for-bettors site are
             # worse than no games (Randy's rule, Dec 11, 2026 — a
             # mock Phoenix @ Denver game sat "LIVE" for a day).
             # AOBE_ALLOW_MOCK=1 (local tests only) restores fixtures.
-            if _allow_mock():
+            elif _allow_mock():
                 self._slate, self._meta = list(self._mock_games), {}
             else:
                 self._slate, self._meta = [], {}
@@ -2237,6 +2268,21 @@ class RealProviderMixin:
                 pass
             for g in self._slate:
                 self._apply_snapshots(g)
+            # AOBE Live Sports pipe (Dec 25, 2026): the pipe
+            # polls scores on a shorter cadence than this
+            # slate rebuilds, so a fresher pipe row wins for
+            # status/scores — never regressing a final, never
+            # touching stats or lines, matched on both team
+            # names or not at all. The vendor stays the
+            # identity source and the fallback; the pipe only
+            # freshens what it provably stored. Any surprise
+            # in the pipe leaves the vendor slate exactly as
+            # built.
+            try:
+                import pipe as _pipe_mod
+                _pipe_mod.overlay_slate(self)
+            except Exception:
+                pass
             # Tonight board: today's upcoming games join the
             # durable fixtures the moment a slate build lands
             # them, and the throttled crawl behind keeps tomorrow's
