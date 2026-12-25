@@ -2121,6 +2121,17 @@ def _surface_health(now=None):
     # failure could not name its own cause from outside;
     # this block closes that. Read-only, defensive: any
     # surprise leaves health exactly as it was.
+    #
+    # THE CUTOVER (Dec 25, 2026): the statpad block above is
+    # replaced by the supply block below. The vendors are
+    # out of the serving path — their transports are
+    # config-guarded off in apisports.py / statpad.py — and
+    # health now says so in the open: the pipe is the
+    # supply, and the vendor lines report their inert state
+    # (enabled False, primary False, calls frozen at
+    # whatever the process made before the cut). The detail
+    # fields stay readable for the rollback case
+    # (AOBE_VENDOR_CALLS=1), when they go live again.
     try:
         import sys as _sys
         _pmod = _sys.modules.get("provider")
@@ -2139,14 +2150,24 @@ def _surface_health(now=None):
             }
         except Exception:
             pass
+    try:
+        import apisports as _asmod
+        health["supply"] = {
+            "source": "espn-pipe",
+            "vendor_calls_enabled": _asmod.vendor_calls_enabled(),
+            "apisports": ("live" if _asmod.vendor_calls_enabled()
+                          else "inert"),
+            "statpad": ("live" if _asmod.vendor_calls_enabled()
+                        else "inert"),
+        }
+    except Exception:
+        pass
     # AOBE Live Sports pipe (Dec 25, 2026): the pipe reports
     # itself the same way — per-league ingest freshness read
     # from its own ledger and store, plus the warmer's
-    # last-pass account (landed / still due). Report-only in
-    # this layer: the block feeds no surface state and no
-    # overall, so a pipe outage can never cry wolf over
-    # surfaces the vendor is still serving — and a vendor
-    # outage the pipe is covering is visible right here.
+    # last-pass account (landed / still due). Since the
+    # cutover the pipe IS the supply: this block is the
+    # first place to look when a surface degrades.
     # Read-only, defensive: any surprise leaves health
     # exactly as it was.
     try:
