@@ -822,6 +822,23 @@ import stats_store as _stats_store
 
 _stats_store.register(_db)
 
+# AOBE Live Sports pipe (Dec 25, 2026): our own supply layer.
+# pipe_store.py keeps the pipe's slate/scores rows and its
+# attempt ledger in this same durable database (registered
+# with the same _db() factory, the same pattern as the two
+# stores above); pipe.py runs the ESPN ingest + the upcoming
+# warmer on its own thread (started with the keeper, under
+# the keeper's gates) and serves the scores overlay /
+# fallback the providers call. Until registered, every pipe
+# store call is a no-op — the pre-pipe behavior.
+import pipe_store as _pipe_store
+
+_pipe_store.register(_db)
+
+import pipe as _pipe
+
+_pipe.register_providers(provider.providers)
+
 
 @app.route("/admin/stats")
 def admin_stats():
@@ -2122,6 +2139,20 @@ def _surface_health(now=None):
             }
         except Exception:
             pass
+    # AOBE Live Sports pipe (Dec 25, 2026): the pipe reports
+    # itself the same way — per-league ingest freshness read
+    # from its own ledger and store, plus the warmer's
+    # last-pass account (landed / still due). Report-only in
+    # this layer: the block feeds no surface state and no
+    # overall, so a pipe outage can never cry wolf over
+    # surfaces the vendor is still serving — and a vendor
+    # outage the pipe is covering is visible right here.
+    # Read-only, defensive: any surprise leaves health
+    # exactly as it was.
+    try:
+        health["pipe"] = _pipe.health_block(now)
+    except Exception:
+        pass
     _safeguard_log(health, now)
     return health
 
@@ -8842,6 +8873,16 @@ def _start_keeper():
         _keeper_thread = thread
     thread.start()
     _start_warmup()
+    # AOBE Live Sports pipe (Dec 25, 2026): the pipe thread
+    # starts beside the keeper, under the same serving gates
+    # (pipe.start checks them itself, plus its own kill
+    # switch). It is ingest-only — no request path ever waits
+    # on it — so a pipe failure can make our data older,
+    # never the site slower.
+    try:
+        _pipe.start()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
