@@ -127,6 +127,25 @@ for _lg, _sp in LEAGUE_SPORT.items():
 
 SCORES_LIVE_S = 60.0
 SCORES_IDLE_S = 300.0
+# Finals reconciliation window (Dec 26, 2026): a final's ONE
+# landing used to be consumed at the first moment the
+# scoreboard said "final" — fetched from a summary whose
+# totals ESPN had not finished reconciling, poked onto a
+# slate dict still labeled "live" (so the landing clocks
+# stamped the live class, never finals), and then discarded
+# by the status-change rebuild in favor of the store row.
+# Nothing ever landed again (live_done), so the finals
+# surface served the flip-moment snapshot all day and read
+# degraded forever beside a finals landing clock that had
+# never ticked. A final now re-lands on the recheck cadence
+# inside this window after its first final landing — each
+# re-landing lands on the final-status slate dict, stamps
+# the finals clocks, and lets ESPN's reconciled totals
+# replace the flip-moment ones — then it is done for good:
+# a final's numbers cannot change after that, and no call
+# is spent re-buying them.
+FINAL_RECHECK_S = 1800.0
+FINAL_RECHECK_EVERY_S = 300.0
 OVERLAY_MAX_AGE_S = 900.0
 WARM_PASS_S = 600.0
 WARM_FRESH_S = 6 * 3600.0
@@ -158,6 +177,10 @@ _state = {
     "live_landed_total": 0,
     "live_landed_last_pass": 0,
     "live_done": {},         # event id (str) -> epoch final landed
+    "final_since": {},       # event id (str) -> epoch of the FIRST
+    #                          final landing (the reconciliation
+    #                          window is measured from here, so
+    #                          re-landings cannot extend it)
     "scoring_poked": {},     # game id -> epoch of last window poke
     # cutover v2: bundle pass account
     "last_bundle_pass": 0.0,
@@ -831,7 +854,16 @@ def _poke_live(provider, game, grid, players, is_final, now):
     game["stats_source"] = "espn-pipe-live"
     if players:
         game["live_players"] = players
-    status = game.get("status") or "live"
+    # Dec 26, 2026: the clocks take the LANDING's class, not
+    # the dict's current label. The final landing is poked
+    # within the same pipe cycle that ingested the flip —
+    # the slate dict it finds is routinely still labeled
+    # "live" (the rebuild that relabels it is TTL/request
+    # driven and always lags the ingest) — so keying the
+    # stamp off the dict stamped the live class and the
+    # finals clock never ticked, all day, for every final.
+    status = "final" if is_final else \
+        (game.get("status") or "live")
     try:
         provider._stats_ok_at[status] = now
         provider._page_stats_ok_at[status] = now
@@ -896,16 +928,24 @@ def land_live_game(league, row, now=None):
         _state["live_landed_total"] += 1
         if is_final:
             _state["live_done"][event_id] = now
+            # The reconciliation window opens at the FIRST
+            # final landing and is never extended by the
+            # re-landings it allows (see FINAL_RECHECK_S).
+            _state["final_since"].setdefault(event_id, now)
     return True
 
 
 def live_pass(now=None):
     """One live-ingest sweep: every game the pipe store
     shows live gets its grid refreshed from its summary,
-    and every game that has flipped final gets its one
-    final landing (retried on later passes until it lands,
-    then marked done). Yesterday's rows are checked too —
-    a late game can cross Denver midnight still live.
+    and every game that has flipped final gets its final
+    landing — retried on later passes until it lands, then
+    re-landed on the FINAL_RECHECK_EVERY_S cadence inside
+    the FINAL_RECHECK_S reconciliation window so the
+    flip-moment snapshot is replaced by the feed's settled
+    totals and the landing reaches the final-status slate
+    dict (see the constants). Yesterday's rows are checked
+    too — a late game can cross Denver midnight still live.
     Returns the number of grids landed this pass."""
     now = time.time() if now is None else float(now)
     today = apisports.denver_today()
@@ -927,8 +967,21 @@ def live_pass(now=None):
                         landed += 1
                 elif status == "final":
                     with _state_lock:
-                        done = event_id in _state["live_done"]
-                    if not done and land_live_game(
+                        first = _state["final_since"].get(
+                            event_id)
+                        last = _state["live_done"].get(
+                            event_id)
+                    # Never landed: due (a failure retries on
+                    # the next pass, exactly as before).
+                    # Landed: due again only inside the
+                    # reconciliation window and only on the
+                    # recheck cadence. Past the window the
+                    # numbers cannot change — done for good.
+                    due = first is None or (
+                        now - first < FINAL_RECHECK_S and
+                        (last is None or
+                         now - last >= FINAL_RECHECK_EVERY_S))
+                    if due and land_live_game(
                             league, row, now):
                         landed += 1
     with _state_lock:
