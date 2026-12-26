@@ -2044,6 +2044,22 @@ def _gather_health_signals(now=None):
             supply = {}
         if supply.get("newest_prop_build_age_s") is not None:
             board_ages.append(supply["newest_prop_build_age_s"])
+    # Dec 26, 2026 (cutover completion): the ages above come
+    # only from vendor clients, so with vendor calls off the
+    # scores surface could never read ok again — no vendor
+    # /games success is ever stamped while the pipe lands
+    # fresh slates underneath. The pipe's own per-league
+    # score landings count toward the same signal: the
+    # freshest league ingest is the slate's last-ok age.
+    try:
+        import pipe as _pipe_mod
+        _pipe_scores = (_pipe_mod.health_block(now).get(
+            "scores") or {}).values()
+        for _lg in _pipe_scores:
+            if _lg.get("last_ok_age_s") is not None:
+                games_ok_ages.append(_lg["last_ok_age_s"])
+    except Exception:
+        pass
     signals["scores"]["games_last_ok_age_s"] = _min_age(games_ok_ages)
     signals["scores"]["games_breaker_open"] = games_breaker
     snap = _board_snap_age("games")
