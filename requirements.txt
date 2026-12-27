@@ -1,0 +1,5 @@
+flask>=3.0
+libsql
+blinker
+pywebpush>=2.0
+cryptography>=42
