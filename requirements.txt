@@ -4,3 +4,7 @@ gspread==6.1.2
 google-auth==2.36.0
 google-auth-oauthlib==1.2.1
 gunicorn>=21.2
+libsql
+blinker
+pywebpush>=2.0
+cryptography>=42
