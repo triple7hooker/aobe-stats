@@ -146,6 +146,14 @@ SCORES_IDLE_S = 300.0
 # is spent re-buying them.
 FINAL_RECHECK_S = 1800.0
 FINAL_RECHECK_EVERY_S = 300.0
+# Settled (Dec 28, 2026): a final is settled when its window
+# has closed AND its landings demonstrably flowed through the
+# window — the last landing no more than one recheck cadence
+# short of the window's end. A final whose landings stalled
+# early (feed died mid-window) never settles: its stored row
+# may still be the flip-moment snapshot, and it stays under
+# the store stamp where the safeguard can see it.
+SETTLED_MIN_FLOW_S = FINAL_RECHECK_S - FINAL_RECHECK_EVERY_S
 # Hardening (Dec 26, 2026, after the e2aae8f rollback): the
 # re-landings above are the only NEW recurring work the
 # finals fix adds, so they carry a hard per-pass budget.
@@ -898,6 +906,55 @@ def _poke_live(provider, game, grid, players, is_final, now):
         pass
 
 
+def present_settled_game(league, row):
+    """Present one settled final's stored landing on its
+    slate dict (Dec 28, 2026). A settled final — window
+    closed, landings flowed through it (live_pass checks
+    before calling) — holds numbers that cannot change, and
+    the durable store's row IS its landing. But a slate
+    rebuild or a store serve can stamp the dict as
+    saved-numbers cover (stats_from_store), which is the
+    drought label; left alone it sits there forever, aging,
+    because nothing ever lands the game again — the finals
+    surface read degraded all day on Dec 28 while every
+    number on it was final and correct. Presenting the row
+    unmarked spends no ESPN call and stamps no landing
+    clock — no landing is claimed; the dict simply carries
+    the landing it already had, the way _poke_live left it.
+    Returns True when the dict was (re)presented."""
+    sport = LEAGUE_SPORT.get(league)
+    if sport is None:
+        return False
+    event_id = str(row.get("vendor_game_id") or "")
+    if not event_id.isdigit():
+        return False
+    gid = int(event_id)
+    provider = _providers.get(sport)
+    if provider is None:
+        return False
+    try:
+        game = next((x for x in (provider._slate or [])
+                     if x.get("id") == gid), None)
+    except Exception:
+        game = None
+    if game is None:
+        return False
+    if (game.get("stats") or {}).get("away") and \
+            not game.get("stats_from_store"):
+        return False  # already presenting its landing
+    stored = stats_store.load(sport, gid)
+    if not stored:
+        return False
+    payload, _landed_at, is_final = stored
+    if not is_final or not (payload or {}).get("away"):
+        return False
+    game["stats"] = payload
+    game["stats_from_store"] = None
+    game["stats_stale_age"] = None
+    game["stats_source"] = "espn-pipe-live"
+    return True
+
+
 def land_live_game(league, row, now=None):
     """Land one live (or just-final) game's grid + player
     lines from its ESPN summary. Returns True when a grid
@@ -1012,6 +1069,20 @@ def live_pass(now=None):
                         # lands a bounded number of these,
                         # oldest window first (below).
                         reland.append((first, league, row))
+                    elif (now - first >= FINAL_RECHECK_S and
+                          last is not None and
+                          last - first >= SETTLED_MIN_FLOW_S):
+                        # Settled (Dec 28, 2026): the window
+                        # has closed with landings flowing
+                        # through it, so the stored row is
+                        # the final's settled landing. If a
+                        # rebuild or a store serve has stamped
+                        # the slate dict as saved-numbers
+                        # cover, present the landing as what
+                        # it is. A final whose landings
+                        # stalled early never reaches this
+                        # branch — it stays stamped, visible.
+                        present_settled_game(league, row)
                     # Past the window the numbers cannot
                     # change — done for good.
     # The budgeted re-landings: oldest window first, so a
@@ -1456,7 +1527,24 @@ def _cycle(now):
     with _state_lock:
         any_live = any(_state["league_live"].values())
         last_live = _state["last_live_pass"]
-    if any_live and now - last_live >= SCORES_LIVE_S:
+        # Finals stewardship (Dec 28, 2026): the live pass is
+        # also the finals pass — it services the reconciliation
+        # windows and presents settled finals. Gating it on
+        # live games alone truncated the window of the day's
+        # last flip (nothing live left to keep the pass
+        # running, so its remaining re-landings never ran) and
+        # left settled finals under their store stamps
+        # overnight. Open windows run on the live cadence;
+        # settled stewardship on the idle cadence — the pass
+        # itself is the same bounded sweep the warmer and
+        # bundle passes already run at those cadences.
+        window_open = any(
+            now - t < FINAL_RECHECK_S
+            for t in _state["final_since"].values())
+        stewarding = bool(_state["final_since"])
+    if ((any_live or window_open)
+            and now - last_live >= SCORES_LIVE_S) or \
+            (stewarding and now - last_live >= SCORES_IDLE_S):
         try:
             live_pass(now)
         except Exception:
