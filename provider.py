@@ -3162,10 +3162,23 @@ class RealProviderMixin:
             # games reach here too in tests; the store simply
             # has no row for them and the dict stands as-is,
             # exactly the old behavior.)
-            row = self._stats_store_get(g["id"])
-            if row is not None:
-                self._serve_stats_from_store(g, row,
-                                             time.time())
+            #
+            # Dec 28, 2026: the serve is for a dict that
+            # arrived BARE. A dict already carrying the pipe's
+            # landing keeps it — this branch used to re-serve
+            # the store row unconditionally, so every page view
+            # re-stamped a poked grid as saved-numbers cover
+            # at the age of its last landing: live grids
+            # flickered "saved" between pipe passes, and a
+            # settled final — which never lands again — was
+            # re-stamped forever, holding the finals surface
+            # at degraded all day. The bare-dict guard is the
+            # same one the Dec 25 last-word block below uses.
+            if not (g.get("stats") or {}).get("away"):
+                row = self._stats_store_get(g["id"])
+                if row is not None:
+                    self._serve_stats_from_store(g, row,
+                                                 time.time())
             return
         now = time.time()
         marks = self._enrich_at.setdefault(g["id"], {})
