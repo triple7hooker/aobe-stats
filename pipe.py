@@ -7,8 +7,10 @@ zero presence on any request path:
 
 1. SCORES/SLATE INGEST. On a short cadence the pipe pulls
    the day's slate + live scores for NFL, NCAAF, NBA and
-   NCAAB from the ESPN public feed (espn_feed.py) into the
-   durable pipe store (pipe_store.py). Every attempt —
+   NCAAB from the ESPN public feed (espn_feed.py) — and,
+   since Dec 29, 2026, the NHL from the NHL's own public
+   feed (nhl_feed.py), scores only — into the durable
+   pipe store (pipe_store.py). Every attempt —
    landed, empty, or failed — writes a row in the attempt
    ledger with its outcome and, for a zero, its reason.
    There are no silent zeros.
@@ -113,14 +115,25 @@ import time
 
 import apisports
 import espn_feed
+import nhl_feed
 import pipe_store
 import stats_store
 
+# The scores registry: every league the pipe INGESTS
+# scores for — the ESPN leagues plus the NHL, which runs
+# on its own feed (nhl_feed.py, Dec 29, 2026). The grid /
+# bundle / live-landing layers below keep keying on
+# espn_feed.LEAGUES alone: their builders speak football
+# and basketball, and their `league in espn_feed.LEAGUES`
+# checks are the fence that keeps a scores-only league
+# out of machinery that cannot describe it yet.
+SCORES_LEAGUES = {**espn_feed.LEAGUES, **nhl_feed.LEAGUES}
+
 # league -> the provider sport that owns it, derived from
-# the espn_feed registry's family field (the registry is
-# the single source; see espn_feed.LEAGUES).
+# the registries' family fields (the registries are the
+# single source; see espn_feed.LEAGUES / nhl_feed.LEAGUES).
 LEAGUE_SPORT = {lg: spec["family"]
-                for lg, spec in espn_feed.LEAGUES.items()}
+                for lg, spec in SCORES_LEAGUES.items()}
 SPORT_LEAGUES = {}
 for _lg, _sp in LEAGUE_SPORT.items():
     SPORT_LEAGUES.setdefault(_sp, []).append(_lg)
@@ -257,14 +270,25 @@ def ingest_scores(league, day=None, now=None):
     displace an earlier pull's rows)."""
     now = time.time() if now is None else float(now)
     day = day or apisports.denver_today().isoformat()
-    payload, err = espn_feed.fetch_json(
-        espn_feed.scoreboard_url(league, day))
+    # The league's own adapter serves the pull: ESPN
+    # leagues from espn_feed, the NHL from nhl_feed (its
+    # own official feed). Both adapters share the transport
+    # and the row shape, so everything below this dispatch
+    # is league-blind.
+    feed = nhl_feed if league in nhl_feed.LEAGUES \
+        else espn_feed
+    payload, err = feed.fetch_json(
+        feed.scoreboard_url(league, day))
     if payload is None:
         pipe_store.log_attempt("scores", league, False, 0,
                                reason=err, at=now)
         _log_line("scores", league, err)
         return {"ok": False, "rows": 0, "reason": err}
-    rows = espn_feed.parse_scoreboard(payload, league)
+    if feed is nhl_feed:
+        rows = feed.parse_scoreboard(
+            payload, league, nhl_feed.team_names(day, now))
+    else:
+        rows = feed.parse_scoreboard(payload, league)
     if not rows:
         pipe_store.log_attempt("scores", league, True, 0,
                                reason="no-events", at=now)
@@ -1465,7 +1489,7 @@ def health_block(now=None):
     now = time.time() if now is None else float(now)
     day = apisports.denver_today().isoformat()
     scores = {}
-    for league in espn_feed.LEAGUES:
+    for league in SCORES_LEAGUES:
         scores[league] = pipe_store.league_summary(
             league, day, now)
     with _state_lock:
@@ -1512,7 +1536,7 @@ def health_block(now=None):
 # ------------------------------------------------------------------
 
 def _cycle(now):
-    for league in espn_feed.LEAGUES:
+    for league in SCORES_LEAGUES:
         with _state_lock:
             last = _state["last_attempt"].get(league, 0.0)
             live = _state["league_live"].get(league, False)
