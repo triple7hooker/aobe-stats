@@ -18,8 +18,11 @@ How it works:
   real data through apisports.py — HTTP client, TTL cache, daily
   budget guard, odds snapshots, and the response mappers — and fall
   back to the mock slate per league whenever a call fails, so the
-  prototype never breaks. Hockey, soccer, and baseball stay on mock
-  until their own API-Sports plans are added (one plan per family).
+  prototype never breaks. Hockey runs on the pipe's own NHL feed
+  since Dec 29, 2026 (nhl_feed.py — scores only; its provider's
+  slate is the pipe fallback, like the launch families' while
+  their vendor calls are guarded off). Soccer and baseball stay
+  on mock until their own plans are added (one plan per family).
 
 Normalized game dict (what app.py consumes):
     id, league, sport ("football" | "basketball" | "hockey" |
@@ -6381,9 +6384,24 @@ class MMAProvider:
             return empty
 
 
-class HockeyProvider(SportProvider):
+class HockeyProvider(RealProviderMixin, SportProvider):
     sport = "hockey"
-    api_base = "https://v1.hockey.api-sports.io"  # API-Hockey
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_real()
+
+    def _fetch_slate(self, date_iso=None):
+        # No vendor feed for hockey (Dec 29, 2026): the
+        # pipe's NHL ingest (nhl_feed.py, the NHL's own
+        # public feed) is this family's only source, so the
+        # vendor build answers None on purpose and the slate
+        # build takes the pipe fallback — the same seat the
+        # launch families occupy while their vendor calls
+        # are guarded off. An empty pipe store falls through
+        # to the empty slate, exactly as theirs does: real
+        # rows or an honest empty board, never mock games.
+        return None
 
 
 class SoccerProvider(SportProvider):
