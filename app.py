@@ -2002,7 +2002,12 @@ def _gather_health_signals(now=None):
     }
     for key, status in (("live", "live"), ("finals", "final"),
                         ("upcoming", "upcoming")):
-        cls = [g for g in games if g.get("status") == status]
+        # The game-stats classes measure the leagues the
+        # stats layers serve (STATS_LEAGUES) — a scores-only
+        # league's games carry no grids by design today and
+        # must not count as missing stats here.
+        cls = [g for g in games if g.get("status") == status
+               and g.get("league") in STATS_LEAGUES]
         signals[key] = {
             "games": len(cls),
             "with_stats": sum(1 for g in cls if _has_stats(g)),
@@ -2149,7 +2154,11 @@ def _gather_health_signals(now=None):
         "cache_age_s": (now - at) if rows else None,
         "snapshot_entries": snap[1] if snap else 0,
         "snapshot_age_s": snap[0] if snap else None,
-        "slate_games": len(games),
+        # The Edge board prices only the stats leagues'
+        # games; a slate of scores-only games is "no games
+        # on the slate" to this surface, not an empty board.
+        "slate_games": len([g for g in games
+                            if g.get("league") in STATS_LEAGUES]),
     }
     return signals
 
@@ -5508,7 +5517,9 @@ def _leg_current_line(game_id, leg, players_cache):
 # Sport / league taxonomy for the two-level switcher.
 # Level 1: sports. Level 2: leagues inside the selected sport.
 # A league is in DATA_LEAGUES only when it runs on real data today
-# (NFL/NCAAF + NBA/NCAAB via API-Sports). WNBA is wired the same way
+# (NFL/NCAAF + NBA/NCAAB via API-Sports; NHL via the pipe's own
+# NHL feed since Dec 29, 2026 — scores only, see STATS_LEAGUES).
+# WNBA is wired the same way
 # (Dec 10, 2026) ahead of its May season: the provider fetches it on
 # the same plan, and its slate simply stays empty until games exist.
 # Sports and leagues not in it open a coming-soon page instead — no
@@ -5542,7 +5553,17 @@ SPORT_LEAGUES = {
     "more": [],
 }
 LEAGUE_SPORT = {lg: sport for sport, lgs in SPORT_LEAGUES.items() for lg in lgs}
-DATA_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA"]
+DATA_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA", "NHL"]
+
+# Leagues the deep-stats layers serve today — the glance grids,
+# the player lines, the Edge windows: the football/basketball
+# families, whose builders the pipe's warm/live layers speak.
+# NHL (Dec 29, 2026) runs SCORES ONLY on the NHL's own feed
+# (nhl_feed.py) while its grid build is built, so the
+# game-stats and Edge surfaces below count only these leagues:
+# a scores-only league must never read as a stats outage. NHL
+# joins this list the day its grids land, and not before.
+STATS_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA"]
 
 LEAGUE_ORDER = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA", "NHL", "EPL", "MLS", "MLB"]
 LEAGUE_NAMES = {
