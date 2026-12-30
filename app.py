@@ -140,7 +140,7 @@ STRIPE_FOUNDING_MONTHLY = os.environ.get(
     "AOBE_STRIPE_FOUNDING_MONTHLY", "https://buy.stripe.com/00weVdeaq1903Wy5d40gw09")
 STRIPE_FOUNDING_YEARLY = os.environ.get(
     "AOBE_STRIPE_FOUNDING_YEARLY", "https://buy.stripe.com/9B66oH0jA41c2Su8pg0gw0a")
-SUPPORT_EMAIL = "thestandardgloryshop@gmail.com"
+SUPPORT_EMAIL = "aobeinc.27@gmail.com"
 
 # The public domain every canonical URL, the sitemap and robots.txt
 # point at (SEO pack, Dec 15, 2026) — the site also answers on its
@@ -3278,7 +3278,7 @@ def _alert_test_stop():
 # page links to it.
 
 _PUSH_SITE = os.environ.get("AOBE_ALERT_SITE", "aobestats")
-_PUSH_VAPID_SUB = "mailto:thestandardgloryshop@gmail.com"
+_PUSH_VAPID_SUB = "mailto:aobeinc.27@gmail.com"
 _PUSH_VAPID_PRIV_KEY = "push_vapid_private"
 _PUSH_VAPID_PUB_KEY = "push_vapid_public"
 _PUSH_SENT_KEY = "push_sent_keys"
@@ -6943,7 +6943,7 @@ FOOTER = """
   <div style="background:linear-gradient(180deg,#00a0f0 0%,#0070f0 100%); border:2px solid #ffc933; border-radius:14px; padding:16px; text-align:center; margin-bottom:16px;">
     <p style="font-size:19px; font-weight:900; color:#ffffff; margin:0 0 6px;">Questions? Need to cancel?</p>
     <p style="font-size:16px; color:#ffffff; margin:0;">Email us at</p>
-    <p style="margin:2px 0 6px;"><a href="mailto:thestandardgloryshop@gmail.com" style="color:#ffd34d; font-weight:800; font-size:20px;">thestandardgloryshop@gmail.com</a></p>
+    <p style="margin:2px 0 6px;"><a href="mailto:aobeinc.27@gmail.com" style="color:#ffd34d; font-weight:800; font-size:20px;">aobeinc.27@gmail.com</a></p>
     <p style="font-size:17px; color:#ffffff; margin:0;">We take care of it fast.</p>
   </div>
   <p style="text-align:center; font-weight:800; letter-spacing:.08em; color:#0a7cff; margin-bottom:10px;">HAWKS DON'T GUESS. THEY SEE.</p>
@@ -8004,7 +8004,7 @@ PRO_LEGACY = """<!doctype html>
     <li>Make a free account here with the <b>same email</b> you paid with.</li>
     <li>We match your payment and switch Pro on — usually within the
     hour, always the same day. Confirmation comes from
-    thestandardgloryshop@gmail.com.</li>
+    aobeinc.27@gmail.com.</li>
     <li>Sign in — Pro is open. Cancel anytime in Stripe; Pro runs to
     the end of what you paid for.</li>
   </ol>
