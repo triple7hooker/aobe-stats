@@ -6450,6 +6450,14 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
 .billboard .bb-logo { background:#000; object-fit:contain;
   align-self:stretch; flex:0 1 auto;
   width: clamp(72px, 19vw, 190px); min-width:56px; }
+/* Colorado flag caps (owner request, Dec 29 2026): the state flag
+   sits at the very BEGINNING and END of the billboard, outside the
+   Alert logo bookends, full banner height like the logos. If the
+   asset is ever missing the img removes itself — the billboard
+   must never break over a picture. */
+.billboard .bb-flag { object-fit:contain; align-self:stretch;
+  flex:0 1 auto; width: clamp(52px, 12vw, 118px); min-width:40px;
+  padding: 6px 4px; }
 .billboard .bb-mid { flex:1 1 auto; min-width:0; overflow:hidden;
   text-align:center; padding: 14px 10px; }
 .billboard .bb-in { display:inline-block; white-space:nowrap;
@@ -6679,7 +6687,7 @@ HEADER = """
   {% endif %}
 </div>
 {% if billboard %}
-<div class="billboard{% if billboard_kind %} bb-{{ billboard_kind }}{% endif %}" data-bb-kind="{{ billboard_kind }}" data-bb-tone="{{ 'on' if billboard_tone else 'off' }}">{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="AOBE Alert" onerror="this.remove()">{% endif %}<span class="bb-mid"><span class="bb-in">{% if billboard_lead %}<span class="bb-lead">{{ billboard_lead }}</span> {% endif %}{{ billboard }}{% if billboard_url %} <a class="bb-details" href="{{ billboard_url }}" target="_blank" rel="noopener">Details</a>{% endif %}</span></span>{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="" aria-hidden="true" onerror="this.remove()">{% endif %}</div>
+<div class="billboard{% if billboard_kind %} bb-{{ billboard_kind }}{% endif %}" data-bb-kind="{{ billboard_kind }}" data-bb-tone="{{ 'on' if billboard_tone else 'off' }}"><img class="bb-flag" src="/colorado-flag.png" alt="Colorado" onerror="this.remove()">{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="AOBE Alert" onerror="this.remove()">{% endif %}<span class="bb-mid"><span class="bb-in">{% if billboard_lead %}<span class="bb-lead">{{ billboard_lead }}</span> {% endif %}{{ billboard }}{% if billboard_url %} <a class="bb-details" href="{{ billboard_url }}" target="_blank" rel="noopener">Details</a>{% endif %}</span></span>{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="" aria-hidden="true" onerror="this.remove()">{% endif %}<img class="bb-flag" src="/colorado-flag.png" alt="" aria-hidden="true" onerror="this.remove()"></div>
 <script>
 (function(){var b=document.querySelector('.billboard');if(!b)return;
 var i=b.querySelector('.bb-in');if(!i)return;
@@ -9719,6 +9727,25 @@ def aobe_alert_logo():
         abort(404)
     resp = make_response(body)
     resp.headers["Content-Type"] = "image/webp"
+    resp.headers["Cache-Control"] = "public, max-age=604800"
+    return resp
+
+
+@app.route("/colorado-flag.png")
+def colorado_flag():
+    """The Colorado state flag that caps the billboard ends
+    (owner request, Dec 29 2026). The file ships at the repo root
+    next to app.py and is served the same way as the AOBE Alert
+    logo; a missing file is a plain 404 and the billboard renders
+    without the flag (the img removes itself on error)."""
+    path = os.path.join(app.root_path, "colorado-flag.png")
+    try:
+        with open(path, "rb") as fh:
+            body = fh.read()
+    except OSError:
+        abort(404)
+    resp = make_response(body)
+    resp.headers["Content-Type"] = "image/png"
     resp.headers["Cache-Control"] = "public, max-age=604800"
     return resp
 
