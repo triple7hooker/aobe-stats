@@ -7071,6 +7071,15 @@ HOME_AD = """<div class="sponsorbox" data-slot="home-1" style="border-style:soli
 </div>
 """
 
+DAVID_AD = """<div class="sponsorbox" data-slot="props-1" style="border-style:solid; border-color:#ffc933; background:#fffdf4;">
+  <p class="sponsorbox-tag">SPONSORED</p>
+  <p style="margin:0 0 6px;"><video controls preload="metadata" playsinline poster="{{ url_for('static', filename='mobile-home-parts-ad-poster.jpg') }}" style="width:100%; max-width:660px; display:block; margin:0 auto; border-radius:10px;"><source src="{{ url_for('static', filename='mobile-home-parts-ad.mp4') }}" type="video/mp4"></video></p>
+  <p style="margin:0 0 6px; color:#16283f; font-size:17px; font-weight:700;">The only place to buy mobile home parts in a five-state area.</p>
+  <p style="margin:0 0 12px; color:#44586e;">Colorado &bull; New Mexico &bull; Wyoming &bull; Nebraska &bull; Kansas — over 300 parts, in Fort Collins.</p>
+  <p style="margin:0;"><a href="https://fillmybuggy.com/store/mobile-home-parts-4-u" target="_blank" rel="noopener sponsored" style="background:#ffc933; color:#16283f; font-weight:900; font-size:17px; padding:10px 26px; border-radius:10px; text-decoration:none; display:inline-block;">ORDER ONLINE — MOBILE HOME PARTS-4-U ON BUGGY</a></p>
+</div>
+"""
+
 ETSY_HOUSE_AD = """<div class="sponsorbox" data-slot="etsy-house" style="border-style:solid; border-color:#ffc933; background:#fffdf4;">
   <p class="sponsorbox-tag">HOUSE AD &mdash; FROM OUR OWN SHOP</p>
   <p style="margin:0 0 6px;"><a href="https://www.etsy.com/shop/ThegloryshopByPayne" target="_blank" rel="noopener"><img src="{{ url_for('static', filename='etsy-big-game-party-kit.png') }}" alt="Big Game Party Kit" style="width:100%; max-width:520px; display:block; margin:0 auto; border-radius:10px;"></a></p>
@@ -7746,7 +7755,7 @@ PROPS = """<!doctype html>
 <p class="factnote" style="margin-bottom:14px">Every player prop on
 today's board, ranked by how often the player has beaten the line in
 his last 10 games. Past results — facts, not a prediction.</p>
-""" + STORE_AD + """
+""" + STORE_AD + DAVID_AD + """
 {% if props_stale_note %}
 <p class="factnote" style="margin-bottom:14px">{{ props_stale_note }}</p>
 {% endif %}
