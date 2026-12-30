@@ -6455,6 +6455,8 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
    Alert logo bookends, full banner height like the logos. If the
    asset is ever missing the img removes itself — the billboard
    must never break over a picture. */
+.billboard .bb-in .bb-flag-in { height:.92em; width:auto;
+  vertical-align:-.14em; margin-right:12px; }
 .billboard .bb-flag { object-fit:contain; align-self:stretch;
   flex:0 1 auto; width: clamp(52px, 12vw, 118px); min-width:40px;
   padding: 6px 4px; }
@@ -6687,7 +6689,7 @@ HEADER = """
   {% endif %}
 </div>
 {% if billboard %}
-<div class="billboard{% if billboard_kind %} bb-{{ billboard_kind }}{% endif %}" data-bb-kind="{{ billboard_kind }}" data-bb-tone="{{ 'on' if billboard_tone else 'off' }}"><img class="bb-flag" src="/colorado-flag.png" alt="Colorado" onerror="this.remove()">{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="AOBE Alert" onerror="this.remove()">{% endif %}<span class="bb-mid"><span class="bb-in">{% if billboard_lead %}<span class="bb-lead">{{ billboard_lead }}</span> {% endif %}{{ billboard }}{% if billboard_url %} <a class="bb-details" href="{{ billboard_url }}" target="_blank" rel="noopener">Details</a>{% endif %}</span></span>{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="" aria-hidden="true" onerror="this.remove()">{% endif %}<img class="bb-flag" src="/colorado-flag.png" alt="" aria-hidden="true" onerror="this.remove()"></div>
+<div class="billboard{% if billboard_kind %} bb-{{ billboard_kind }}{% endif %}" data-bb-kind="{{ billboard_kind }}" data-bb-tone="{{ 'on' if billboard_tone else 'off' }}"><img class="bb-flag" src="/colorado-flag.png" alt="Colorado" onerror="this.remove()">{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="AOBE Alert" onerror="this.remove()">{% endif %}<span class="bb-mid"><span class="bb-in"><img class="bb-flag-in" src="/colorado-flag.png" alt="Colorado" onerror="this.remove()">{% if billboard_lead %}<span class="bb-lead">{{ billboard_lead }}</span> {% endif %}{{ billboard }}{% if billboard_url %} <a class="bb-details" href="{{ billboard_url }}" target="_blank" rel="noopener">Details</a>{% endif %}</span></span>{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="" aria-hidden="true" onerror="this.remove()">{% endif %}<img class="bb-flag" src="/colorado-flag.png" alt="" aria-hidden="true" onerror="this.remove()"></div>
 <script>
 (function(){var b=document.querySelector('.billboard');if(!b)return;
 var i=b.querySelector('.bb-in');if(!i)return;
