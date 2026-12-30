@@ -678,17 +678,51 @@ _VISIT_PENDING_TOTAL = [0]
 _VISIT_PENDING_LOCK = threading.Lock()
 _VISIT_FLUSH_MAX = 500
 
+# Dec 30, 2026 (Randy's ask after a State Farm agent wanted the
+# geography): the same counted view also tallies WHERE it came
+# from — one row per (Denver day, place) in state_visits, where a
+# place is a US state or a country. The address is matched to a
+# place in the moment (geo_state, local data file) and thrown
+# away: it is never stored, never logged, and there is no column
+# that could hold it. The printed promise stays literally true:
+# counts only, no IPs, no visitor details.
+try:
+    import geo_state as _geo_state
+except Exception:
+    _geo_state = None
+
+_STATE_PENDING = {}
+
+
+def _visit_place():
+    """The place label for the current request's visitor, or
+    None. First hop of X-Forwarded-For (the Render proxy chain)
+    or the direct peer — the same extraction the chat pacing
+    uses. Any failure returns None: counting never breaks a
+    page, and an unplaceable visit simply isn't tallied."""
+    try:
+        if _geo_state is None:
+            return None
+        fwd = (request.headers.get("X-Forwarded-For")
+               or "").split(",")
+        first = fwd[0].strip() if fwd else ""
+        return _geo_state.lookup(first or request.remote_addr)
+    except Exception:
+        return None
+
 
 def _visit_flush():
     """Write the aggregated in-memory counts to the store with
     ONE _db() call. Best-effort: on failure the batch goes back
     into the pending map for the next flush."""
     with _VISIT_PENDING_LOCK:
-        if not _VISIT_PENDING:
+        if not _VISIT_PENDING and not _STATE_PENDING:
             return
         batch = dict(_VISIT_PENDING)
         _VISIT_PENDING.clear()
         _VISIT_PENDING_TOTAL[0] = 0
+        state_batch = dict(_STATE_PENDING)
+        _STATE_PENDING.clear()
     try:
         conn = _db()
         for (day, page), n in batch.items():
@@ -698,6 +732,19 @@ def _visit_flush():
                 "ON CONFLICT(day, page) "
                 "DO UPDATE SET count = count + ?",
                 (day, page, n, n))
+        if state_batch:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS state_visits ("
+                "day TEXT NOT NULL, place TEXT NOT NULL, "
+                "count INTEGER NOT NULL DEFAULT 0, "
+                "PRIMARY KEY (day, place))")
+            for (day, place), n in state_batch.items():
+                conn.execute(
+                    "INSERT INTO state_visits (day, place, count) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(day, place) "
+                    "DO UPDATE SET count = count + ?",
+                    (day, place, n, n))
         conn.commit()
         conn.close()
     except Exception:
@@ -705,6 +752,8 @@ def _visit_flush():
             for key, n in batch.items():
                 _VISIT_PENDING[key] = _VISIT_PENDING.get(key, 0) + n
                 _VISIT_PENDING_TOTAL[0] += n
+            for key, n in state_batch.items():
+                _STATE_PENDING[key] = _STATE_PENDING.get(key, 0) + n
 
 
 @app.after_request
@@ -721,10 +770,15 @@ def _count_visit(response):
             bucket = _PAGE_BUCKETS.get(request.endpoint or "")
             if bucket:
                 day = datetime.now(DENVER).strftime("%Y-%m-%d")
+                place = _visit_place()
                 with _VISIT_PENDING_LOCK:
                     key = (day, bucket)
                     _VISIT_PENDING[key] = _VISIT_PENDING.get(key, 0) + 1
                     _VISIT_PENDING_TOTAL[0] += 1
+                    if place:
+                        skey = (day, place)
+                        _STATE_PENDING[skey] = \
+                            _STATE_PENDING.get(skey, 0) + 1
                     overflow = _VISIT_PENDING_TOTAL[0] >= _VISIT_FLUSH_MAX
                 if overflow:
                     # The keeper tick is the normal flusher; this
@@ -891,6 +945,26 @@ def admin_stats():
         store_by_day[r["day"]] = r["count"]
     all_time = conn.execute(
         "SELECT COALESCE(SUM(count), 0) AS t FROM visits").fetchone()["t"]
+    state_today, state_all, co_today, us_today = [], {}, 0, 0
+    try:
+        for r in conn.execute(
+                "SELECT place, count FROM state_visits "
+                "WHERE day = ?", (today.isoformat(),)):
+            state_today.append({"place": r[0], "count": r[1]})
+        for r in conn.execute(
+                "SELECT place, COALESCE(SUM(count), 0) FROM "
+                "state_visits GROUP BY place"):
+            state_all[r[0]] = r[1]
+        if _geo_state is not None:
+            for row in state_today:
+                if _geo_state.is_us_state(row["place"]):
+                    us_today += row["count"]
+                    if row["place"] == "Colorado":
+                        co_today = row["count"]
+        state_today.sort(key=lambda x: -x["count"])
+    except Exception:
+        state_today, state_all, co_today, us_today = [], {}, 0, 0
+    co_pct = round(100.0 * co_today / us_today, 1) if us_today else 0
     conn.close()
     days = []
     for i in range(14):
@@ -908,7 +982,9 @@ def admin_stats():
         ADMIN_STATS, days=days, today=today.isoformat(),
         today_counts=today_counts, today_total=days[0]["total"],
         today_store=store_by_day.get(today.isoformat(), 0),
-        all_time=all_time, domain_rows=domain_rows)
+        all_time=all_time, domain_rows=domain_rows,
+        state_today=state_today[:15], state_all=state_all,
+        co_today=co_today, us_today=us_today, co_pct=co_pct)
 
 
 # ---------------------------------------------------------------------------
@@ -6988,10 +7064,10 @@ STORE_AD = """
 
 HOME_AD = """<div class="sponsorbox" data-slot="home-1" style="border-style:solid; border-color:#ffc933; background:#fffdf4;">
   <p class="sponsorbox-tag">SPONSORED</p>
-    <p style="margin:0 0 6px;"><a href="https://aobepublishing.com" target="_blank" rel="noopener sponsored"><img src="{{ url_for('static', filename='aobe-publishing-letterpress.jpg') }}" alt="AOBE Publishing" style="width:100%; max-width:660px; display:block; margin:0 auto; border-radius:10px;"></a></p>
-  <p style="margin:0 0 6px; color:#16283f; font-size:17px;">Your book, published everywhere — not just Amazon. Cover rejected by KDP? We fix it until they say yes.</p>
-  <p style="margin:0 0 12px; color:#44586e;">The Works $499 flat · Cover fix $17.99</p>
-  <p style="margin:0;"><a href="https://aobepublishing.com" target="_blank" rel="noopener sponsored" style="background:#ffc933; color:#16283f; font-weight:900; font-size:17px; padding:10px 26px; border-radius:10px; text-decoration:none; display:inline-block;">SEE HOW IT WORKS</a></p>
+    <p style="margin:0 0 6px;"><video controls preload="metadata" playsinline poster="{{ url_for('static', filename='buggy-commercial-poster.jpg') }}" style="width:100%; max-width:660px; display:block; margin:0 auto; border-radius:10px;"><source src="{{ url_for('static', filename='buggy-commercial.mp4') }}" type="video/mp4"></video></p>
+  <p style="margin:0 0 6px; color:#16283f; font-size:17px;">Shop the stores. Or open your own.</p>
+  <p style="margin:0 0 12px; color:#44586e;">Real stores run by real people — thousands of items to shop, and your own store is free to open. No rent. No listing fees.</p>
+  <p style="margin:0;"><a href="https://fillmybuggy.com" target="_blank" rel="noopener sponsored" style="background:#ffc933; color:#16283f; font-weight:900; font-size:17px; padding:10px 26px; border-radius:10px; text-decoration:none; display:inline-block;">SHOP &amp; SELL ON BUGGY</a></p>
 </div>
 """
 
@@ -8701,6 +8777,19 @@ ADMIN_STATS = """<!doctype html>
 </table>
 </div>
 <p class="factnote">Counts only — no IPs and no visitor details are stored.</p>
+<h3 class="block">Where visits come from</h3>
+<div class="move">
+  <div class="note">Colorado today: <b>{{ co_today }}</b> of {{ us_today }} US visits whose state could be placed ({{ co_pct }}%). Place counting started Dec 30, 2026 — earlier visits were never placed, so this table only fills from here.</div>
+</div>
+<div class="logwrap">
+<table class="log">
+  <tr><th>Place</th><th>Today</th><th>All-time</th></tr>
+  {% for r in state_today %}
+  <tr><td>{{ r.place }}</td><td>{{ r.count }}</td><td>{{ state_all.get(r.place, 0) }}</td></tr>
+  {% endfor %}
+</table>
+</div>
+<p class="factnote">A visit's state is tallied in the moment from its internet address, and the address itself is thrown away — never stored. States are a good-faith estimate: a VPN or a phone carrier's gateway can place a visit in the wrong state. Place data: DB-IP (db-ip.com).</p>
 <h3 class="block">All AOBE sites</h3>
 <div class="logwrap">
 <table class="log">
