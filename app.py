@@ -7105,8 +7105,8 @@ _SAFE_MODE = os.environ.get("AOBE_SAFE_MODE", "1") != "0"
 # the page knows what is going on instead of finding bare boards.
 TECH_NOTICE = """
 <div style="background:#7a1f1f; border:3px solid #ffc933; border-radius:14px; padding:16px; text-align:center; margin:18px 0 4px;">
-  <p style="color:#ffffff; font-size:19px; font-weight:900; margin:0 0 6px;">&#9888; Technical difficulties &mdash; we&rsquo;re on it</p>
-  <p style="color:#ffffff; font-size:16px; margin:0;">Our Props and Edge boards are down while we fix a server problem, and scores may run behind. This page and your login are up. Thanks for sticking with us &mdash; full service comes back as soon as the fix is in.</p>
+  <p style="color:#ffffff; font-size:19px; font-weight:900; margin:0 0 6px;">Sorry we were down today &mdash; here&rsquo;s what happened</p>
+  <p style="color:#ffffff; font-size:16px; margin:0;">This site crashed today under a crowd bigger than we were prepared for. So many of you showed up at once that we went down for most of the day &mdash; and we&rsquo;re sorry. You deserved better. We&rsquo;re rebuilding AOBE Stats bigger as fast as we can: this page and your login come back first, and the Props and Edge boards follow. Thank you for growing this site faster than we could keep up with. &mdash; Randy</p>
 </div>
 """
 
