@@ -7090,6 +7090,26 @@ ETSY_HOUSE_AD = """<div class="sponsorbox" data-slot="etsy-house" style="border-
 </div>
 """
 
+# SAFE MODE (Dec 30, 2026 — Randy's call during the all-day outage:
+# "get the main page going... they gotta be able to get on the page").
+# While AOBE_SAFE_MODE is unset or "1", the heavy background machinery
+# stays OFF: no props supply watchdog/pass in the keeper tick, no
+# AOBE Live Sports pipe thread, no post-deploy warmup self-check.
+# Web workers serve pages and login from last-good data, and nothing
+# in the background can latch a worker again. Set AOBE_SAFE_MODE=0 in
+# the environment to bring the full machinery back — no code change.
+_SAFE_MODE = os.environ.get("AOBE_SAFE_MODE", "1") != "0"
+
+# Technical-difficulties sign (Dec 30, 2026): spliced at the top of
+# the home page while safe mode is on, so every visitor who reaches
+# the page knows what is going on instead of finding bare boards.
+TECH_NOTICE = """
+<div style="background:#7a1f1f; border:3px solid #ffc933; border-radius:14px; padding:16px; text-align:center; margin:18px 0 4px;">
+  <p style="color:#ffffff; font-size:19px; font-weight:900; margin:0 0 6px;">&#9888; Technical difficulties &mdash; we&rsquo;re on it</p>
+  <p style="color:#ffffff; font-size:16px; margin:0;">Our Props and Edge boards are down while we fix a server problem, and scores may run behind. This page and your login are up. Thanks for sticking with us &mdash; full service comes back as soon as the fix is in.</p>
+</div>
+"""
+
 HOME = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="impact-site-verification" value="16b60947-09d0-4b5c-b70c-f4dfee4ec76c">
@@ -7105,7 +7125,7 @@ HOME = """<!doctype html>
 <body>
 """ + HEADER + SPORT_NAV + LEAGUE_NAV + """
 <div class="wrap">
-""" + STORE_AD + """
+""" + (TECH_NOTICE if _SAFE_MODE else "") + STORE_AD + """
 <div id="bb-board"><!--bb-board-->
 {% set ns = namespace(count=0) %}
 {% for league in leagues %}
@@ -10136,7 +10156,8 @@ def _keeper_tick():
         # stays empty past its snapshot window while prop
         # fetches are due, force a refresh and log it loudly
         # (see _props_supply_watchdog).
-        _props_supply_watchdog()
+        if not _SAFE_MODE:
+            _props_supply_watchdog()
     except Exception:
         pass
     try:
@@ -10144,7 +10165,8 @@ def _keeper_tick():
         # game missing from a NON-empty board still gets its
         # line refresh and build kicked, even while the warmer
         # is budget-gated (see _props_supply_pass).
-        _props_supply_pass()
+        if not _SAFE_MODE:
+            _props_supply_pass()
     except Exception:
         pass
     try:
@@ -10191,17 +10213,25 @@ def _start_keeper():
     with _keeper_lock:
         _keeper_thread = thread
     thread.start()
-    _start_warmup()
+    if _SAFE_MODE:
+        print("[aobe-stats] SAFE MODE: warmup, pipe and props supply "
+              "are OFF — pages and login only (Dec 30, 2026).",
+              flush=True)
+    else:
+        _start_warmup()
     # AOBE Live Sports pipe (Dec 25, 2026): the pipe thread
     # starts beside the keeper, under the same serving gates
     # (pipe.start checks them itself, plus its own kill
     # switch). It is ingest-only — no request path ever waits
     # on it — so a pipe failure can make our data older,
     # never the site slower.
-    try:
-        _pipe.start()
-    except Exception:
-        pass
+    if _SAFE_MODE:
+        pass  # pipe ingest stays off in safe mode (see _SAFE_MODE)
+    else:
+        try:
+            _pipe.start()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
