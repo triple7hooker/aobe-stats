@@ -116,24 +116,38 @@ import time
 import apisports
 import espn_feed
 import nhl_feed
+import ahl_feed
 import pipe_store
 import stats_store
 
 # The scores registry: every league the pipe INGESTS
 # scores for — the ESPN leagues plus the NHL, which runs
-# on its own feed (nhl_feed.py, Dec 29, 2026). The grid /
-# bundle / live-landing layers below keep keying on
-# espn_feed.LEAGUES alone: their builders speak football
-# and basketball, and their `league in espn_feed.LEAGUES`
-# checks are the fence that keeps a scores-only league
-# out of machinery that cannot describe it yet.
-SCORES_LEAGUES = {**espn_feed.LEAGUES, **nhl_feed.LEAGUES}
+# on its own feed (nhl_feed.py, Dec 29, 2026), plus the
+# AHL on HockeyTech's feed (ahl_feed.py, Dec 30, 2026).
+# The grid / bundle layers below keep keying on
+# espn_feed.LEAGUES plus a family check: their builders
+# speak football and basketball, and those checks are the
+# fence that keeps another family's league out of
+# machinery that cannot describe it. The LIVE layer is
+# wider — it lands summary grids and player lines for
+# hockey and soccer too; see live_grid_for's family
+# dispatch and LIVE_LEAGUES.
+SCORES_LEAGUES = {**espn_feed.LEAGUES, **nhl_feed.LEAGUES,
+                  **ahl_feed.LEAGUES}
 
 # league -> the provider sport that owns it, derived from
 # the registries' family fields (the registries are the
 # single source; see espn_feed.LEAGUES / nhl_feed.LEAGUES).
 LEAGUE_SPORT = {lg: spec["family"]
                 for lg, spec in SCORES_LEAGUES.items()}
+
+# The feed each scores league is READ from: NHL and AHL
+# keep their own adapters (their scores live there, in
+# their own vocabularies); every other league in the
+# registry is an ESPN league. The live layer reads game
+# SUMMARIES per league too — not always from the scores
+# feed; see _summary_for.
+_SCORES_FEED = {"NHL": nhl_feed, "AHL": ahl_feed}
 SPORT_LEAGUES = {}
 for _lg, _sp in LEAGUE_SPORT.items():
     SPORT_LEAGUES.setdefault(_sp, []).append(_lg)
@@ -272,11 +286,11 @@ def ingest_scores(league, day=None, now=None):
     day = day or apisports.denver_today().isoformat()
     # The league's own adapter serves the pull: ESPN
     # leagues from espn_feed, the NHL from nhl_feed (its
-    # own official feed). Both adapters share the transport
+    # own official feed), the AHL from ahl_feed
+    # (HockeyTech). All three adapters share the transport
     # and the row shape, so everything below this dispatch
     # is league-blind.
-    feed = nhl_feed if league in nhl_feed.LEAGUES \
-        else espn_feed
+    feed = _SCORES_FEED.get(league, espn_feed)
     payload, err = feed.fetch_json(
         feed.scoreboard_url(league, day))
     if payload is None:
@@ -287,6 +301,8 @@ def ingest_scores(league, day=None, now=None):
     if feed is nhl_feed:
         rows = feed.parse_scoreboard(
             payload, league, nhl_feed.team_names(day, now))
+    elif feed is ahl_feed:
+        rows = feed.parse_scoreboard(payload, league, day)
     else:
         rows = feed.parse_scoreboard(payload, league)
     if not rows:
@@ -621,6 +637,17 @@ def warm_game(sport, game, now=None, cache=None):
     league = game.get("league")
     if league not in espn_feed.LEAGUES:
         return False
+    # Season-rate grids exist only where a builder speaks
+    # the family's vocabulary (football / basketball).
+    # Hockey and soccer joined the ESPN registry Dec 30,
+    # 2026 for the LIVE layer's summaries; their upcoming
+    # games carry no pre-built grid — the summary lands
+    # theirs at tip-off / kickoff — and the warmer must
+    # not spend pulls (or ledger noise) pretending
+    # otherwise.
+    if LEAGUE_SPORT.get(league) not in ("football",
+                                        "basketball"):
+        return False
     payload = _grid_for(sport, league, game, cache, now)
     if not payload or not payload.get("away") \
             or not payload.get("home"):
@@ -672,6 +699,16 @@ def warmer_pass(now=None):
                 continue
         for g in games:
             if g.get("status") != "upcoming":
+                continue
+            # The due count is the health block's answer to
+            # "how many upcoming grids does the pipe still
+            # owe" — it may only count grids the warmer can
+            # actually build (football / basketball season
+            # rates). Hockey and soccer grids land from the
+            # live layer at tip-off / kickoff; counting them
+            # here would owe the pipe work it never promised.
+            if LEAGUE_SPORT.get(g.get("league")) not in (
+                    "football", "basketball"):
                 continue
             start = g.get("start_ts")
             if start is not None and not (
@@ -771,6 +808,42 @@ def live_grid_for(league, summary):
             inputs[side] = built
         return apisports.bb_labels_pair(
             inputs["home"], inputs["away"], 1, 1)
+    if sport == "hockey":
+        # Dec 30, 2026: the deep-stats landing. Each hockey
+        # league's summary speaks its own feed's totals, so
+        # the label builder is the league's adapter's; the
+        # common-labels rule below is the football rule —
+        # only labels derivable for BOTH sides are kept.
+        build = ahl_feed.hk_summary_labels if league == "AHL" \
+            else espn_feed.hk_summary_labels
+        per_side = {}
+        for side in ("away", "home"):
+            labels = build(stats.get(side))
+            if not labels:
+                return None
+            per_side[side] = labels
+        common = [k for k in per_side["away"]
+                  if k in per_side["home"]]
+        if not common:
+            return None
+        return {side: {k: per_side[side][k] for k in common}
+                for side in ("away", "home")}
+    if sport == "soccer":
+        # Dec 30, 2026: possession / shots / corners and
+        # the rest of the summary's totals, same rule.
+        per_side = {}
+        for side in ("away", "home"):
+            labels = espn_feed.sc_summary_labels(
+                stats.get(side))
+            if not labels:
+                return None
+            per_side[side] = labels
+        common = [k for k in per_side["away"]
+                  if k in per_side["home"]]
+        if not common:
+            return None
+        return {side: {k: per_side[side][k] for k in common}
+                for side in ("away", "home")}
     return None
 
 
@@ -857,6 +930,59 @@ def _bb_live_row(player):
     }
 
 
+def _hk_live_row(player):
+    """One Live Player Stats row from a parsed hockey box
+    line (Dec 30, 2026) — the shape the game page's hockey
+    branch renders. Skaters carry G / A / Pts / +/- / Shots
+    as display strings (plus/minus with its sign printed)
+    and the time-on-ice clock as the sub-line when the feed
+    keeps one (ESPN does; the AHL feed does not, and its
+    rows simply carry no sub-line). Goalies carry their own
+    row kind — saves / shots against / goals against with
+    the save percentage as the sub-line — and are kept
+    apart from the skater rows by the caller. A player
+    with no counting line at all returns None."""
+    s = player["stats"]
+    if player.get("goalie"):
+        if not (s.get("Saves") or s.get("Shots Against")):
+            return None
+        bits = []
+        if s.get("SV%"):
+            bits.append(f"SV% {s['SV%']}")
+        if player.get("toi"):
+            bits.append(player["toi"])
+        return {
+            "name": player["name"],
+            "position": player.get("position") or "G",
+            "goalie": True,
+            "saves": f"{s['Saves']:g}" if "Saves" in s
+            else None,
+            "saves_sub": " · ".join(bits),
+            "sa": f"{s['Shots Against']:g}"
+            if "Shots Against" in s else None,
+            "ga": f"{s['Goals Against']:g}"
+            if "Goals Against" in s else None,
+            "_sa": s.get("Shots Against") or 0,
+        }
+    if not (s.get("G") or s.get("A") or s.get("Shots")):
+        return None
+    pm = s.get("+/-")
+    return {
+        "name": player["name"],
+        "position": player.get("position") or "",
+        "goalie": False,
+        "g": f"{s['G']:g}" if "G" in s else None,
+        "g_sub": f"{player['toi']} TOI"
+        if player.get("toi") else "",
+        "a": f"{s['A']:g}" if "A" in s else None,
+        "pts": f"{s['Pts']:g}" if "Pts" in s else None,
+        "pm": f"{pm:+g}" if pm is not None else None,
+        "shots": f"{s['Shots']:g}" if "Shots" in s else None,
+        "_pts": s.get("Pts") or 0,
+        "_shots": s.get("Shots") or 0,
+    }
+
+
 def live_players_for(league, summary, row):
     """{side: {"team", "abbr", "rows"}} for one game from
     its summary's box score — the container provider's own
@@ -868,6 +994,30 @@ def live_players_for(league, summary, row):
     out = {}
     players = summary.get("players") or {}
     for side in ("away", "home"):
+        if sport == "hockey":
+            # Dec 30, 2026: skaters by points (then shots),
+            # top 10 a side like football's cut; goalies
+            # ride in their own list on the same side block
+            # — the page renders them under their own
+            # heading, never mixed into the skater table.
+            skaters, goalies = [], []
+            for p in players.get(side) or []:
+                r = _hk_live_row(p)
+                if r is None:
+                    continue
+                (goalies if r["goalie"] else skaters).append(r)
+            if not skaters and not goalies:
+                continue
+            skaters.sort(key=lambda r: (-r["_pts"],
+                                        -r["_shots"]))
+            goalies.sort(key=lambda r: -r["_sa"])
+            out[side] = {
+                "team": row.get(f"{side}_name") or "",
+                "abbr": row.get(f"{side}_abbr") or "",
+                "rows": skaters[:10],
+                "goalies": goalies,
+            }
+            continue
         built = []
         for p in players.get(side) or []:
             r = (_af_live_row(p) if sport == "football"
@@ -894,12 +1044,17 @@ def live_players_for(league, summary, row):
     return out
 
 
-def _poke_live(provider, game, grid, players, is_final, now):
+def _poke_live(provider, game, grid, players, is_final, now,
+               scoring=None):
     """Write one live landing onto the slate dict + the
     provider's caches, mirroring _apply_stats_landing's
     assignments: fresh stamps for the game's status class,
     the store cache holding the landed row, the source
-    named, the final marked landed when it is one."""
+    named, the final marked landed when it is one. The
+    summary's scoring plays (soccer scorers; the AHL's
+    period goals) ride the same poke onto game["scoring"]
+    (Dec 30, 2026) — the game page's scoring block reads
+    them from the dict the way it reads live_players."""
     gid = game["id"]
     game["stats"] = grid
     game["stats_from_store"] = None
@@ -907,6 +1062,8 @@ def _poke_live(provider, game, grid, players, is_final, now):
     game["stats_source"] = "espn-pipe-live"
     if players:
         game["live_players"] = players
+    if scoring:
+        game["scoring"] = scoring
     # Dec 26, 2026: the clocks take the LANDING's class, not
     # the dict's current label. The final landing is poked
     # within the same pipe cycle that ingested the flip —
@@ -979,13 +1136,86 @@ def present_settled_game(league, row):
     return True
 
 
-def land_live_game(league, row, now=None):
+def _espn_event_for(row, day, cache):
+    """The ESPN event id for one NHL slate row, or None.
+    NHL scores (and therefore the pipe store's rows) are
+    keyed by the NHL feed's game ids, but the deep stats
+    live in ESPN's summary, keyed by ESPN's event ids —
+    and the two feeds number the same game differently.
+    The bridge is the day's ESPN scoreboard: parse it once
+    per pass (cached on the pass's cache dict), index its
+    events by the two teams' normalized names, and answer
+    from the index. A game the index cannot name answers
+    None — a named zero for the caller, never a guess: the
+    wrong game's stats are worse than no stats."""
+    key = ("nhl-espn-day", day)
+    index = cache.get(key) if cache is not None else None
+    if index is None:
+        index = {}
+        payload, _err = espn_feed.fetch_json(
+            espn_feed.scoreboard_url("NHL", day))
+        if payload is not None:
+            for r in espn_feed.parse_scoreboard(payload,
+                                                "NHL"):
+                pair = (apisports.norm_team_name(
+                            r.get("away_name") or ""),
+                        apisports.norm_team_name(
+                            r.get("home_name") or ""))
+                if all(pair):
+                    index[pair] = str(
+                        r.get("vendor_game_id") or "")
+        if cache is not None:
+            cache[key] = index
+    pair = (apisports.norm_team_name(row.get("away_name")
+                                     or ""),
+            apisports.norm_team_name(row.get("home_name")
+                                     or ""))
+    found = index.get(pair)
+    return found if found and found.isdigit() else None
+
+
+def _summary_for(league, row, day, cache=None):
+    """One game's parsed summary -> (summary, reason),
+    from whichever feed carries that league's deep stats:
+    the AHL's from HockeyTech's gameSummary, the NHL's
+    from ESPN's summary (through the event-id bridge
+    above — the slate row is keyed by the NHL feed's id),
+    every other league's from its own ESPN summary. The
+    reason vocabulary is the ledger's: a feed's own reason,
+    "summary-unreadable", or "espn-event-unmatched" when
+    the NHL bridge cannot name the game."""
+    if league == "AHL":
+        payload, err = ahl_feed.fetch_game_summary(
+            str(row.get("vendor_game_id") or ""))
+        if payload is None:
+            return None, err
+        parsed = ahl_feed.parse_game_summary(payload)
+        return (parsed, None) if parsed is not None \
+            else (None, "summary-unreadable")
+    if league == "NHL":
+        event_id = _espn_event_for(row, day, cache)
+        if event_id is None:
+            return None, "espn-event-unmatched"
+        return _summary(league, event_id, cache)
+    return _summary(league,
+                    str(row.get("vendor_game_id") or ""),
+                    cache)
+
+
+def land_live_game(league, row, now=None, day=None,
+                   cache=None):
     """Land one live (or just-final) game's grid + player
-    lines from its ESPN summary. Returns True when a grid
+    lines from its summary (see _summary_for for which
+    feed serves which league). Returns True when a grid
     landed in the store. Every outcome is ledgered under
     kind "live"; a summary that cannot produce a grid is a
     named zero and stores nothing (the last good grid, if
-    any, keeps serving)."""
+    any, keeps serving). `day` is the slate day the row
+    was ingested under (the NHL bridge reads that day's
+    ESPN scoreboard); it defaults to the row's own Denver
+    start date. `cache` is the pass-scoped summary cache,
+    shared so one pass pays for each summary — and each
+    day's NHL scoreboard — once."""
     now = time.time() if now is None else float(now)
     sport = LEAGUE_SPORT.get(league)
     if sport is None:
@@ -994,7 +1224,16 @@ def land_live_game(league, row, now=None):
     if not event_id.isdigit():
         return False
     gid = int(event_id)
-    summary, err = _summary(league, event_id)
+    if day is None:
+        start_ts = row.get("start_ts")
+        if start_ts:
+            from datetime import datetime as _dt
+            day = _dt.fromtimestamp(
+                start_ts, tz=apisports.DENVER
+            ).date().isoformat()
+        else:
+            day = apisports.denver_today().isoformat()
+    summary, err = _summary_for(league, row, day, cache)
     if summary is None:
         pipe_store.log_attempt("live", league, False, 0,
                                reason=err,
@@ -1024,7 +1263,8 @@ def land_live_game(league, row, now=None):
             game = None
         if game is not None:
             _poke_live(provider, game, grid, players,
-                       is_final, now)
+                       is_final, now,
+                       scoring=summary.get("scoring"))
     pipe_store.log_attempt("live", league, True, 1, at=now)
     with _state_lock:
         _state["live_landed_total"] += 1
@@ -1035,6 +1275,18 @@ def land_live_game(league, row, now=None):
             # re-landings it allows (see FINAL_RECHECK_S).
             _state["final_since"].setdefault(event_id, now)
     return True
+
+
+# The leagues the LIVE layer lands grids for: every ESPN
+# registry league (football / basketball, plus hockey's
+# NHL summaries and the ten soccer leagues since Dec 30,
+# 2026) and the AHL, whose summaries live on HockeyTech's
+# feed. Scores ingest is wider still (SCORES_LEAGUES);
+# this list is exactly the leagues live_grid_for can
+# describe.
+LIVE_LEAGUES = list(espn_feed.LEAGUES) + [
+    lg for lg in ahl_feed.LEAGUES
+    if lg not in espn_feed.LEAGUES]
 
 
 def live_pass(now=None):
@@ -1059,7 +1311,8 @@ def live_pass(now=None):
             (today - timedelta(days=1)).isoformat()]
     landed = 0
     reland = []
-    for league in espn_feed.LEAGUES:
+    cache = {}
+    for league in LIVE_LEAGUES:
         seen = set()
         for day in days:
             for row in pipe_store.load_scores(league, day):
@@ -1069,7 +1322,8 @@ def live_pass(now=None):
                 seen.add(event_id)
                 status = row.get("status")
                 if status == "live":
-                    if land_live_game(league, row, now):
+                    if land_live_game(league, row, now,
+                                      day=day, cache=cache):
                         landed += 1
                 elif status == "final":
                     with _state_lock:
@@ -1082,7 +1336,8 @@ def live_pass(now=None):
                         # retries on the next pass, exactly
                         # as before). First landings are not
                         # budgeted — see FINAL_MAX_PER_PASS.
-                        if land_live_game(league, row, now):
+                        if land_live_game(league, row, now,
+                                          day=day, cache=cache):
                             landed += 1
                     elif (now - first < FINAL_RECHECK_S and
                           (last is None or
@@ -1118,7 +1373,7 @@ def live_pass(now=None):
     for first, league, row in reland[:FINAL_MAX_PER_PASS]:
         if now - first >= FINAL_RECHECK_S:
             continue
-        if land_live_game(league, row, now):
+        if land_live_game(league, row, now, cache=cache):
             landed += 1
     with _state_lock:
         # Prune landing bookkeeping older than two days of
@@ -1308,6 +1563,15 @@ def team_bundles_for_game(game, now=None):
     league = (game or {}).get("league")
     if league not in espn_feed.LEAGUES:
         return None
+    # Bundles are football / basketball machinery (the
+    # pregame leaders read them through basketball labels
+    # for every non-football sport). Hockey and soccer
+    # joined the registry for the live layer; they stay
+    # out of this door so no caller ever reads a hockey
+    # game through basketball vocabulary.
+    if LEAGUE_SPORT.get(league) not in ("football",
+                                        "basketball"):
+        return None
     away = team_bundle(league, game.get("away"), now)
     home = team_bundle(league, game.get("home"), now)
     if away is None and home is None:
@@ -1348,6 +1612,13 @@ def _bundle_candidates(now):
                 continue
             league = g.get("league")
             if league not in espn_feed.LEAGUES:
+                continue
+            # Football / basketball only — the same fence
+            # as team_bundles_for_game, so the crawl never
+            # spends pulls building bundles no reader may
+            # describe a hockey or soccer game with.
+            if LEAGUE_SPORT.get(league) not in (
+                    "football", "basketball"):
                 continue
             for side in ("away", "home"):
                 name = g.get(side)
