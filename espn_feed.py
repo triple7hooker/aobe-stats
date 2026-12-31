@@ -62,15 +62,23 @@ BASE = "https://site.api.espn.com/apis/site/v2/sports"
 #
 # NAMED NEXT LAYER (Randy, Dec 25, 2026 — design for these,
 # do not build them in the cutover; see STAGE.md addendum):
-# soccer (EPL, La Liga, Bundesliga, Serie A, Ligue 1, MLS,
-# Liga MX, UEFA Champions League — needs a soccer parser
-# family), MLB, college baseball (only if the feed carries
-# it), WNBA (basketball family — a registry entry plus a
-# slate-side league the app does not carry yet), UFC (its
-# own family; the scoreboard answers only with the browser
-# UA this module always sends), NASCAR (ESPN's racing
-# endpoints are dead — source unproven; February/Daytona is
-# its proof window; design for it, promise nothing).
+# MLB, college baseball (only if the feed carries it), WNBA
+# (basketball family — a registry entry plus a slate-side
+# league the app does not carry yet), UFC (its own family;
+# the scoreboard answers only with the browser UA this
+# module always sends), NASCAR (ESPN's racing endpoints are
+# dead — source unproven; February/Daytona is its proof
+# window; design for it, promise nothing).
+#
+# BUILT Dec 30, 2026 (expansion stage): NHL (hockey family —
+# scores stay on the NHL's own feed via nhl_feed.py; this
+# entry exists so the pipe's live layer can read ESPN NHL
+# summaries for the deep game-page stats) and SOCCER (ten
+# leagues, soccer family: scoreboards + summaries incl.
+# team totals and scoring plays, proven live Dec 30, 2026
+# against all ten slugs below — every one answered 200 with
+# its own league name; EPL carried 7 events that day, the
+# rest were between matchdays, an honest zero).
 LEAGUES = {
     "NFL": {"family": "football", "path": "football/nfl",
             "groups": None, "period_minutes": 15.0,
@@ -86,6 +94,39 @@ LEAGUES = {
               "path": "basketball/mens-college-basketball",
               "groups": "50", "period_minutes": 20.0,
               "periods": 2},
+    "NHL": {"family": "hockey", "path": "hockey/nhl",
+            "groups": None, "period_minutes": 20.0,
+            "periods": 3},
+    "EPL": {"family": "soccer", "path": "soccer/eng.1",
+            "groups": None, "period_minutes": 45.0,
+            "periods": 2},
+    "LALIGA": {"family": "soccer", "path": "soccer/esp.1",
+               "groups": None, "period_minutes": 45.0,
+               "periods": 2},
+    "BUNDESLIGA": {"family": "soccer", "path": "soccer/ger.1",
+                   "groups": None, "period_minutes": 45.0,
+                   "periods": 2},
+    "SERIEA": {"family": "soccer", "path": "soccer/ita.1",
+               "groups": None, "period_minutes": 45.0,
+               "periods": 2},
+    "LIGUE1": {"family": "soccer", "path": "soccer/fra.1",
+               "groups": None, "period_minutes": 45.0,
+               "periods": 2},
+    "MLS": {"family": "soccer", "path": "soccer/usa.1",
+            "groups": None, "period_minutes": 45.0,
+            "periods": 2},
+    "LIGAMX": {"family": "soccer", "path": "soccer/mex.1",
+               "groups": None, "period_minutes": 45.0,
+               "periods": 2},
+    "UCL": {"family": "soccer", "path": "soccer/uefa.champions",
+            "groups": None, "period_minutes": 45.0,
+            "periods": 2},
+    "UEL": {"family": "soccer", "path": "soccer/uefa.europa",
+            "groups": None, "period_minutes": 45.0,
+            "periods": 2},
+    "WCUP": {"family": "soccer", "path": "soccer/fifa.world",
+             "groups": None, "period_minutes": 45.0,
+             "periods": 2},
 }
 
 _STATE_MAP = {"pre": "upcoming", "in": "live", "post": "final"}
@@ -114,19 +155,30 @@ def _urlopen(url, timeout):
         return resp.read()
 
 
-def fetch_json(url, timeout=8):
-    """(payload, None) on success, (None, reason) on any
-    failure. Reasons are short ledger vocabulary: the HTTP
-    status when there is one, the exception class otherwise,
-    "bad-json" for an undecodable body. Never raises."""
+def fetch_body(url, timeout=8):
+    """(body_bytes, None) on success, (None, reason) on any
+    failure — fetch_json's transport half, exposed for the
+    one adapter whose feed is not plain JSON (ahl_feed's
+    JSONP-wrapped gameSummary). Same opener seam, same
+    reason vocabulary. Never raises."""
     opener = _opener or _urlopen
     try:
-        body = opener(url, timeout)
+        return opener(url, timeout), None
     except Exception as exc:
         code = getattr(exc, "code", None)
         if code:
             return None, f"http-{code}"
         return None, f"fetch-{exc.__class__.__name__}"
+
+
+def fetch_json(url, timeout=8):
+    """(payload, None) on success, (None, reason) on any
+    failure. Reasons are short ledger vocabulary: the HTTP
+    status when there is one, the exception class otherwise,
+    "bad-json" for an undecodable body. Never raises."""
+    body, err = fetch_body(url, timeout)
+    if body is None:
+        return None, err
     try:
         if isinstance(body, (bytes, bytearray)):
             body = body.decode("utf-8", "replace")
@@ -507,6 +559,57 @@ def _af_player_line(group_name, keys, stats, out):
             out[label] = value
 
 
+def _hk_player_line(group_name, keys, stats):
+    """One hockey box-score line -> (site-label stats, toi,
+    is_goalie). Skater groups (forwards / defenses) speak
+    the G / A / Pts / +/- / Shots vocabulary; the goalies
+    group speaks Saves / Shots Against / Goals Against /
+    SV%. Points are goals + assists — arithmetic on printed
+    numbers, the same derivation bb_summary_inputs runs for
+    a missing points total. A goalie who never entered
+    (no time on ice, no shots faced) returns empty stats
+    and is dropped by the caller, like any line with no
+    numbers. TOI rides along as the printed clock string;
+    it is a display value, never a counting stat."""
+    raw = dict(zip(keys or [], stats or []))
+    toi = raw.get("timeOnIce")
+    if not isinstance(toi, str) or not toi:
+        toi = None
+    if group_name == "goalies":
+        saves = _fnum(raw.get("saves"))
+        against = _fnum(raw.get("shotsAgainst"))
+        ga = _fnum(raw.get("goalsAgainst"))
+        if toi in (None, "0:00") and not against:
+            return {}, toi, True
+        out = {}
+        if saves is not None:
+            out["Saves"] = saves
+        if against is not None:
+            out["Shots Against"] = against
+        if ga is not None:
+            out["Goals Against"] = ga
+        pct = raw.get("savePct")
+        if isinstance(pct, str) and pct:
+            out["SV%"] = pct
+        return out, toi, True
+    out = {}
+    goals = _fnum(raw.get("goals"))
+    assists = _fnum(raw.get("assists"))
+    if goals is not None:
+        out["G"] = goals
+    if assists is not None:
+        out["A"] = assists
+    if goals is not None and assists is not None:
+        out["Pts"] = goals + assists
+    pm = _fnum(raw.get("plusMinus"))
+    if pm is not None:
+        out["+/-"] = pm
+    shots = _fnum(raw.get("shotsTotal"))
+    if shots is not None:
+        out["Shots"] = shots
+    return out, toi, False
+
+
 def parse_box_players(payload, league):
     """Summary payload -> {side: [player, ...]} where each
     player is {pid, name, position, starter, stats, minutes,
@@ -556,7 +659,8 @@ def parse_box_players(payload, league):
                         or "",
                         "starter": entry.get("starter"),
                         "stats": {}, "minutes": None,
-                        "fg": None,
+                        "fg": None, "goalie": False,
+                        "toi": None,
                     }
                     order.append(pid)
                 player = merged[pid]
@@ -568,6 +672,15 @@ def parse_box_players(payload, league):
                         player["minutes"] = minutes
                     if fg is not None:
                         player["fg"] = fg
+                elif family == "hockey":
+                    stats, toi, goalie = _hk_player_line(
+                        group.get("name"), group.get("keys"),
+                        entry.get("stats"))
+                    player["stats"].update(stats)
+                    if toi is not None:
+                        player["toi"] = toi
+                    if goalie:
+                        player["goalie"] = True
                 else:
                     _af_player_line(group.get("name"),
                                     group.get("keys"),
@@ -577,6 +690,54 @@ def parse_box_players(payload, league):
             player = merged[pid]
             if player["stats"]:
                 out[side].append(player)
+    return out
+
+
+def _parse_scoring(comp, family):
+    """Scoring plays from a summary header competition ->
+    [{label, text, side}] in feed order (soccer only today;
+    every other family returns []). The competition's
+    details carry the feed's own scoringPlay flags: the
+    clock it prints ("21'"), the scorer it names, and its
+    penalty / own-goal flags. A detail the feed did not
+    flag as a scoring play, or one naming no athlete, is
+    not a goal this layer can honestly list and is skipped.
+    The side resolves through the competition's own
+    competitors, never by name matching."""
+    if family != "soccer" or not isinstance(comp, dict):
+        return []
+    sides = {}
+    for c in comp.get("competitors") or []:
+        if isinstance(c, dict):
+            tid = str((c.get("team") or {}).get("id") or "")
+            if tid and c.get("homeAway") in ("away", "home"):
+                sides[tid] = c["homeAway"]
+    out = []
+    for det in comp.get("details") or []:
+        if not isinstance(det, dict) \
+                or not det.get("scoringPlay"):
+            continue
+        parts = det.get("participants") or []
+        athlete = ((parts[0] or {}).get("athlete")
+                   if parts and isinstance(parts[0], dict)
+                   else None) or {}
+        name = athlete.get("displayName") or ""
+        team = det.get("team") or {}
+        if not name:
+            continue
+        text = name
+        if team.get("displayName"):
+            text += f" ({team['displayName']})"
+        if det.get("penaltyKick"):
+            text += " (pen)"
+        if det.get("ownGoal"):
+            text += " (OG)"
+        out.append({
+            "label": (det.get("clock") or {}).get(
+                "displayValue") or "",
+            "text": text,
+            "side": sides.get(str(team.get("id") or "")),
+        })
     return out
 
 
@@ -633,6 +794,8 @@ def parse_summary(payload, league):
         "scores": scores, "team_names": names,
         "team_stats": team_stats,
         "players": parse_box_players(payload, league),
+        "scoring": _parse_scoring(
+            comp, (LEAGUES.get(league) or {}).get("family")),
     }
 
 
@@ -694,6 +857,72 @@ def bb_summary_inputs(stats, points):
     return {"fgm": fgm, "fga": fga, "fta": fta, "tov": tov,
             "oreb": oreb, "dreb": dreb, "tpm": tpm,
             "pts": float(points)}
+
+
+def hk_summary_labels(stats):
+    """One side's NHL summary team totals ({espn_name:
+    displayValue}) -> the site's hockey label vocabulary
+    {label: display string}, or None when the side carries
+    no shots line — the counting stat the whole grid hangs
+    on. Labels the feed did not print for this side are
+    absent, never zero-filled: the pipe keeps only labels
+    both sides carry, so a missing line narrows the grid
+    instead of inventing a number. Power Play prints as
+    goals/opportunities ("2/4"), the way the feed counts
+    it; Faceoff % takes its percent sign."""
+    if not stats:
+        return None
+    if _fnum(stats.get("shotsTotal")) is None:
+        return None
+    out = {"Shots": str(stats["shotsTotal"]).strip()}
+    for key, label in (("hits", "Hits"),
+                       ("blockedShots", "Blocked Shots"),
+                       ("takeaways", "Takeaways"),
+                       ("giveaways", "Giveaways"),
+                       ("penaltyMinutes", "Penalty Minutes")):
+        value = stats.get(key)
+        if value is not None and str(value).strip() != "":
+            out[label] = str(value).strip()
+    faceoff = stats.get("faceoffPercent")
+    if faceoff is not None and str(faceoff).strip() != "":
+        out["Faceoff %"] = str(faceoff).strip() + "%"
+    pp_g = stats.get("powerPlayGoals")
+    pp_o = stats.get("powerPlayOpportunities")
+    if pp_g is not None and pp_o is not None:
+        out["Power Play"] = f"{str(pp_g).strip()}/" \
+                            f"{str(pp_o).strip()}"
+    return out
+
+
+def sc_summary_labels(stats):
+    """One side's soccer summary team totals -> the site's
+    soccer label vocabulary {label: display string}, or
+    None when the side carries neither possession nor a
+    shots line (a pre-game summary has no totals at all,
+    and an empty grid is the honest answer there). Same
+    absence rule as the hockey builder: unprinted labels
+    are absent, never zero-filled."""
+    if not stats:
+        return None
+    if _fnum(stats.get("possessionPct")) is None \
+            and _fnum(stats.get("totalShots")) is None:
+        return None
+    out = {}
+    poss = stats.get("possessionPct")
+    if poss is not None and str(poss).strip() != "":
+        out["Possession"] = str(poss).strip() + "%"
+    for key, label in (("totalShots", "Shots"),
+                       ("shotsOnTarget", "Shots on Target"),
+                       ("wonCorners", "Corners"),
+                       ("foulsCommitted", "Fouls"),
+                       ("yellowCards", "Yellow Cards"),
+                       ("redCards", "Red Cards"),
+                       ("offsides", "Offsides"),
+                       ("saves", "Saves")):
+        value = stats.get(key)
+        if value is not None and str(value).strip() != "":
+            out[label] = str(value).strip()
+    return out
 
 
 def parse_schedule(payload, team_id):
