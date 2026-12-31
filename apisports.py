@@ -85,6 +85,7 @@ import json
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -1665,12 +1666,13 @@ _live_seen = {}  # (api, game id) -> [snapshot, first_seen_epoch]
 # load in between pointing at a service restart). The trackers
 # are therefore mirrored into the app's durable store: the same
 # Turso (libSQL) database app.py keeps accounts in when
-# TURSO_DATABASE_URL is set — read from the same env vars, so no
-# app.py change is needed — or a SQLite file named by
-# AOBE_GUARD_STATE_DB (tests / local runs). With neither
-# configured there is no durable store to write to (app.py's own
-# local fallback file is wiped by the same restart), and the
-# guards behave exactly as before: in-memory only.
+# TURSO_DATABASE_URL is set — reached through app.py's guarded
+# connection factory since Dec 30, 2026 (FW1; see _guard_connect)
+# — or a SQLite file named by AOBE_GUARD_STATE_DB (tests / local
+# runs). With neither configured there is no durable store to
+# write to (app.py's own local fallback file is wiped by the
+# same restart), and the guards behave exactly as before:
+# in-memory only.
 #
 # One row per tracked game in guard_state; payload is JSON of
 # the key's combined tracker state:
@@ -1718,14 +1720,32 @@ def _guard_connect():
     """A fresh connection to the durable store with the sqlite3
     surface (execute/commit/close), or None when no store is
     configured. Raises on a configured-but-broken store; callers
-    treat that as "fall back to memory"."""
+    treat that as "fall back to memory".
+
+    FW1 (Dec 30, 2026): the Turso leg NEVER opens a raw
+    libsql connection here any more. This store used to read
+    TURSO_DATABASE_URL itself and connect unguarded — a
+    second, invisible door into the same database, and the
+    door that wedged page builds during the Dec 30 outage
+    investigation (the app's own _db() guard had already
+    fallen back to local while this path kept dialing the
+    hanging sqld). The guard store now borrows the app's
+    connection factory, which serves the remote only behind
+    its proof-of-life guard and local SQLite otherwise —
+    one door, one guard. The app's local fallback file is
+    an acceptable home for guard rows during an outage
+    (they are restart-insurance, re-observed on the next
+    poll), and with the app module not loaded (tooling and
+    tests import apisports standalone) there is no guarded
+    door to borrow, so the store reports unconfigured —
+    in-memory behavior, exactly the documented fallback —
+    rather than opening an unguarded connection."""
     url = os.environ.get("TURSO_DATABASE_URL", "").strip()
     if url:
-        import libsql
-        token = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
-        if token:
-            return libsql.connect(url, auth_token=token)
-        return libsql.connect(url)
+        _app = sys.modules.get("app")
+        if _app is not None and hasattr(_app, "_db"):
+            return _app._db()
+        return None
     path = os.environ.get("AOBE_GUARD_STATE_DB", "").strip()
     if path:
         import sqlite3
