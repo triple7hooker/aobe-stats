@@ -6986,6 +6986,7 @@ btn.addEventListener("click",function(){
 <script>
 (function(){var s=window.BB_LIVE;if(!s)return;
 function swap(){var box=document.getElementById('bb-board');if(!box)return;
+var vid=box.querySelector('video');if(vid&&!vid.paused&&!vid.ended)return;
 var url=location.pathname+location.search+
 (location.search?'&':'?')+'fragment=board';
 fetch(url,{cache:'no-store'}).then(function(r){return r.ok?r.text():null;})
