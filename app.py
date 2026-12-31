@@ -20,6 +20,8 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -278,10 +280,19 @@ class _TursoCursor:
 
 
 class _TursoConn:
-    """Wraps a libsql connection with the sqlite3 surface app.py uses."""
+    """Wraps a libsql connection with the sqlite3 surface app.py uses.
 
-    def __init__(self, raw):
+    `on_error` (FW1, Dec 30, 2026) is the remote-health hook:
+    when a statement fails with what looks like a LINK error
+    (see _looks_like_link_error), the wrapper tells the guard
+    so the next _db() serves local SQLite instead of sending
+    another worker into the hang. SQL-semantic errors (a bad
+    column name, a constraint) are the caller's business and
+    never trip the guard."""
+
+    def __init__(self, raw, on_error=None):
         self._raw = raw
+        self._on_error = on_error
 
     def execute(self, sql, params=()):
         try:
@@ -289,6 +300,13 @@ class _TursoConn:
         except Exception as exc:
             if "UNIQUE constraint" in str(exc):
                 raise sqlite3.IntegrityError(str(exc)) from exc
+            if self._on_error is not None \
+                    and _looks_like_link_error(exc):
+                try:
+                    self._on_error(
+                        f"query failed: {exc.__class__.__name__}")
+                except Exception:
+                    pass
             raise
         return _TursoCursor(cur)
 
@@ -311,13 +329,24 @@ class _TursoConn:
 # The target key (Turso URL or DB_PATH) keeps tests that
 # re-point DB_PATH mid-process correct: a new target gets
 # its schema on first use, exactly as before.
+# FW1 (Dec 30, 2026): the single "current target" slot
+# became a SET of applied targets. The fail-fast guard
+# below flips _db() between the remote and the local file
+# as the remote's health changes; with a one-slot memory
+# every flip would re-run the whole schema (a dozen remote
+# round trips on the request path), while a set lets each
+# target keep its schema and the flip costs one membership
+# check. A target's schema is applied on its first use in
+# the process and never needs re-applying — CREATE TABLE
+# IF NOT EXISTS made it idempotent anyway; this just stops
+# paying for the proof on every flip.
 _SCHEMA_LOCK = threading.Lock()
-_SCHEMA_TARGET = {"key": None}
+_SCHEMA_TARGETS = set()
 
 
 def _apply_schema(conn, target):
     with _SCHEMA_LOCK:
-        if _SCHEMA_TARGET["key"] == target:
+        if target in _SCHEMA_TARGETS:
             return
         conn.execute(
             "CREATE TABLE IF NOT EXISTS users ("
@@ -396,22 +425,205 @@ def _apply_schema(conn, target):
             if name not in user_cols:
                 conn.execute(
                     f"ALTER TABLE users ADD COLUMN {name} {decl}")
-        _SCHEMA_TARGET["key"] = target
+        _SCHEMA_TARGETS.add(target)
+
+# ---------------------------------------------------------------------------
+# FW1 — remote fail-fast + automatic local fallback (Dec 30, 2026).
+#
+# Tonight's outage, proven live: TURSO_DATABASE_URL points at a
+# self-hosted sqld whose connection HANGS. The site was saved by
+# hand — emptying the Turso env vars so the app fell back to
+# local SQLite. The guard makes that save automatic, and its
+# shape is dictated by two facts proven against the installed
+# libsql client (0.1.11) on Dec 30, 2026:
+#
+# * The client's own `timeout` option does NOT bound the wait:
+#   against a silent TCP server (accepts, never speaks) a
+#   connect with timeout=2 had still not returned after 90s.
+#   A refused port, by contrast, raises instantly.
+# * Worse, the native connect can freeze the WHOLE PROCESS:
+#   with the attempt on a side thread, the main thread printed
+#   zero heartbeats in 25s — the call holds the interpreter
+#   and never gives it back. No in-process guard (thread +
+#   join deadline) can survive that, so the proof of life
+#   below runs in a CHILD PROCESS the parent can kill.
+#
+# The guard, then:
+#
+# * _db() serves the remote ONLY while a child-process probe
+#   (connect + SELECT 1) has succeeded within the health
+#   window (_DB_REMOTE_HEALTH_S). When the stamp is stale,
+#   the first caller pays one bounded probe (subprocess,
+#   hard-killed at the deadline); everyone else in the
+#   window connects directly, and a caller that finds a
+#   probe already in flight serves local rather than wait.
+# * Any failure — probe timeout/refusal, an exception at
+#   connect, or a link-looking error on a later statement
+#   (the _TursoConn hook above) — marks the remote DOWN for
+#   _DB_REMOTE_COOLDOWN_S. During the cooldown every _db()
+#   serves the local SQLite file without touching the
+#   remote; the local file is always schema-ready (see
+#   _SCHEMA_TARGETS), so the worst case for any request is
+#   the local answer.
+# * After the cooldown the next stale-window caller probes
+#   again: a healed remote is picked back up automatically,
+#   no restart, no human.
+#
+# Residual risk, stated plainly (BUILD-NOTES.md, Phase 2):
+# a remote call made INSIDE a fresh health window can still
+# freeze its worker if sqld goes silent at exactly that
+# moment — with this client build that freeze is not
+# survivable in-process. Gunicorn's worker timeout is the
+# backstop there; the blast radius is one worker until the
+# stamp goes stale and the probe flips the process to
+# local, instead of every worker wedging on every request
+# forever, which is what happened tonight.
+#
+# The bounds are env-tunable for the deploy, with tonight's
+# lessons as the defaults: 3s to prove a connection, a 20s
+# health window, 120s before re-probing a failed remote.
+_DB_REMOTE_TIMEOUT_S = float(
+    os.environ.get("AOBE_DB_REMOTE_TIMEOUT_S", "") or 3.0)
+_DB_REMOTE_HEALTH_S = float(
+    os.environ.get("AOBE_DB_REMOTE_HEALTH_S", "") or 20.0)
+_DB_REMOTE_COOLDOWN_S = float(
+    os.environ.get("AOBE_DB_REMOTE_COOLDOWN_S", "") or 120.0)
+_DB_REMOTE = {"down_until": 0.0, "ok_until": 0.0,
+              "probing": False}
+_DB_REMOTE_LOCK = threading.Lock()
+
+# SQL-semantic error markers: a statement the DATABASE
+# rejected (as opposed to a statement the LINK never
+# delivered). These never trip the guard.
+_SQL_ERROR_MARKERS = ("no such", "syntax", "constraint",
+                      "datatype", "readonly", "near \"",
+                      "already exists", "interrupted")
+
+
+def _looks_like_link_error(exc):
+    """True when a libsql failure reads as the connection,
+    not the SQL: refused / reset / timed out / unreachable /
+    an HTTP-layer error from the sqld endpoint. Unknown
+    errors count as link errors — the fail-safe direction:
+    a wrongly tripped guard costs a cooldown of local
+    answers, while a missed one costs the site."""
+    msg = str(exc).lower()
+    if any(m in msg for m in _SQL_ERROR_MARKERS):
+        return False
+    return True
+
+
+def _remote_down():
+    with _DB_REMOTE_LOCK:
+        return time.time() < _DB_REMOTE["down_until"]
+
+
+def _mark_remote_down(reason):
+    with _DB_REMOTE_LOCK:
+        until = time.time() + _DB_REMOTE_COOLDOWN_S
+        fresh = until > _DB_REMOTE["down_until"]
+        if fresh:
+            _DB_REMOTE["down_until"] = until
+    if fresh:
+        print(f"[aobe-stats] DB GUARD: remote marked down "
+              f"({reason}); serving local SQLite for "
+              f"{_DB_REMOTE_COOLDOWN_S:.0f}s", flush=True)
+
+
+_PROBE_CODE = (
+    "import libsql, os\n"
+    "kw = {'timeout': float(os.environ.get("
+    "'AOBE_PROBE_TIMEOUT', '3'))}\n"
+    "tok = os.environ.get('AOBE_PROBE_TOKEN')\n"
+    "if tok:\n"
+    "    kw['auth_token'] = tok\n"
+    "c = libsql.connect(os.environ['AOBE_PROBE_URL'], **kw)\n"
+    "c.execute('SELECT 1').fetchone()\n"
+    "print('ok')\n"
+)
+
+
+def _probe_remote():
+    """The remote's proof of life, run in a CHILD PROCESS:
+    connect + SELECT 1, exit 0 with "ok" on success. The
+    child exists because the client can freeze its whole
+    process on a silent endpoint (see the FW1 header) — a
+    child the parent can hard-kill at the deadline is the
+    only bounded wait available. The URL and token reach
+    the child through its environment (the same values this
+    process already holds from its own environment; nothing
+    new is exposed). Returns True only on a clean proof."""
+    env = dict(os.environ)
+    env["AOBE_PROBE_URL"] = TURSO_URL
+    env["AOBE_PROBE_TIMEOUT"] = str(_DB_REMOTE_TIMEOUT_S)
+    if TURSO_TOKEN:
+        env["AOBE_PROBE_TOKEN"] = TURSO_TOKEN
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _PROBE_CODE],
+            capture_output=True,
+            timeout=_DB_REMOTE_TIMEOUT_S + 3.0, env=env)
+    except Exception:
+        return False
+    return done.returncode == 0 and b"ok" in done.stdout
+
+
+def _remote_connect():
+    """A remote connection, or None when the remote is not
+    currently proven healthy. The health gate: a successful
+    child-process probe within _DB_REMOTE_HEALTH_S. A caller
+    that finds the stamp stale runs the probe itself (one
+    at a time — a caller that finds a probe in flight
+    serves local instead of waiting); a failed probe marks
+    the remote down for the cooldown. The direct connect
+    after a fresh stamp is the operation the probe just
+    proved, on the same endpoint, seconds apart."""
+    now = time.time()
+    with _DB_REMOTE_LOCK:
+        if now < _DB_REMOTE["down_until"]:
+            return None
+        fresh = now < _DB_REMOTE["ok_until"]
+        if not fresh:
+            if _DB_REMOTE["probing"]:
+                return None
+            _DB_REMOTE["probing"] = True
+    if not fresh:
+        try:
+            ok = _probe_remote()
+        finally:
+            with _DB_REMOTE_LOCK:
+                _DB_REMOTE["probing"] = False
+        if not ok:
+            _mark_remote_down("proof-of-life probe failed")
+            return None
+        with _DB_REMOTE_LOCK:
+            _DB_REMOTE["ok_until"] = \
+                time.time() + _DB_REMOTE_HEALTH_S
+    try:
+        import libsql
+        kwargs = {"timeout": _DB_REMOTE_TIMEOUT_S}
+        if TURSO_TOKEN:
+            kwargs["auth_token"] = TURSO_TOKEN
+        raw = libsql.connect(TURSO_URL, **kwargs)
+    except Exception as exc:
+        _mark_remote_down(
+            f"connect failed: {exc.__class__.__name__}")
+        return None
+    return _TursoConn(raw, on_error=_mark_remote_down)
+
 
 def _db():
-    if TURSO_URL:
-        import libsql
-        if TURSO_TOKEN:
-            conn = _TursoConn(libsql.connect(TURSO_URL,
-                                             auth_token=TURSO_TOKEN))
-        else:
-            conn = _TursoConn(libsql.connect(TURSO_URL))
-    else:
+    conn = None
+    target = DB_PATH
+    if TURSO_URL and not _remote_down():
+        conn = _remote_connect()
+        if conn is not None:
+            target = TURSO_URL
+    if conn is None:
         os.makedirs(DATA_DIR, exist_ok=True)
         conn = sqlite3.connect(DB_PATH)
         conn.row_factory = sqlite3.Row
-    target = TURSO_URL or DB_PATH
-    if _SCHEMA_TARGET["key"] != target:
+    if target not in _SCHEMA_TARGETS:
         _apply_schema(conn, target)
     return conn
 
@@ -565,6 +777,18 @@ def admin_backup():
         "store_taps": [dict(r) for r in
                        conn.execute("SELECT * FROM store_taps")],
         "slip_items": [dict(r) for r in conn.execute("SELECT * FROM slip_items")],
+        # FW2 (Dec 30, 2026): the owner's billboard rides
+        # the backup too. The net used to cover accounts
+        # only, so the guard that restored the four members
+        # after the Dec 30 wipe could never bring the sign
+        # back — the settings table was simply not in the
+        # export. Only the two billboard keys ride along:
+        # the sign is the owner's voice on every page, and
+        # the board snapshots / alert state have their own
+        # stores and their own recovery.
+        "settings": [dict(r) for r in conn.execute(
+            "SELECT * FROM settings WHERE key IN (?, ?)",
+            (_BILLBOARD_KEY, _BILLBOARD_TONE_KEY))],
     }
     conn.close()
     return jsonify(data)
@@ -609,9 +833,39 @@ def admin_restore():
              r.get("source_url", ""), r.get("market", ""),
              r.get("stat_key", ""), r.get("line"), r.get("side", ""),
              r.get("game_id"), r.get("player_key", "")))
+    # FW2 (Dec 30, 2026): the billboard comes back from the
+    # backup — but a restore only ever FILLS A BLANK. A
+    # backup value lands when the live row is missing or
+    # empty; it never overwrites a message that is set
+    # right now (the live database wins over any backup),
+    # and an empty backup value restores nothing (a backup
+    # taken while the sign was blank must not clear a sign
+    # set since). That pair of rules is the whole lesson of
+    # the Dec 30 blanks: a restart, a wipe, or a restore
+    # can leave the sign as it was or bring a lost one
+    # back — never blank a set one.
+    for r in data.get("settings", []):
+        key = r.get("key") or ""
+        value = r.get("value") or ""
+        if key not in (_BILLBOARD_KEY, _BILLBOARD_TONE_KEY) \
+                or not value:
+            continue
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = "
+            "excluded.value WHERE settings.value = ''",
+            (key, value))
     conn.commit()
     count = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
     conn.close()
+    # Re-read the sign from the store so this process
+    # serves the restored value on the next page, not a
+    # stale cache.
+    try:
+        _billboard_get(force=True)
+        _billboard_tone_on(force=True)
+    except Exception:
+        pass
     return jsonify({"ok": True, "users": count})
 
 
@@ -1289,6 +1543,17 @@ _BILLBOARD_KEY = "billboard_message"
 # were seen. The same TTL gates the tone and logo caches.
 _BILLBOARD_TTL = 60.0
 _billboard_cache = {"value": "", "at": 0.0}
+# FW2 (Dec 30, 2026): an EMPTY cached value gets a much
+# shorter leash than a set one. Tonight, on the fallback
+# database, every restart and every worker that had not
+# seen the set yet served the boot-empty cache for the
+# full 60s TTL — the owner set the apology and the sign
+# stayed blank for a minute at a time, over and over.
+# A set message keeps the Dec 17 speed fix (60s); an
+# empty one is re-checked against the store within
+# seconds, so a message set anywhere reaches every
+# worker fast and a healed store is picked back up.
+_BILLBOARD_EMPTY_TTL = 5.0
 
 # AOBE Alert logo bookends (owner rule, Dec 16 2026 — NOT
 # negotiable): Randy's AOBE Alert logo sits at the BEGINNING and
@@ -1316,19 +1581,33 @@ def _billboard_logo_ok():
 
 
 def _billboard_get(force=False):
+    """The owner's billboard message, from the durable
+    store. The DATABASE value wins: whenever the cache is
+    stale the store is read and its answer — set or
+    cleared — replaces the cache. FW2 (Dec 30, 2026): a
+    FAILED read is no longer cached as an empty sign. The
+    old code swallowed the exception, cached "" and
+    stamped it fresh for the full TTL, so one bad read at
+    boot (tonight: the wedged remote) blanked the sign for
+    a minute at a time even though the store held the
+    message. Now a failed read serves the last known value
+    and earns only the short empty-cache leash, so the
+    next read retries within seconds."""
     now = time.time()
-    if not force and now - _billboard_cache["at"] < _BILLBOARD_TTL:
-        return _billboard_cache["value"]
-    value = _billboard_cache["value"]
+    cached = _billboard_cache["value"]
+    ttl = _BILLBOARD_TTL if cached else _BILLBOARD_EMPTY_TTL
+    if not force and now - _billboard_cache["at"] < ttl:
+        return cached
     try:
         conn = _db()
         row = conn.execute(
             "SELECT value FROM settings WHERE key = ?",
             (_BILLBOARD_KEY,)).fetchone()
         conn.close()
-        value = (row["value"] or "") if row else ""
     except Exception:
-        pass
+        _billboard_cache.update(value=cached, at=now)
+        return cached
+    value = (row["value"] or "") if row else ""
     _billboard_cache.update(value=value, at=now)
     return value
 
@@ -2569,6 +2848,27 @@ def admin_billboard():
 #   out over EAS with event code CAE; a Colorado entry (state
 #   FIPS 08) links to the full CAP message, whose headline we
 #   show verbatim. Details link = that official CAP record.
+# * SILVER (Dec 30, 2026): Colorado's Silver Alert is CBI's
+#   Missing Senior Citizen Alert (est. 2006) — historically a
+#   media-notification program with NO EAS/IPAWS code of its
+#   own. The door opened in Aug 2024, when the FCC adopted a
+#   dedicated SAME event code for exactly this class: MEP
+#   (Missing and Endangered Persons, FCC-24-83), written to
+#   cover Silver Alerts and other endangered-missing-person
+#   activations. The ingest therefore accepts MEP-coded
+#   Colorado activations from the same IPAWS EAS feed, under
+#   EXACTLY the AMBER discipline — verbatim headline +
+#   description, sign takeover, expiry/cancel restore — one
+#   tier below AMBER (a missing child outranks a missing
+#   senior; both outrank weather). CBI publishes NO official
+#   machine-readable Silver Alert feed (checked Dec 30, 2026:
+#   cbi.colorado.gov/alerts is program prose; activations go
+#   out as media bulletins, email-signup notices, news
+#   releases and social posts — none of it structured, none
+#   of it carrying machine-readable expiry), so no second
+#   source is wired: MEP over IPAWS is the one door, and a
+#   generic code (LAE, LEW, or anything else) is NEVER read
+#   as a Silver Alert, whatever its text mentions.
 #
 # Polling rides the keeper thread (a gated step in _keeper_tick,
 # ~every 60 seconds, off the request path) and results are cached
@@ -2666,8 +2966,9 @@ _alert_lock = threading.Lock()
 # the FULL list of active weather alerts in display order —
 # the sign rotates through all of them back-to-back so none is
 # missed (owner's order, Dec 20, 2026).
-_alert_state = {"amber": None, "weather": None, "weather_alerts": [],
-                "amber_count": 0,
+_alert_state = {"amber": None, "silver": None, "weather": None,
+                "weather_alerts": [],
+                "amber_count": 0, "silver_count": 0,
                 "weather_count": 0, "last_poll": 0.0, "last_ok": 0.0,
                 "last_errors": ""}
 # Boot grace, shortened (Dec 16 hardening): the first poll comes
@@ -2850,11 +3151,33 @@ def _cap_text(root, name):
     return ""
 
 
-def _alert_from_cap(xml_text):
-    """One CAP message -> an AMBER alert dict, or None when the
-    message is not a live child-abduction alert (wrong status,
-    a cancel, no CAE event code, no Colorado geocode, or no
-    headline to show verbatim)."""
+# The SAME event codes this layer will EVER turn into a
+# person-alert, with the event name used when a CAP omits
+# its own: CAE (child abduction — AMBER) and, since Dec 30,
+# 2026, MEP (Missing and Endangered Persons — the FCC's
+# Aug 2024 code, FCC-24-83, adopted expressly to cover
+# Silver Alerts). Nothing else qualifies, ever: a generic
+# code (LAE, LEW, ADR…) is not a missing-person alert no
+# matter what its text mentions, and a false alert on this
+# board is the one unforgivable failure.
+_CAP_EVENT_DEFAULTS = {
+    "CAE": "Child Abduction Emergency",
+    "MEP": "Missing and Endangered Persons",
+}
+
+
+def _alert_from_cap(xml_text, code="CAE"):
+    """One CAP message -> a person-alert dict for the SAME
+    event `code` (CAE = AMBER, MEP = Silver), or None when
+    the message is not a live alert of that kind (wrong
+    status, a cancel, the code not among the message's
+    SAME event codes, no Colorado geocode, or no headline
+    to show verbatim). The discipline is identical for
+    both codes — it is the AMBER discipline, unchanged:
+    status Actual, msgType Alert/Update, a Colorado SAME
+    geocode (008xxx), and the CAP's own headline,
+    description, areas, expiry and identifier carried
+    through untouched."""
     root = ET.fromstring(xml_text)
     if _cap_text(root, "status") != "Actual":
         return None
@@ -2897,7 +3220,7 @@ def _alert_from_cap(xml_text):
                     vv = (child.text or "").strip()
             if vn == "SAME":
                 geos.append(vv)
-    if "CAE" not in codes:
+    if code not in codes:
         return None
     if not any(g.startswith("008") for g in geos):
         return None
@@ -2905,20 +3228,86 @@ def _alert_from_cap(xml_text):
     if not headline:
         return None
     return {"headline": headline,
-            # The CAP description is where an AMBER alert's
-            # life-safety details live — the child's description
-            # and age, the suspect, the vehicle and its tag.
-            # It rides with the alert so the sign can roll
-            # through ALL of it, verbatim (see _amber_sign_text).
+            # The CAP description is where the alert's
+            # life-safety details live — for AMBER the child's
+            # description and age, the suspect, the vehicle
+            # and its tag; for a Silver activation the missing
+            # senior's description, condition and last-seen
+            # facts. It rides with the alert so the sign can
+            # roll through ALL of it, verbatim (see
+            # _amber_sign_text / _silver_sign_text).
             "description": " ".join(
                 info_text("description").split()),
             "areas": " ".join(info_text("areaDesc").split()),
             "url": "",
             "expires": _alert_parse_ts(info_text("expires")),
-            "event": info_text("event") or "Child Abduction Emergency",
+            "event": info_text("event")
+            or _CAP_EVENT_DEFAULTS.get(code, ""),
             "severity": info_text("severity") or "",
             "sent": _alert_parse_ts(_cap_text(root, "sent")) or 0.0,
             "identifier": _cap_text(root, "identifier")}
+
+
+def _ipaws_leg(entries, code, prior, now, fetch, label):
+    """One IPAWS EAS leg — the AMBER discipline, shared
+    verbatim by CAE and MEP (Dec 30, 2026): from the feed
+    entries, take this code's Colorado activations, read
+    their CAPs (at most three), and the first one that
+    verifies as a live alert of this kind IS the leg's
+    alert. Returns (alert, count, errors).
+
+    The failure rules are the failproofing Randy ordered,
+    identical for both codes:
+    * A CAP that cannot be read at all gives NO verdict.
+      If the feed still lists an activation for this code
+      but at least one listed CAP was unreadable and none
+      verified, NEVER display anything unverified — and
+      never drop a verified alert over a network blip
+      either: keep the last verified alert while its CAP
+      link is still listed, and say so via the error line.
+    * When every listed CAP gave a verdict and none is a
+      live alert of this kind (expired, cancelled away,
+      wrong state), the clear is AUTHORITATIVE: the leg
+      empties, and the standing message comes back. A
+      cancel works exactly this way — IPAWS drops the
+      entry, the next poll clears the tier, no flash-loop:
+      the sign only ever shows the current poll's verified
+      state, replaced wholesale each cycle."""
+    errors = []
+    cands = [e for e in entries
+             if e["event"] == code and "08" in e["states"]
+             and e["link"]]
+    found = None
+    verdicts = 0
+    for e in cands[:3]:
+        try:
+            cap = _alert_from_cap(
+                _alert_fetch_retry(e["link"], fetch), code)
+            verdicts += 1
+        except Exception:
+            # Unreadable (fetch failed twice, or the CAP
+            # would not parse): NO verdict from this entry.
+            cap = None
+        if cap and not _alert_expired(cap, now):
+            cap["url"] = e["link"]
+            found = cap
+            break
+    if found is not None:
+        return found, 1, errors
+    if cands and verdicts < len(cands[:3]):
+        errors.append(
+            f"{label}: a listed CAP could not be fetched; "
+            "keeping the last verified alert, retrying "
+            "next check")
+        if (prior and prior.get("url")
+                in [e["link"] for e in cands]
+                and not _alert_expired(prior, now)):
+            return prior, 1, errors
+        return None, 0, errors
+    # The feed was read and every listed CAP gave a
+    # verdict — none is a live alert of this kind.
+    # Authoritative clear.
+    return None, 0, errors
 
 
 # --- Polling -----------------------------------------------------------------
@@ -3000,9 +3389,11 @@ def _alert_maybe_rehydrate():
                            if snap.get("weather") else [])
             _alert_state.update(
                 amber=snap.get("amber"),
+                silver=snap.get("silver"),
                 weather=snap.get("weather"),
                 weather_alerts=adopted,
                 amber_count=snap.get("amber_count") or 0,
+                silver_count=snap.get("silver_count") or 0,
                 weather_count=snap.get("weather_count") or 0)
     except Exception:
         pass
@@ -3032,6 +3423,8 @@ def _alerts_poll(fetch=None):
     weather_count = prior.get("weather_count") or 0
     amber = prior.get("amber")
     amber_count = prior.get("amber_count") or 0
+    silver = prior.get("silver")
+    silver_count = prior.get("silver_count") or 0
     try:
         payload = json.loads(_alert_fetch_retry(_NWS_ALERTS_URL,
                                                 fetch))
@@ -3045,56 +3438,36 @@ def _alerts_poll(fetch=None):
     try:
         entries = _ipaws_entries(
             _alert_fetch_retry(_IPAWS_FEED_URL, fetch))
-        cands = [e for e in entries
-                 if e["event"] == "CAE" and "08" in e["states"]
-                 and e["link"]]
-        amber_found = None
-        verdicts = 0
-        for e in cands[:3]:
-            try:
-                cap = _alert_from_cap(
-                    _alert_fetch_retry(e["link"], fetch))
-                verdicts += 1
-            except Exception:
-                # Unreadable (fetch failed twice, or the CAP
-                # would not parse): NO verdict from this entry.
-                cap = None
-            if cap and not _alert_expired(cap, now):
-                cap["url"] = e["link"]
-                amber_found = cap
-                break
-        if amber_found is not None:
-            amber, amber_count = amber_found, 1
-        elif cands and verdicts < len(cands[:3]):
-            # The feed still lists a Colorado AMBER activation
-            # but at least one listed CAP could not be read at
-            # all, and none verified. NEVER display anything
-            # unverified — and never drop a verified alert over
-            # a network blip either: keep the last verified
-            # alert while its CAP link is still listed (the
-            # next poll retries the fetch), and say so on the
-            # admin page via the error line.
-            errors.append(
-                "amber: a listed CAP could not be fetched; "
-                "keeping the last verified alert, retrying "
-                "next check")
-            if (amber and amber.get("url")
-                    in [e["link"] for e in cands]
-                    and not _alert_expired(amber, now)):
-                amber_count = 1
-            else:
-                amber, amber_count = None, 0
-        else:
-            # The feed was read and every listed CAP gave a
-            # verdict — none is a live Colorado AMBER alert.
-            # Authoritative clear.
-            amber, amber_count = None, 0
     except Exception as exc:
+        # The EAS feed itself could not be read: BOTH
+        # person-alert legs keep their last verified state
+        # (the amber/silver variables above stay untouched),
+        # and the failure is noted once per leg so the admin
+        # page shows each watch as troubled, not silent.
         errors.append(f"amber: {exc}")
+        errors.append(f"silver: {exc}")
+        entries = None
+    if entries is not None:
+        for code, label in (("CAE", "amber"), ("MEP", "silver")):
+            prior_alert = amber if label == "amber" else silver
+            try:
+                got, count, leg_errors = _ipaws_leg(
+                    entries, code, prior_alert, now, fetch,
+                    label)
+            except Exception as exc:
+                errors.append(f"{label}: {exc}")
+                continue
+            errors.extend(leg_errors)
+            if label == "amber":
+                amber, amber_count = got, count
+            else:
+                silver, silver_count = got, count
     with _alert_lock:
         _alert_state.update(
-            amber=amber, weather=weather, weather_alerts=weather_alerts,
+            amber=amber, silver=silver, weather=weather,
+            weather_alerts=weather_alerts,
             amber_count=amber_count,
+            silver_count=silver_count,
             weather_count=weather_count, last_poll=now,
             last_errors="; ".join(errors))
         if not errors:
@@ -3112,9 +3485,11 @@ def _alerts_poll(fetch=None):
             pass
     try:
         _bb_setting_set(_ALERT_SNAPSHOT_KEY, json.dumps({
-            "amber": amber, "weather": weather,
+            "amber": amber, "silver": silver,
+            "weather": weather,
             "weather_alerts": weather_alerts,
             "amber_count": amber_count,
+            "silver_count": silver_count,
             "weather_count": weather_count, "at": now}))
     except Exception:
         pass
@@ -3582,10 +3957,10 @@ def _push_count():
 # the sign rolls the FULL text.
 
 def _push_alert_key(kind, alert):
-    if kind == "amber":
+    if kind in ("amber", "silver"):
         ident = (alert.get("identifier") or alert.get("url")
                  or alert.get("headline") or "")
-        return "amber:" + str(ident)
+        return f"{kind}:" + str(ident)
     ident = (alert.get("url") or
              ((alert.get("headline") or "") + "|"
               + str(alert.get("sent") or "")))
@@ -3617,6 +3992,24 @@ def _push_payload_amber(alert):
     return {"title": title, "body": body, "url": "/",
             "kind": "amber",
             "tag": "aobe-" + _push_alert_key("amber", alert)}
+
+
+def _push_payload_silver(alert):
+    """The phone payload for a Silver Alert (Dec 30, 2026)
+    — _push_payload_amber's shape and rule, word for word:
+    the activation's own headline and full description,
+    verbatim, titled as what it is."""
+    title = "SILVER ALERT"
+    if alert.get("areas"):
+        title += " — " + alert["areas"]
+    body = alert["headline"]
+    if alert.get("description"):
+        body += " — " + alert["description"]
+    elif alert.get("areas"):
+        body += " — " + alert["areas"]
+    return {"title": title, "body": body, "url": "/",
+            "kind": "silver",
+            "tag": "aobe-" + _push_alert_key("silver", alert)}
 
 
 def _push_payload_emergency(message, unit=""):
@@ -3845,7 +4238,7 @@ def _push_on_poll():
     down pushes when the next poll sees it — at-least-once,
     never zero-times.
 
-    Weather and AMBER attach at the CUSTOMER level — the
+    Weather, AMBER and Silver attach at the CUSTOMER level — the
     district, the company: one subscription, one website, one
     warning area. They go to EVERY enrolled phone on the list,
     every school, every facility, always. The panic rings
@@ -3861,6 +4254,12 @@ def _push_on_poll():
         k = _push_alert_key("amber", amber)
         if k not in sent:
             payloads.append(_push_payload_amber(amber))
+            keys.append(k)
+    silver = snap.get("silver")
+    if silver:
+        k = _push_alert_key("silver", silver)
+        if k not in sent:
+            payloads.append(_push_payload_silver(silver))
             keys.append(k)
     for alert in snap.get("weather_alerts") or []:
         k = _push_alert_key("weather", alert)
@@ -4771,6 +5170,25 @@ def _amber_sign_text(alert):
     return text
 
 
+def _silver_sign_text(alert):
+    """The sign's text for a Silver Alert (an MEP
+    activation): the CAP headline verbatim, then the CAP's
+    own description — the missing senior's description,
+    condition, vehicle and last-seen facts — verbatim and
+    complete, in the same run, exactly the AMBER rule
+    (_amber_sign_text): a life can depend on those
+    details, so the sign rolls through ALL of them, never
+    a summary. When a CAP carries no description, its
+    areas stand in; with neither, the headline alone
+    shows, exactly as issued."""
+    text = alert["headline"]
+    if alert.get("description"):
+        text += " \u2014 " + alert["description"]
+    elif alert.get("areas"):
+        text += " \u2014 " + alert["areas"]
+    return text
+
+
 # ---------------------------------------------------------------------------
 # Down notice on the billboard (Dec 22, 2026 — owner's order).
 #
@@ -4870,11 +5288,13 @@ def _billboard_alerts(now=None):
     """The sign's full display queue: a list of (text, kind,
     lead, url) items, in the order the sign shows them.
     Priority: a district emergency (while one is active), then
-    test mode, then AMBER, then weather, then the owner's
-    message. District, test and AMBER are always a ONE-item
-    queue — each of them owns the sign outright while active
-    (AMBER first, always: the sign never rotates away from an
-    AMBER alert). Weather is the one rotating tier (owner's
+    test mode, then AMBER, then Silver (a verified MEP
+    activation, Dec 30, 2026), then weather, then the owner's
+    message. District, test, AMBER and Silver are always a
+    ONE-item queue — each of them owns the sign outright while
+    active (AMBER first, always: the sign never rotates away
+    from an AMBER alert; Silver likewise owns the sign below
+    AMBER's tier). Weather is the one rotating tier (owner's
     order, Dec 20, 2026): when several warnings are active at
     once, EVERY one of them is in the queue, in the poll's
     order (Extreme before Severe, then most recently sent),
@@ -4899,11 +5319,20 @@ def _billboard_alerts(now=None):
         return [(_ALERT_TEST_TEXT, "test", "\u26a0 TEST", "")]
     with _alert_lock:
         amber = _alert_state.get("amber")
+        silver = _alert_state.get("silver")
         weather = _alert_state.get("weather")
         weather_alerts = _alert_state.get("weather_alerts")
     if amber and not _alert_expired(amber, now):
         return [(_amber_sign_text(amber), "amber",
                  "\u26a0 AMBER ALERT", amber.get("url") or "")]
+    if silver and not _alert_expired(silver, now):
+        # Silver (Dec 30, 2026): a verified MEP activation
+        # owns the sign outright while active, one tier
+        # below AMBER — a missing child outranks a missing
+        # senior — and above weather, the down notice and
+        # the owner's message, exactly as AMBER does.
+        return [(_silver_sign_text(silver), "silver",
+                 "\u26a0 SILVER ALERT", silver.get("url") or "")]
     if not isinstance(weather_alerts, list) or not weather_alerts:
         # State from before the rotation build (or an adopted
         # old snapshot) carries only the lead alert — rotate
@@ -5049,8 +5478,10 @@ def _alert_admin_state(now=None):
         "stale_minutes": stale_minutes,
         "errors": snap.get("last_errors") or "",
         "amber": brief(snap.get("amber")),
+        "silver": brief(snap.get("silver")),
         "weather": brief(snap.get("weather")),
         "amber_count": snap.get("amber_count") or 0,
+        "silver_count": snap.get("silver_count") or 0,
         "weather_count": snap.get("weather_count") or 0,
         "test_active": test_until > now,
         "test_until_label": label(test_until),
@@ -5594,8 +6025,8 @@ def _leg_current_line(game_id, leg, players_cache):
 # Level 1: sports. Level 2: leagues inside the selected sport.
 # A league is in DATA_LEAGUES only when it runs on real data today
 # (NFL/NCAAF + NBA/NCAAB via API-Sports; NHL via the pipe's own
-# NHL feed since Dec 29, 2026 — scores only, see STATS_LEAGUES).
-# WNBA is wired the same way
+# NHL feed since Dec 29, 2026; AHL via HockeyTech and ten soccer
+# leagues via ESPN since Dec 30, 2026). WNBA is wired the same way
 # (Dec 10, 2026) ahead of its May season: the provider fetches it on
 # the same plan, and its slate simply stays empty until games exist.
 # Sports and leagues not in it open a coming-soon page instead — no
@@ -5620,8 +6051,10 @@ SPORT_LEAGUES = {
     "football": ["NFL", "NCAAF"],
     "basketball": ["NBA", "NCAAB", "WNBA"],
     "baseball": ["MLB"],
-    "hockey": ["NHL"],
-    "soccer": ["EPL", "MLS"],
+    "hockey": ["NHL", "AHL"],
+    "soccer": ["EPL", "LALIGA", "BUNDESLIGA", "SERIEA",
+               "LIGUE1", "MLS", "LIGAMX", "UCL", "UEL",
+               "WCUP"],
     "mma": ["UFC"],
     "golf": [],
     "tennis": [],
@@ -5629,19 +6062,31 @@ SPORT_LEAGUES = {
     "more": [],
 }
 LEAGUE_SPORT = {lg: sport for sport, lgs in SPORT_LEAGUES.items() for lg in lgs}
-DATA_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA", "NHL"]
+DATA_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA", "NHL",
+                "AHL", "EPL", "LALIGA", "BUNDESLIGA", "SERIEA",
+                "LIGUE1", "MLS", "LIGAMX", "UCL", "UEL", "WCUP"]
 
 # Leagues the deep-stats layers serve today — the glance grids,
-# the player lines, the Edge windows: the football/basketball
-# families, whose builders the pipe's warm/live layers speak.
-# NHL (Dec 29, 2026) runs SCORES ONLY on the NHL's own feed
-# (nhl_feed.py) while its grid build is built, so the
-# game-stats and Edge surfaces below count only these leagues:
-# a scores-only league must never read as a stats outage. NHL
-# joins this list the day its grids land, and not before.
-STATS_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA"]
+# the player lines, the Edge windows. Through Dec 29, 2026 this
+# was the football/basketball families only, and NHL ran scores
+# only: a scores-only league must never read as a stats outage.
+# Dec 30, 2026: the pipe's live layer lands summary grids (and
+# player lines for hockey) for NHL, AHL and the ten soccer
+# leagues, so they join this list the day their grids land —
+# the rule this comment always stated. One honest limit: the
+# pre-game season-rate warmer still speaks football/basketball
+# only, so hockey and soccer grids land from the summary at
+# tip-off / kickoff rather than before it; the game-stats
+# surface's warm-rotation rule reads partial upcoming coverage
+# as "stats landing" while any league's landings are fresh.
+STATS_LEAGUES = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA", "NHL",
+                 "AHL", "EPL", "LALIGA", "BUNDESLIGA", "SERIEA",
+                 "LIGUE1", "MLS", "LIGAMX", "UCL", "UEL", "WCUP"]
 
-LEAGUE_ORDER = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA", "NHL", "EPL", "MLS", "MLB"]
+LEAGUE_ORDER = ["NFL", "NCAAF", "NBA", "NCAAB", "WNBA", "NHL",
+                "AHL", "EPL", "LALIGA", "BUNDESLIGA", "SERIEA",
+                "LIGUE1", "MLS", "LIGAMX", "UCL", "UEL", "WCUP",
+                "MLB"]
 LEAGUE_NAMES = {
     "NFL": "NFL",
     "NCAAF": "College Football",
@@ -5649,8 +6094,17 @@ LEAGUE_NAMES = {
     "NCAAB": "College Basketball",
     "WNBA": "WNBA",
     "NHL": "NHL",
+    "AHL": "AHL",
     "EPL": "Premier League",
+    "LALIGA": "La Liga",
+    "BUNDESLIGA": "Bundesliga",
+    "SERIEA": "Serie A",
+    "LIGUE1": "Ligue 1",
     "MLS": "MLS",
+    "LIGAMX": "Liga MX",
+    "UCL": "Champions League",
+    "UEL": "Europa League",
+    "WCUP": "World Cup",
     "MLB": "MLB",
     "UFC": "UFC",
 }
@@ -6551,10 +7005,10 @@ table.log tr:nth-child(even) td { background:#fffdf7; }
   border-radius:6px; padding:1px 10px; margin-right:4px;
   white-space:nowrap; }
 .billboard .bb-details { color:#0057c2; white-space:nowrap; }
-.billboard.bb-amber, .billboard.bb-weather, .billboard.bb-test,
+.billboard.bb-amber, .billboard.bb-silver, .billboard.bb-weather, .billboard.bb-test,
 .billboard.bb-district {
   border-bottom: 4px solid #b00020; }
-.billboard.bb-amber.bb-flash, .billboard.bb-weather.bb-flash,
+.billboard.bb-amber.bb-flash, .billboard.bb-silver.bb-flash, .billboard.bb-weather.bb-flash,
 .billboard.bb-test.bb-flash, .billboard.bb-district.bb-flash {
   animation-duration: 2.2s; }
 @keyframes bbflash {
@@ -6739,7 +7193,7 @@ HEADER = """
   <div class="mathline">The law of averages is real. Trust the math. Before you bet.</div>
   <div class="sub">Hawks don't guess. They see.</div>
   <div class="sub">Hawk vision: every stat that decides the game, in one glance.</div>
-  <div class="sub">Live football and basketball stats — baseball, hockey, soccer and more coming soon</div>
+  <div class="sub">Live football, basketball, hockey and soccer stats — baseball and more coming soon</div>
 </div>
 <nav class="mainnav">
   <a class="{{ 'on' if request.path == '/' or request.path.startswith('/game') or request.path.startswith('/fight') else '' }}" href="{{ url_for('home') }}">Scores</a>
@@ -6770,7 +7224,7 @@ HEADER = """
 (function(){var b=document.querySelector('.billboard');if(!b)return;
 var i=b.querySelector('.bb-in');if(!i)return;
 var m=b.querySelector('.bb-mid');
-function bbToneShouldPlay(kind,toneOn){return kind==="test"||(!!toneOn&&(kind==="amber"||kind==="weather"||kind==="district"));}
+function bbToneShouldPlay(kind,toneOn){return kind==="test"||(!!toneOn&&(kind==="amber"||kind==="silver"||kind==="weather"||kind==="district"));}
 var bbCtx=null,bbArmed=false;
 function bbArmTone(){try{var AC=window.AudioContext||window.webkitAudioContext;
 if(!AC)return;if(!bbCtx){bbCtx=new AC();}
@@ -7413,7 +7867,7 @@ GAME = """<!doctype html>
 </div>
 {% endif %}
 
-<h3 class="block">The numbers that matter{% if g.status != 'live' %} · season rates{% endif %}</h3>
+<h3 class="block">The numbers that matter{% if g.status != 'live' and g.sport in ('football', 'basketball') %} · season rates{% endif %}</h3>
 {% if g.stats_stale_age %}
 <p class="factnote">Updating — showing the latest numbers we have{% if g.stats_stale_age >= 120 %} (from {{ (g.stats_stale_age // 60)|int }} min ago){% endif %}. Fresh numbers land the moment the feed answers again.</p>
 {% endif %}
@@ -7437,6 +7891,18 @@ GAME = """<!doctype html>
   </div>
   {% endfor %}
 </div>
+
+{% if g.scoring %}
+<h3 class="block">Scoring</h3>
+<div class="logwrap">
+<table class="log">
+  {% for s in g.scoring %}
+  <tr><td class="winlab">{{ s.label }}</td><td>{{ s.text }}</td></tr>
+  {% endfor %}
+</table>
+</div>
+<p class="factnote">Every goal, in the order the feed recorded it.</p>
+{% endif %}
 
 {% if pregame and pregame.team_form %}
 <div class="formlab">Team scoring · points per game</div>
@@ -7492,7 +7958,7 @@ GAME = """<!doctype html>
 <div class="propteam">{{ g.live_players[side].team }} · {{ g.live_players[side].abbr }}</div>
 <div class="logwrap">
 <table class="log">
-  <tr><th>Player</th>{% if g.sport == 'basketball' %}<th>Pts</th><th>Reb</th><th>Ast</th>{% else %}<th>Pass Yds</th><th>Rush Yds</th><th>Rec Yds</th>{% endif %}<th></th></tr>
+  <tr><th>Player</th>{% if g.sport == 'basketball' %}<th>Pts</th><th>Reb</th><th>Ast</th>{% elif g.sport == 'hockey' %}<th>G</th><th>A</th><th>Pts</th><th>+/-</th><th>Shots</th>{% else %}<th>Pass Yds</th><th>Rush Yds</th><th>Rec Yds</th>{% endif %}<th></th></tr>
   {% for r in g.live_players[side].rows %}
   <tr>
     <td>{{ r.name }}{% if r.position %} <span class="lppos">{{ r.position }}</span>{% endif %}</td>
@@ -7500,6 +7966,12 @@ GAME = """<!doctype html>
     <td>{% if r.pts is not none %}<span class="lpnum">{{ r.pts }}</span>{% if r.pts_sub %}<span class="lpsub">{{ r.pts_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
     <td>{% if r.reb is not none %}<span class="lpnum">{{ r.reb }}</span>{% if r.reb_sub %}<span class="lpsub">{{ r.reb_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
     <td>{% if r.ast is not none %}<span class="lpnum">{{ r.ast }}</span>{% if r.ast_sub %}<span class="lpsub">{{ r.ast_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
+    {% elif g.sport == 'hockey' %}
+    <td>{% if r.g is not none %}<span class="lpnum">{{ r.g }}</span>{% if r.g_sub %}<span class="lpsub">{{ r.g_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
+    <td>{% if r.a is not none %}<span class="lpnum">{{ r.a }}</span>{% else %}—{% endif %}</td>
+    <td>{% if r.pts is not none %}<span class="lpnum">{{ r.pts }}</span>{% else %}—{% endif %}</td>
+    <td>{% if r.pm is not none %}<span class="lpnum">{{ r.pm }}</span>{% else %}—{% endif %}</td>
+    <td>{% if r.shots is not none %}<span class="lpnum">{{ r.shots }}</span>{% else %}—{% endif %}</td>
     {% else %}
     <td>{% if r.pass is not none %}<span class="lpnum">{{ r.pass }}</span>{% if r.pass_sub %}<span class="lpsub">{{ r.pass_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
     <td>{% if r.rush is not none %}<span class="lpnum">{{ r.rush }}</span>{% if r.rush_sub %}<span class="lpsub">{{ r.rush_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
@@ -7510,9 +7982,25 @@ GAME = """<!doctype html>
   {% endfor %}
 </table>
 </div>
+{% if g.live_players[side].goalies %}
+<div class="logwrap">
+<table class="log">
+  <tr><th>Goalie</th><th>Saves</th><th>Shots Against</th><th>Goals Against</th><th></th></tr>
+  {% for r in g.live_players[side].goalies %}
+  <tr>
+    <td>{{ r.name }}{% if r.position %} <span class="lppos">{{ r.position }}</span>{% endif %}</td>
+    <td>{% if r.saves is not none %}<span class="lpnum">{{ r.saves }}</span>{% if r.saves_sub %}<span class="lpsub">{{ r.saves_sub }}</span>{% endif %}{% else %}—{% endif %}</td>
+    <td>{% if r.sa is not none %}<span class="lpnum">{{ r.sa }}</span>{% else %}—{% endif %}</td>
+    <td>{% if r.ga is not none %}<span class="lpnum">{{ r.ga }}</span>{% else %}—{% endif %}</td>
+    <td></td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% endif %}
 {% endif %}
 {% endfor %}
-<p class="factnote">This game's box score — {% if g.sport == 'basketball' %}points, rebounds and assists{% else %}passing, rushing and receiving yards{% endif %}{% if g.status == 'live' %}, updated as the game goes{% endif %}. Facts from the feed, not a prediction.</p>
+<p class="factnote">This game's box score — {% if g.sport == 'basketball' %}points, rebounds and assists{% elif g.sport == 'hockey' %}goals, assists and points for skaters, saves for goalies{% else %}passing, rushing and receiving yards{% endif %}{% if g.status == 'live' %}, updated as the game goes{% endif %}. Facts from the feed, not a prediction.</p>
 {% endif %}
 
 {% if prop_groups %}
@@ -8967,6 +9455,10 @@ ADMIN_BILLBOARD = """<!doctype html>
   AMBER: <b>{{ alerts.amber.headline }}</b>
   (until {{ alerts.amber.expires_label }})<br>
   {% else %}AMBER: none active<br>{% endif %}
+  {% if alerts.silver %}
+  Silver: <b>{{ alerts.silver.headline }}</b>
+  (until {{ alerts.silver.expires_label }})<br>
+  {% else %}Silver: none active<br>{% endif %}
   {% if alerts.weather %}
   Weather: <b>{{ alerts.weather.headline }}</b>
   ({{ alerts.weather_count }} qualifying warning(s),
