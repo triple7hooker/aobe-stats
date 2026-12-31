@@ -2395,6 +2395,14 @@ class RealProviderMixin:
                 if not g.get("live_players") \
                         and prev.get("live_players"):
                     g["live_players"] = prev["live_players"]
+                # The summary's scoring plays (soccer
+                # scorers, AHL period goals — Dec 30, 2026)
+                # ride the same carry as the player lines:
+                # a rebuild must not un-serve a landing's
+                # scoring block either.
+                if not g.get("scoring") \
+                        and prev.get("scoring"):
+                    g["scoring"] = prev["scoring"]
             if g.get("status") in ("upcoming", "live", "final") \
                     and not (g.get("stats") or {}).get("away"):
                 try:
@@ -6404,9 +6412,24 @@ class HockeyProvider(RealProviderMixin, SportProvider):
         return None
 
 
-class SoccerProvider(SportProvider):
+class SoccerProvider(RealProviderMixin, SportProvider):
     sport = "soccer"
-    api_base = "https://v3.football.api-sports.io"  # API-Football (soccer)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_real()
+
+    def _fetch_slate(self, date_iso=None):
+        # No vendor feed for soccer (Dec 30, 2026): the
+        # pipe's ESPN ingest (espn_feed's ten soccer
+        # leagues) is this family's only source, so the
+        # vendor build answers None on purpose and the slate
+        # build takes the pipe fallback — the same seat
+        # hockey occupies (see HockeyProvider above). An
+        # empty pipe store falls through to the empty
+        # slate: real rows or an honest empty board, never
+        # mock games.
+        return None
 
 
 class BaseballProvider(SportProvider):
